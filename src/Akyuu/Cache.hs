@@ -132,6 +132,7 @@ import Database.SQLite.Simple
 import System.Directory (removeFile)
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
 import System.FilePath ((</>))
+import System.Posix.Files (setFileMode)
 
 -- | An open cache. The value holds the connection to the database, so
 -- 'closeCache' it when you are done.
@@ -225,6 +226,13 @@ tryExisting path =
 openConn :: FilePath -> IO Connection
 openConn path = do
   conn <- open path
+  -- The cache holds the text of every memory. A store object is written with
+  -- the mode 0600, but SQLite makes a new database (and its WAL side files)
+  -- with the mode 0666 & ~umask. On every open, put the database back to the
+  -- owner-only mode: that also repairs a cache that an older akyuu has left
+  -- readable by the group and by others. If the file is not this user's to
+  -- change, or the filesystem has no modes at all, the attempt is skipped.
+  ignoreIO (setFileMode path 0o600)
   execute_ conn "PRAGMA busy_timeout = 5000" `onException` close conn
   pure conn
 

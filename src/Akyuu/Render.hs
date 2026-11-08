@@ -71,6 +71,7 @@ import Akyuu.SearchEval (Case (caseCategory, caseGuess, caseQuery), passes)
 import Akyuu.Source (Root (rootFormat, rootPath))
 import Akyuu.Source qualified as Source
 import Data.Aeson (Value, object, (.=))
+import Data.Char (isSpace)
 import Data.List (sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -317,7 +318,7 @@ configLines c =
                 ("timeout", T.pack (show (esTimeout e))),
                 ("max-chars", T.pack (show (esMaxChars e)))
               ]
-                <> [("args." <> k, v) | (k, v) <- esArgs e]
+                <> [("args." <> k, argShown v) | (k, v) <- esArgs e]
             )
     <> ["note: " <> n | n <- cfgNotes c]
   where
@@ -325,6 +326,14 @@ configLines c =
     setting name (v, src) = name <> " = " <> v <> "  (" <> sourceText src <> ")"
     pair (k, v) = k <> " = " <> v
     quoted t = "\"" <> t <> "\""
+    -- The free-form args of a profile go to the embed command in the
+    -- environment (@AKYUU_EMBED_*@), and any of them can hold a secret, such
+    -- as an API key for a hosted model. akyuu config shows that each one is
+    -- set, and never its value. An arg that is empty, or only spaces, takes
+    -- no room in the environment either.
+    argShown v
+      | T.all isSpace v = "(empty)"
+      | otherwise = "(set, " <> T.pack (show (T.length v)) <> " characters)"
 
 -- | What a check of the hash of a pointer adds to the line of @source verify@.
 hashVerdictText :: Either Text (Source.Located, Source.Verdict) -> Text

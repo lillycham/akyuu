@@ -41,6 +41,9 @@ module Akyuu.MCP
     supportedVersions,
     handleMessage,
     handleLine,
+    maxRequestLine,
+    -- The reader of serve uses it; the tests call it on its own.
+    firstLine,
     expandIds,
     resolvePrefix,
     expandCall,
@@ -100,7 +103,7 @@ import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Time (NominalDiffTime)
 import Data.Version (showVersion)
 import Paths_akyuu qualified as Pkg
-import System.IO (BufferMode (LineBuffering), hFlush, hIsEOF, hPutStrLn, hSetBinaryMode, hSetBuffering, stderr, stdin, stdout)
+import System.IO (BufferMode (LineBuffering), Handle, hFlush, hIsEOF, hPutStrLn, hSetBinaryMode, hSetBuffering, stderr, stdin, stdout)
 
 -- Tools ----------------------------------------------------------------
 
@@ -1448,6 +1451,36 @@ clientAgent line = case A.decodeStrict line of
         Just v
   _ -> Nothing
 
+-- Reading requests -------------------------------------------------------
+
+-- | The limit of one request line, in bytes. The sync transport caps each
+-- event at 64 KiB, but a tool argument can carry a whole memory body, so the
+-- limit here is generous. It exists so that a broken or hostile client
+-- cannot grow this server's memory with one unbounded line of stdin.
+maxRequestLine :: Int
+maxRequestLine = 16 * 1024 * 1024
+
+-- | The end of the first request line in a buffer: the line without its
+-- newline, and the bytes behind the newline. 'Nothing' when the buffer does
+-- not hold a newline yet. serve uses it to read the requests off stdin; the
+-- tests call it on its own.
+firstLine :: BS.ByteString -> Maybe (BS.ByteString, BS.ByteString)
+firstLine buf = case BS.elemIndex 10 buf of
+  Just i -> Just (BS.take i buf, BS.drop (i + 1) buf)
+  Nothing -> Nothing
+
+-- | Read from the handle, starting with the bytes already buffered, through
+-- the newline, throw the line away, and give the bytes behind the newline.
+-- serve uses it to skip a request that is over 'maxRequestLine', so that the
+-- reader and the client stay in step about where the next request starts.
+-- An input that ends without a newline ends the line, as the loop does.
+dropLine :: Handle -> BS.ByteString -> IO BS.ByteString
+dropLine h buf = case firstLine buf of
+  Just (_, rest) -> pure rest
+  Nothing -> do
+    chunk <- BS.hGetSome h 65536
+    if BS.null chunk then pure BS.empty else dropLine h chunk
+
 -- | Serve the protocol on stdin and stdout until stdin ends.
 --
 -- Each answer is one line of JSON on stdout, and stdout is flushed after
@@ -1466,23 +1499,46 @@ serveUsing cfg expand run = do
   hSetBuffering stdout LineBuffering
   logLine "akyuu mcp: ready on stdio"
   cfgRef <- newIORef cfg
-  loop cfgRef
+  loop cfgRef BS.empty
   logLine "akyuu mcp: stdin closed, stopping"
   where
-    loop cfgRef = do
-      eof <- hIsEOF stdin
-      unless eof $ do
-        line <- BC.hGetLine stdin
-        -- With no agent set, the name of the client becomes the agent.
-        forM_ (clientAgent line) $ \name ->
-          modifyIORef' cfgRef (\c -> if T.null (mcpAgent c) then c {mcpAgent = name} else c)
-        now <- readIORef cfgRef
-        expanded <- expand line
-        answer <- case expanded of
-          Left v -> pure (Just v)
-          Right l -> handleLine now (safeRun now) l
-        mapM_ (\v -> BL.hPut stdout (A.encode v <> "\n") >> hFlush stdout) answer
-        loop cfgRef
+    loop cfgRef buf = case firstLine buf of
+      Just (line, rest) -> do
+        serveLine cfgRef line
+        loop cfgRef rest
+      Nothing
+        | BS.length buf > maxRequestLine -> do
+            -- One request that is over 'maxRequestLine': answer one parse
+            -- error, and drop the line up to its newline (in bounded
+            -- chunks). The bytes behind the newline carry on, so the
+            -- reader and the client stay in step about where the next
+            -- request starts.
+            rest <- dropLine stdin buf
+            reply (errorResponse Null parseError ("Parse error: a request is over " <> T.pack (show maxRequestLine) <> " bytes."))
+            loop cfgRef rest
+        | otherwise -> do
+            eof <- hIsEOF stdin
+            if eof
+              then unless (BS.null buf) (serveLine cfgRef buf)
+              else do
+                chunk <- BS.hGetSome stdin 65536
+                unless (BS.null chunk) (loop cfgRef (buf <> chunk))
+
+    -- One request line: its answer out, one line of JSON. A line that is
+    -- not JSON gives a parse error, from handleLine.
+    serveLine cfgRef line = do
+      -- With no agent set, the name of the client becomes the agent.
+      forM_ (clientAgent line) $ \name ->
+        modifyIORef' cfgRef (\c -> if T.null (mcpAgent c) then c {mcpAgent = name} else c)
+      now <- readIORef cfgRef
+      expanded <- expand line
+      answer <- case expanded of
+        Left v -> pure (Just v)
+        Right l -> handleLine now (safeRun now) l
+      mapM_ reply answer
+
+    -- One protocol message on stdout, as one line.
+    reply v = BL.hPut stdout (A.encode v <> "\n") >> hFlush stdout
     safeRun now tc = do
       off <- Disabled.isDisabled (mcpRoot now)
       if off then pure (ToolResult (T.pack Disabled.disabledMessage) True) else safeRun' now tc

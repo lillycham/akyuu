@@ -9,7 +9,7 @@ import Akyuu.GC (Policy (gracePeriod), defaultPolicy)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, Supersedes))
 import Akyuu.Id (IdParseError (BadHex), parse, render)
 import Akyuu.Levels (LogView (Plain, Resolution, Todo), defaultKeep, defaultSize)
-import Akyuu.MCP (CallError (BadArguments, UnknownTool), McpConfig (mcpAgent, mcpPlace, mcpPolicyRef), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSearchMode, CallSummarise, CallUnfold), ToolResult (ToolResult), clientAgent, defaultMcpConfig, expandCall, handleLine, handleMessage, parseToolCall, resolvePrefix, runTool, supportedVersions)
+import Akyuu.MCP (CallError (BadArguments, UnknownTool), McpConfig (mcpAgent, mcpPlace, mcpPolicyRef), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSearchMode, CallSummarise, CallUnfold), ToolResult (ToolResult), clientAgent, defaultMcpConfig, expandCall, firstLine, handleLine, handleMessage, maxRequestLine, parseToolCall, resolvePrefix, runTool, supportedVersions)
 import Akyuu.MCP qualified as MCP
 import Akyuu.Ops (NewMemory (newAboutRefs), SearchMode (TextOnly), runGC)
 import Akyuu.Query (SearchOptions (SearchOptions), defaultSearchOptions)
@@ -237,7 +237,17 @@ protocolCases =
         runIdentity (handleLine defaultMcpConfig (pure . fake) "  \r") @?= Nothing,
       testCase "every answer is one line of JSON" $ do
         let r = answer (callReq "add" (object ["kind" .= ("fact" :: Text), "agent" .= ("a" :: Text), "body" .= ("two\nlines" :: Text)]))
-        fmap (BL.elem 10 . A.encode) r @?= Just False
+        fmap (BL.elem 10 . A.encode) r @?= Just False,
+      testCase "firstLine splits at the newline and keeps what is behind it" $
+        firstLine "one\ntwo\nthree" @?= Just ("one", "two\nthree"),
+      testCase "firstLine of a line that ends in a newline" $
+        firstLine "one\n" @?= Just ("one", ""),
+      testCase "firstLine of an empty first line" $
+        firstLine "\nhi" @?= Just ("", "hi"),
+      testCase "firstLine of bytes with no newline yet" $
+        firstLine "one" @?= Nothing,
+      testCase "the request line cap bounds the server, not a real tool call" $ do
+        assertBool "cap" (maxRequestLine >= 1024 * 1024 && maxRequestLine <= 64 * 1024 * 1024)
     ]
 
 -- Tool calls -----------------------------------------------------------

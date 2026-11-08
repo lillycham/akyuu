@@ -87,7 +87,7 @@ fetch end root remote branch = runExceptT $ do
 
 ancestor :: Deadline -> FilePath -> Text -> Text -> IO (Either GitError Bool)
 ancestor end root older newer = do
-  outcome <- runExceptT (git end root ["merge-base", "--is-ancestor", T.unpack older, T.unpack newer] "" 1024)
+  outcome <- runExceptT (git end root ["merge-base", "--is-ancestor", "--", T.unpack older, T.unpack newer] "" 1024)
   pure $ case outcome of Right _ -> Right True; Left (GitCommand _ (GitFailed 1 _)) -> Right False; Left err -> Left err
 
 data Entry = Entry ByteString Int FilePath deriving (Eq, Show)
@@ -107,7 +107,7 @@ bundleInventory bundle = Inventory (Map.keysSet (events (bundleState bundle))) (
 -- 'readBundle' has verified, or that this replica wrote.
 listInventory :: Deadline -> FilePath -> Text -> IO (Either GitError (Inventory, Integer))
 listInventory end root tip = runExceptT $ do
-  listing <- git end root ["ls-tree", "-r", "-t", "-z", "--full-tree", "--long", T.unpack tip] "" (16 * 1024 * 1024)
+  listing <- git end root ["ls-tree", "-r", "-t", "-z", "--full-tree", "--long", "--", T.unpack tip] "" (16 * 1024 * 1024)
   entries <- either throwE pure (parseTree listing)
   let paths = [path | Entry _ _ path <- entries]
       inventory = Inventory (Set.fromList [EventId digest | Just digest <- map eventPathId paths]) (Set.fromList [digest | Just digest <- map objectPathId paths])
@@ -115,7 +115,7 @@ listInventory end root tip = runExceptT $ do
 
 readBundle :: Deadline -> FilePath -> Text -> IO (Either GitError Bundle)
 readBundle end root tip = runExceptT $ do
-  listing <- git end root ["ls-tree", "-r", "-t", "-z", "--full-tree", "--long", T.unpack tip] "" (16 * 1024 * 1024)
+  listing <- git end root ["ls-tree", "-r", "-t", "-z", "--full-tree", "--long", "--", T.unpack tip] "" (16 * 1024 * 1024)
   entries <- either throwE pure (parseTree listing)
   let blobs = [(hash, size, path) | Entry hash size path <- entries]
   output <- git end root ["cat-file", "--batch"] (BS.concat [hash <> "\n" | (hash, _, _) <- blobs]) (maxArchiveBytes + 8 * 1024 * 1024)

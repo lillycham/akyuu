@@ -10,6 +10,26 @@
   the file is there. While memory is off, `context` prints nothing and the MCP
   tools refuse with a message. The other commands still work.
 
+### Fixed
+
+- The SQLite caches (`cache.sqlite`, `embeddings.sqlite`) get the owner-only
+  mode, like every other file of a store: each run sets a creation mask of
+  `077`, and each open sets the mode of its two files back to `0600`. A
+  cache that an older akyuu has left readable by others is repaired the
+  next time akyuu runs.
+- `akyuu config` shows each free-form arg of the embed profile as
+  `(set, N characters)` instead of its value. The args go to the embed
+  command in the environment, and any one of them can hold a secret.
+- `akyuu mcp` reads each request line with a limit of 16 MiB. A client that
+  sends one line far larger (a broken or hostile one) gets one parse
+  error, and the server goes on reading the requests behind it.
+- The sync transport no longer removes the reserved name of the git status
+  file before the command runs. The name is in place from the start, so
+  there is no window for another user to place their own file at it.
+- The sync transport runs the revision arguments of `merge-base` and
+  `ls-tree` behind `--`, as its other git calls do. Both were already
+  validated as hex, so this is consistency, not a fix on its own.
+
 ## 0.5.0.0 (2026-11-13)
 
 ### Compatibility

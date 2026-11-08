@@ -99,6 +99,7 @@ import System.Directory (createDirectoryIfMissing, getCurrentDirectory)
 import System.Environment (getArgs, getProgName, lookupEnv, setEnv)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess), exitWith)
 import System.IO (hFlush, hIsTerminalDevice, hPutStrLn, stderr, stdout)
+import System.Posix.Files (setFileCreationMask)
 
 -- Commands -------------------------------------------------------------
 
@@ -1139,6 +1140,13 @@ replicaWebAction root options action = do
 -- | The program: parse the arguments, find the store, run the command.
 main :: IO ()
 main = do
+  -- Everything that akyuu writes belongs to one store, and no other user of
+  -- the machine needs to read or write it. The store objects get their
+  -- owner-only mode from how they are written, but SQLite makes its cache
+  -- files (and the WAL side files) with the mode @0666 & ~umask@. This mask
+  -- makes that mode owner-only too, for every file that akyuu creates, for
+  -- the whole run. It changes no file that already exists.
+  _ <- setFileCreationMask 0o077
   args <- getArgs
   prog <- getProgName
   case parseCli args of

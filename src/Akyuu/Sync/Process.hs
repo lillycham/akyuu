@@ -55,6 +55,12 @@ runGit end watched args input limit = do
     descriptors <- doesDirectoryExist "/dev/fd"
     unless descriptors (ioError (userError "Descriptor enumeration is unavailable."))
     bracket (openBinaryTempFile tmp "akyuu-git-status") (\(path, h) -> ignoreIO (hClose h) >> ignoreIO (removeFile path)) $ \(status, h) -> do
+      -- The reserved name stays in place as an empty file of the mode 0600
+      -- for the anchor script to write. Taking the name away first would
+      -- open a window in which another user could put their own file, or a
+      -- link, at that name in a shared temporary directory, and the script
+      -- would then write the status through it. The script writes with
+      -- @> $status@, which truncates the file that is already there.
       hClose h
       inherited <- getEnvironment
       let environment =

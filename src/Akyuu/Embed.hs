@@ -86,6 +86,7 @@ import GHC.Float (castWord32ToFloat)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath ((</>))
 import System.IO (hClose, hSetBinaryMode)
+import System.Posix.Files (setFileMode)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcessGroup)
 import System.Posix.Types (ProcessID)
 import System.Process (CreateProcess (create_group, env, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe, NoStream), createProcess, getPid, getProcessExitCode, shell)
@@ -417,6 +418,12 @@ openVectors = openVectorsWithWait True
 openVectorsWithWait :: Bool -> FilePath -> IO (Either Text VectorStore)
 openVectorsWithWait wait path =
   tryVectorIO $ bracketOnError (open path) close $ \c -> do
+    -- The table holds vectors of the memory bodies, as the cache of
+    -- 'Akyuu.Cache' holds their text, and SQLite makes a new database with
+    -- a wider mode (0666 & ~umask) than a store object (0600). On every
+    -- open, put the database back to the owner-only mode, as the cache
+    -- does. An attempt that the file does not permit is skipped.
+    ignoreIO (setFileMode path 0o600)
     execute_ c (if wait then "PRAGMA busy_timeout = 5000" else "PRAGMA busy_timeout = 0")
     execute_ c "PRAGMA journal_mode = WAL"
     execute_ c "CREATE TABLE IF NOT EXISTS chunks (id TEXT NOT NULL, model TEXT NOT NULL, chunk INTEGER NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL, PRIMARY KEY (id, model, chunk)) WITHOUT ROWID"
