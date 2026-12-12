@@ -62,7 +62,7 @@ import Akyuu.Graph (Dir (In, Out), EdgeType)
 import Akyuu.Id (Id, render)
 import Akyuu.Levels (Item (Brief, Summary), LogView (Plain, Resolution, Todo), Run (runFrom, runLevel, runMemories, runTo))
 import Akyuu.Levels qualified as Levels
-import Akyuu.Memory (Memory (memAgent, memBody, memCreated, memKind), edgeToHeader, renderMemory)
+import Akyuu.Memory (Memory (memAgent, memBody, memCreated, memKind), edgeToHeader, headline, renderMemory)
 import Akyuu.Ops (CompareReport (CompareReport), CompareSide (CompareSide), ContextEntry (Absent, NoManifest, Present), ContextReport (ContextReport), EmbedReport (already, embedChanged, embedFailed, embedded), EmbedStatus (ebChanged, ebKey, ebProfile, ebVectors), EvalRow (evalCase, evalFound), SearchMode (Fused, MeaningOnly, TextOnly), StatusReport (stConfig, stEmbed, stGit, stManifest, stMemories, stPins, stPolicy, stRefs, stRoot), VerifyReport (badRefs, checkedObjects, corruptObjects, missingTargets, prunedTargets, refsToMissing, trashedTargets, unreadableObjects), verifyOk)
 import Akyuu.Query (Match (matchId, matchSnippet, matchSupersededBy), Neighbour (neighbourDir, neighbourId, neighbourKind), RefLink (linkDir, linkId, linkRef), SearchResult (context, corrections, matches))
 import Akyuu.Refs (Name, Ref (current, history), nameText)
@@ -571,10 +571,7 @@ contextEntry (NoManifest n) = ["== no manifest: the ref " <> nameText n <> " doe
 contextBrief :: ContextEntry -> [Text]
 contextBrief (Present n i m) =
   [ "== " <> nameText n <> " (" <> render i <> ")",
-    case filter (not . T.null) (map T.strip (T.lines (memBody m))) of
-      (l : _) | T.length l > 120 -> T.take 119 l <> "…"
-      (l : _) -> l
-      [] -> "",
+    headline 120 (memBody m),
     "(" <> T.pack (show (T.length (memBody m))) <> " characters, too long for one page. Read it with get, ref " <> nameText n <> ".)",
     ""
   ]
@@ -603,13 +600,8 @@ episodeLines = episodeLinesWith render
 -- | 'episodeLines' with the function that writes the id.
 episodeLinesWith :: (Id -> Text) -> Bool -> (Id, Memory) -> [Text]
 episodeLinesWith fmt full (i, m) =
-  T.intercalate "  " [fmt i, stamp (memCreated m), memAgent m, memKind m, firstLine (memBody m)]
+  T.intercalate "  " [fmt i, stamp (memCreated m), memAgent m, memKind m, headline 100 (memBody m)]
     : ["  " <> l | full, l <- T.lines (memBody m)]
-  where
-    firstLine b = case filter (not . T.null) (map T.strip (T.lines b)) of
-      (l : _) | T.length l > 100 -> T.take 99 l <> "…"
-      (l : _) -> l
-      [] -> ""
 
 stamp :: UTCTime -> Text
 stamp = T.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ"

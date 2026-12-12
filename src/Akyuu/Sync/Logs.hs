@@ -1,5 +1,7 @@
 -- | DAG logs and summary coverage in one captured checkpoint. Legacy chain
--- readers remain separate. No timestamp can put an ancestor before a child.
+-- readers ("Akyuu.Levels") remain separate; the DAG resolution and todo
+-- algorithms here generalize linear chains and are the intended successor.
+-- No timestamp can put an ancestor before a child.
 module Akyuu.Sync.Logs
   ( LogRead (..),
     LogLevels (..),
@@ -35,14 +37,13 @@ module Akyuu.Sync.Logs
 where
 
 import Akyuu.Episode qualified as Episode
-import Akyuu.Error (describeName)
 import Akyuu.Graph (Edge (Edge, kind, target), EdgeType (DerivedFrom, Follows))
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Levels qualified as Levels
 import Akyuu.Memory (Memory (memBody, memCreated, memEdges))
 import Akyuu.NewMemory (NewMemory (newEdges))
-import Akyuu.Refs (Name, nameText)
+import Akyuu.Refs (Name, describeName, nameText)
 import Akyuu.Sync.Checkpoint (checkpointText)
 import Akyuu.Sync.Repository (RepositoryError, Snapshot, readMemory)
 import Akyuu.Sync.State (Version, versionText)

@@ -31,12 +31,11 @@ module Akyuu.Sync.Topics
   )
 where
 
-import Akyuu.Error (describeParse)
 import Akyuu.Fs (atomicWrite, ifMissing, tryWith)
 import Akyuu.Graph (Edge (Edge, kind, target), EdgeType (Follows, Supersedes))
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
-import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memEdges, memKind), edgeToHeader, memoryId, renderMemory)
+import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memEdges, memKind), describeParse, edgeToHeader, memoryId, renderMemory)
 import Akyuu.Mutation (withMutation)
 import Akyuu.NewMemory (NewMemory (newAboutRefs, newBody, newEdges), buildMemory, describeBuildError)
 import Akyuu.Refs (Name, nameText)

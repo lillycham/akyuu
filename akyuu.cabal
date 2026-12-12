@@ -100,6 +100,9 @@ library
                    , Akyuu.Sync.Search
                    , Akyuu.Sync.Web
                    , Akyuu.Sync.Api
+                   , Akyuu.Pins
+                   , Akyuu.Tombstone
+                   , Akyuu.Snapshot
                    , Akyuu.GC
                    , Akyuu.Query
                    , Akyuu.Error
@@ -134,6 +137,7 @@ test-suite akyuu-test
                     , FsTests
                     , GCTests
                     , GraphTests
+                    , IdTests
                     , MemoryTests
                     , OpsTests
                     , CLITests
@@ -193,3 +197,19 @@ test-suite akyuu-test
                     , text
                     , time
                     , unix
+
+benchmark akyuu-sync-bench
+    import:           shared
+    type:             exitcode-stdio-1.0
+    main-is:          SyncV1.hs
+    hs-source-dirs:   bench
+    ghc-options:      -threaded -rtsopts
+    build-depends:    base >=4 && <5
+                    , akyuu
+                    , aeson
+                    , bytestring
+                    , containers
+                    , directory
+                    , filepath
+                    , text
+                    , time

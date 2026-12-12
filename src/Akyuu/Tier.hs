@@ -36,8 +36,12 @@
 module Akyuu.Tier
   ( Manifest,
     TierError (..),
+    describeTierError,
+    ExpandError (..),
+    describeExpandError,
     Place (..),
     parseManifest,
+    expand,
     tierNames,
     tierRefs,
     placeRefs,
@@ -169,10 +173,10 @@ tierRefs n = Map.lookup n . manTiers
 
 -- | Normalise a directory path from a manifest line against the place's home.
 normaliseDir :: Place -> Text -> Text
-normaliseDir p d = T.dropWhileEnd (== '/') (expand d)
+normaliseDir p d = T.dropWhileEnd (== '/') (expandTilde d)
   where
     home = T.dropWhileEnd (== '/') (placeHome p)
-    expand x = case T.stripPrefix "~" x of
+    expandTilde x = case T.stripPrefix "~" x of
       Just rest | T.null rest || "/" `T.isPrefixOf` rest -> home <> rest
       _ -> x
 
@@ -204,3 +208,30 @@ placeLog p m = case [(specific d, r) | (d, r) <- manLog m, contains p d] of
   xs -> Just (snd (foldl1 (\a b -> if fst b >= fst a then b else a) xs))
   where
     specific d = if d == "*" then 0 else T.length (normaliseDir p d) + 1 :: Int
+
+-- | Why 'expand' could not expand a tier.
+data ExpandError
+  = -- | The manifest has no tier with this name. The list holds the available
+    -- tier names, sorted.
+    UnknownTier Text [Text]
+  deriving (Eq, Show)
+
+-- | Expand a tier, the directory lines for a place, and extra refs into a
+-- deduplicated list of ref names in order. This function is pure.
+expand :: Manifest -> Text -> Maybe Place -> [Name] -> Either ExpandError [Name]
+expand m tier place extra = case tierRefs tier m of
+  Nothing -> Left (UnknownTier tier (tierNames m))
+  Just rs -> Right (nubOrd (rs <> maybe [] (`placeRefs` m) place <> extra))
+
+-- | The text of a 'TierError', for a person.
+describeTierError :: TierError -> Text
+describeTierError e = case e of
+  NoColon n l -> "The manifest has no ':' on line " <> T.pack (show n) <> ": '" <> l <> "'."
+  BadTierName n l -> "The manifest has a bad tier name on line " <> T.pack (show n) <> ": '" <> l <> "'."
+  BadLogRefs n l -> "The manifest log line " <> T.pack (show n) <> " must name exactly one ref: '" <> l <> "'."
+  BadTierRef n r _ -> "The manifest has a bad ref name on line " <> T.pack (show n) <> ": '" <> r <> "'."
+
+-- | The text of an 'ExpandError', for a person.
+describeExpandError :: ExpandError -> Text
+describeExpandError (UnknownTier tier available) =
+  "There is no tier '" <> tier <> "' in the manifest. It has: " <> T.intercalate ", " available <> "."

@@ -2,7 +2,7 @@
 
 module ConfigTests (configTests) where
 
-import Akyuu.Config (Config (cfgAgent, cfgEmbed, cfgFile, cfgNotes, cfgParallel, cfgPolicyRef, cfgRelated, cfgRoot, cfgSourceMcp, cfgSourceRoots, cfgTiersRef), ConfigError (ConfigInvalid, UnknownProfile), EmbedSettings (esArgs, esCommand, esCommandEnv, esKey, esMin, esProfile, esQueryPrefix, esSource, esTimeout), FileConfig (fcProfiles), Profile (prArgs, prKey), Source (Default, FromEnv, FromFile), Sourced (Sourced, sValue), expandHome, parseConfigText, parseLegacy, resolve)
+import Akyuu.Config (Config (cfgAgent, cfgEmbed, cfgFile, cfgNotes, cfgParallel, cfgPolicyRef, cfgRelated, cfgRoot, cfgSourceMcp, cfgSourceRoots, cfgTiersRef), ConfigError (ConfigInvalid, UnknownProfile), EmbedSettings (esArgs, esCommand, esCommandEnv, esKey, esMin, esProfile, esQueryPrefix, esSource, esTimeout), FileConfig (fcProfiles), Profile (prArgs, prKey), Source (Default, FromEnv, FromFile, FromFlag), Sourced (Sourced, sValue), expandHome, parseConfigText, parseLegacy, resolve, resolveWithProfile)
 import Akyuu.Source (Root (Root))
 import Data.Either (isLeft)
 import Data.Map.Strict qualified as Map
@@ -166,6 +166,11 @@ resolveCases =
         c <- ok =<< withFull [("AKYUU_EMBED_PROFILE", "gemma")]
         fmap esKey (cfgEmbed c) @?= Just "llama:gemma"
         fmap esSource (cfgEmbed c) @?= Just (FromEnv "AKYUU_EMBED_PROFILE"),
+      testCase "flag profile overrides AKYUU_EMBED_PROFILE and tags FromFlag" $ do
+        fc <- parsed full
+        c <- ok (resolveWithProfile (Just "gemma") [("AKYUU_EMBED_PROFILE", "nomic")] (Just ("/c.toml", fc)) Nothing)
+        fmap esKey (cfgEmbed c) @?= Just "llama:gemma"
+        fmap esSource (cfgEmbed c) @?= Just FromFlag,
       testCase "a profile that is not there is an error that names the others" $ do
         r <- withFull [("AKYUU_EMBED_PROFILE", "nope")]
         r @?= Left (UnknownProfile "nope" (FromEnv "AKYUU_EMBED_PROFILE") ["gemma", "nomic"]),

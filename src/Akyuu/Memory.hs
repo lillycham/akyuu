@@ -44,10 +44,12 @@ module Akyuu.Memory
     aboutRefHeader,
     validField,
     MemoryParseError (..),
+    describeParse,
     renderMemory,
     parseMemory,
     memoryId,
     memoryGraph,
+    headline,
     edgeToHeader,
     timeFormat,
   )
@@ -55,9 +57,9 @@ where
 
 import Akyuu.Graph (Edge (Edge, kind, target), EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph)
 import Akyuu.Graph qualified as Graph
-import Akyuu.Id (Id, IdParseError, hashBytes)
+import Akyuu.Id (Id, IdParseError, describeIdReason, hashBytes)
 import Akyuu.Id qualified as Id
-import Akyuu.Refs (Name, NameError, mkName, nameText)
+import Akyuu.Refs (Name, NameError (BadSegment, EmptyName), mkName, nameText)
 import Data.Bifunctor (Bifunctor (first))
 import Data.ByteString (ByteString)
 import Data.Char (isSpace)
@@ -351,3 +353,31 @@ memoryId = hashBytes . renderMemory
 -- graph of the store.
 memoryGraph :: Memory -> Graph
 memoryGraph m = Graph.singleton (memoryId m) (Set.toList (memEdges m))
+
+-- | The first non-blank line of a text, stripped and cut to at most @n@
+-- characters (with an ellipsis when cut). This function is pure.
+headline :: Int -> Text -> Text
+headline n b = case filter (not . T.null) (map T.strip (T.lines b)) of
+  (l : _) | n > 0 && T.length l > n -> T.take (n - 1) l <> "…"
+  (l : _) -> l
+  [] -> ""
+
+-- | The text of a 'MemoryParseError'. It ends with a full stop.
+describeParse :: MemoryParseError -> Text
+describeParse p = case p of
+  BadEncoding -> "it is not UTF-8 text."
+  MissingBlankLine -> "it has no blank line after the headers."
+  MissingHeader h -> "it has no " <> h <> " header."
+  DuplicateHeader h -> "it has more than one " <> h <> " header."
+  UnknownHeader h -> "'" <> h <> "' is not a known header."
+  MalformedHeader l -> "the header line '" <> l <> "' has no ': '."
+  BadHeaderValue h v -> "the " <> h <> " header has the bad value '" <> v <> "'."
+  BadLink h r -> "the " <> h <> " header is not an id (" <> describeIdReason r <> ")."
+  BadRefName h e ->
+    "the " <> h <> " header: " <> case e of
+      EmptyName -> "a ref name cannot be empty."
+      BadSegment s ->
+        "the part '"
+          <> s
+          <> "' is not a valid ref name segment. Use lower case letters, digits, '.', '_' and '-', starting with a letter or digit."
+  NotCanonical -> "it is not in the canonical form: the headers must be kind, created, agent, then each edge on its own line, then each about-ref, sorted, with no repeated line."

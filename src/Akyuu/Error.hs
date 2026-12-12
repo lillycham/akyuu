@@ -18,6 +18,9 @@ module Akyuu.Error
     refs,
     cache,
     gc,
+    pins,
+    tombstone,
+    snap,
 
     -- * Text
     describe,
@@ -27,13 +30,18 @@ module Akyuu.Error
 where
 
 import Akyuu.Cache (CacheError (CacheIO, CacheLocked, CacheSQL, CacheStore, CorruptCache))
-import Akyuu.GC (GCError (CorruptTombstone, GCCache, GCIO, GCLocked, GCRefs, GCStore), Tombstone (prunedAt), TombstoneParseError (BadTombstone, TombstoneNotUtf8))
-import Akyuu.Id (Id, IdParseError (BadHex, BadLength, BadPrefix), render)
-import Akyuu.Memory (MemoryParseError (BadEncoding, BadHeaderValue, BadLink, BadRefName, DuplicateHeader, MalformedHeader, MissingBlankLine, MissingHeader, NotCanonical, UnknownHeader), timeFormat)
-import Akyuu.NewMemory (BuildError (BadHeader, BlankBody), describeBuildError)
-import Akyuu.Refs (Name, NameError (BadSegment, EmptyName), RefError (CorruptRef, Locked, NameConflict, NoSuchRef, RefIO, Stale), RefParseError (BadRefLine, EmptyRef, NotUtf8), nameText)
+import Akyuu.GC (GCError (CorruptTombstone, GCCache, GCIO, GCLocked, GCRefs, GCStore), fromPinError, fromSnapshotError, fromTombstoneError)
+import Akyuu.Id (Id, IdParseError, describeIdReason, render)
+import Akyuu.Memory (describeParse, timeFormat)
+import Akyuu.NewMemory (BuildError (BadHeader), describeBuildError)
+import Akyuu.Pins (PinError)
+import Akyuu.Refs (Name, NameError, RefError (CorruptRef, Locked, NameConflict, NoSuchRef, RefIO, Stale), RefParseError (BadRefLine, EmptyRef, NotUtf8), describeName, nameText)
+import Akyuu.Snapshot (SnapshotError)
 import Akyuu.Store (StoreError (BadMemory, Corrupt, NotFound, StoreIO, StoreLocked))
 import Akyuu.Supersede (SupersedeError (SupersedeRef, SupersedeStore))
+import Akyuu.Sync.Run (SyncError, describeSyncError)
+import Akyuu.Sync.Topics (TopicError (ExistingTopic, NeedsResolution, StaleTopic), describeError, renderView)
+import Akyuu.Tombstone (Tombstone (prunedAt), TombstoneError, TombstoneParseError (BadTombstone, TombstoneNotUtf8))
 import Control.Exception (IOException, displayException)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), withExceptT)
 import Data.Set (Set)
@@ -85,6 +93,10 @@ data AkyuuError
   | -- | More than one memory has an 'Id' that starts with this prefix. The
     -- list holds the first few of them, sorted.
     AmbiguousPrefix Text [Id]
+  | -- | A checkpoint replica operation failed.
+    ReplicaFailed TopicError
+  | -- | A replica sync or migration operation failed.
+    SyncFailed SyncError
   deriving (Eq, Show)
 
 -- | Turn a 'SupersedeError' into an 'AkyuuError'. A supersede is a store
@@ -95,8 +107,8 @@ fromSupersede (SupersedeStore e) = StoreFailed e
 
 -- | Turn a 'BuildError' into an 'AkyuuError', with the same text.
 fromBuild :: BuildError -> AkyuuError
-fromBuild BlankBody = BadInput (describeBuildError BlankBody)
 fromBuild (BadHeader h v) = BadField h v
+fromBuild e = BadInput (describeBuildError e)
 
 -- | Run a store action in 'ExceptT', with its error as an 'AkyuuError'.
 store :: IO (Either StoreError a) -> ExceptT AkyuuError IO a
@@ -113,6 +125,18 @@ cache = withExceptT CacheFailed . ExceptT
 -- | Run a GC action in 'ExceptT', with its error as an 'AkyuuError'.
 gc :: IO (Either GCError a) -> ExceptT AkyuuError IO a
 gc = withExceptT GCFailed . ExceptT
+
+-- | Run a pin action in 'ExceptT', with its error as an 'AkyuuError'.
+pins :: IO (Either PinError a) -> ExceptT AkyuuError IO a
+pins = withExceptT (GCFailed . fromPinError) . ExceptT
+
+-- | Run a tombstone or trash action in 'ExceptT', with its error as an 'AkyuuError'.
+tombstone :: IO (Either TombstoneError a) -> ExceptT AkyuuError IO a
+tombstone = withExceptT (GCFailed . fromTombstoneError) . ExceptT
+
+-- | Run a graph snapshot action in 'ExceptT', with its error as an 'AkyuuError'.
+snap :: IO (Either SnapshotError a) -> ExceptT AkyuuError IO a
+snap = withExceptT (GCFailed . fromSnapshotError) . ExceptT
 
 -- | The text of an error, for a person. It has no line feed at the end.
 describe :: AkyuuError -> Text
@@ -147,8 +171,15 @@ describe err = case err of
       <> ". Give more characters. They are: "
       <> T.intercalate ", " (map render is)
       <> "."
+  ReplicaFailed e -> describeError e <> replicaDetails e
+  SyncFailed e -> describeSyncError e
   where
     time = T.pack . formatTime defaultTimeLocale timeFormat . prunedAt
+    replicaDetails e = case e of
+      ExistingTopic report -> "\n" <> renderView report
+      NeedsResolution report -> "\n" <> renderView report
+      StaleTopic report -> "\n" <> renderView report
+      _ -> ""
 
 describeStore :: StoreError -> Text
 describeStore e = case e of
@@ -170,7 +201,7 @@ describeRef e = case e of
   where
     refParse EmptyRef = "the file is empty."
     refParse NotUtf8 = "the file is not UTF-8 text."
-    refParse (BadRefLine k p) = "line " <> T.pack (show k) <> " is not an id (" <> idReason p <> ")."
+    refParse (BadRefLine k p) = "line " <> T.pack (show k) <> " is not an id (" <> describeIdReason p <> ")."
 
 describeCache :: CacheError -> Text
 describeCache e = case e of
@@ -192,42 +223,8 @@ describeGC e = case e of
     tomb TombstoneNotUtf8 = "it is not UTF-8 text."
     tomb (BadTombstone t) = "it holds " <> quote t <> "."
 
-describeName :: Text -> NameError -> Text
-describeName _ EmptyName = "A ref name cannot be empty."
-describeName t (BadSegment s) =
-  quote t
-    <> " is not a valid ref name. The part "
-    <> quote s
-    <> " must have 1 to 64 of the characters a-z, 0-9, '-', '_' and '.', and must not start with '.'."
-
 describeId :: Text -> IdParseError -> Text
-describeId t p = quote t <> " is not a valid id: " <> idReason p <> "."
-
--- | The reason of an 'IdParseError', with no full stop.
-idReason :: IdParseError -> Text
-idReason (BadPrefix _) = "it must start with sha256-"
-idReason (BadHex _) = "the part after sha256- must be hex digits"
-idReason (BadLength n) = "it has " <> T.pack (show n) <> " bytes, and an id has 32"
-
--- | The text of a 'MemoryParseError'. It ends with a full stop.
-describeParse :: MemoryParseError -> Text
-describeParse p = case p of
-  BadEncoding -> "it is not UTF-8 text."
-  MissingBlankLine -> "it has no blank line after the headers."
-  MissingHeader h -> "it has no " <> h <> " header."
-  DuplicateHeader h -> "it has more than one " <> h <> " header."
-  UnknownHeader h -> quote h <> " is not a known header."
-  MalformedHeader l -> "the header line " <> quote l <> " has no ': '."
-  BadHeaderValue h v -> "the " <> h <> " header has the bad value " <> quote v <> "."
-  BadLink h r -> "the " <> h <> " header is not an id (" <> idReason r <> ")."
-  BadRefName h e ->
-    "the " <> h <> " header: " <> case e of
-      EmptyName -> "a ref name cannot be empty."
-      BadSegment s ->
-        "the part "
-          <> quote s
-          <> " is not a valid ref name segment. Use lower case letters, digits, '.', '_' and '-', starting with a letter or digit."
-  NotCanonical -> "it is not in the canonical form: the headers must be kind, created, agent, then each edge on its own line, then each about-ref, sorted, with no repeated line."
+describeId t p = quote t <> " is not a valid id: " <> describeIdReason p <> "."
 
 refName :: Name -> Text
 refName = quote . nameText

@@ -3,8 +3,9 @@
 module TierTests (tierTests) where
 
 import Akyuu.Refs (NameError (BadSegment), mkName)
-import Akyuu.Tier (Place (Place), TierError (BadTierName, BadTierRef, NoColon), parseManifest, placeLog, placeRefs, tierNames, tierRefs)
+import Akyuu.Tier (ExpandError (UnknownTier), Place (Place), TierError (BadTierName, BadTierRef, NoColon), describeExpandError, expand, parseManifest, placeLog, placeRefs, tierNames, tierRefs)
 import Data.Either (isLeft)
+import Data.Text qualified as T
 import Support (right)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
@@ -60,5 +61,16 @@ tierTests =
       testCase "the error names the ref and the line" $
         case parseManifest "ok: a/x\nalways: a/UPPER\n" of
           Left (BadTierRef 2 "a/UPPER" (BadSegment _)) -> pure ()
+          other -> assertBool ("unexpected: " <> show other) False,
+      testCase "expand joins tier, place and extra refs in order without duplicates" $ do
+        m <- right (parseManifest "always: a/x b/y\nat ~/code: b/y c/z\nother: d/w\n")
+        ax <- right (mkName "a/x")
+        by <- right (mkName "b/y")
+        cz <- right (mkName "c/z")
+        ex <- right (mkName "e/extra")
+        expand m "always" (Just (Place "/h" "/h/code/proj")) [cz, ex] @?= Right [ax, by, cz, ex]
+        case expand m "missing" Nothing [] of
+          Left e@(UnknownTier "missing" ["always", "other"]) ->
+            assertBool "describes available tiers" ("always, other" `T.isInfixOf` describeExpandError e)
           other -> assertBool ("unexpected: " <> show other) False
     ]

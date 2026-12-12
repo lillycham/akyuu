@@ -17,6 +17,10 @@
 -- and 'Akyuu.Ops.summarise' records it.
 --
 -- Everything here is pure: the caller reads the chains ('Akyuu.Ops.readLevels').
+--
+-- This module works on legacy linear chains and adds character-budget fitting
+-- ('fit'). The DAG algorithms in "Akyuu.Sync.Logs" generalize linear chains
+-- and are the intended successor once the replica store cuts over.
 module Akyuu.Levels
   ( -- * Names
     levelRef,

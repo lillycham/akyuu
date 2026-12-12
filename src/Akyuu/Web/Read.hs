@@ -33,7 +33,7 @@ where
 import Akyuu.Cache (Summary (Summary, sumId))
 import Akyuu.Cache qualified as Cache
 import Akyuu.Check (defaultCheckOptions)
-import Akyuu.Error (AkyuuError (BadInput, RefFailed, StoreFailed), cache, describe, gc, refs, store)
+import Akyuu.Error (AkyuuError (BadInput, RefFailed, StoreFailed), cache, describe, gc, pins, refs, snap, store, tombstone)
 import Akyuu.GC (Observed (Observed), Policy (keepGenerations), defaultPolicy)
 import Akyuu.GC qualified as GC
 import Akyuu.Graph (EdgeType (Supersedes), Graph)
@@ -41,15 +41,18 @@ import Akyuu.Graph qualified as Graph
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memKind))
-import Akyuu.Ops (Env (envCache, envRefs, envStore), IdSpec, checkStore, getMemory, listRefValues, meaningFor, missing, readRef, resolveId, resolveTiersRef, searchTuning, verifyStore)
+import Akyuu.Ops (Env (envCache, envConfig, envRefs, envStore), IdSpec, checkStore, getMemory, listRefValues, meaningFor, missing, readRef, resolveId, searchTuning, tiersRefOf, verifyStore)
+import Akyuu.Pins qualified as Pins
 import Akyuu.Query (SearchOptions)
 import Akyuu.Query qualified as Query
 import Akyuu.Refs (Name, nameText)
 import Akyuu.Refs qualified as Refs
 import Akyuu.Render (findingJSON)
+import Akyuu.Snapshot qualified as Snapshot
 import Akyuu.Store (StoreError (NotFound))
 import Akyuu.Store qualified as Store
 import Akyuu.Tier (parseManifest, tierRefs)
+import Akyuu.Tombstone qualified as Tombstone
 import Akyuu.Web.Model (GraphData (GraphData, gdAboutRefs, gdCached, gdGraph, gdStore, gdSummaries, gdTombstones), NodeStatus (HeadNode, SupersededNode), RefEntry (RefEntry, reName, reValue), Stats (Stats, statCached, statMemories, statNewest, statPins, statRefs, statTombstones, statTrash), Window (winAll, winFocus), defaultWindow, graphView, graphViewJSON, memoryJSON, pageJSON, planJSON, refHolds, refsJSON, searchJSON, statsJSON, timeJSON, trashJSON, verifyJSON, whyJSON)
 import Control.Exception (IOException, displayException, try, tryJust)
 import Control.Monad (forM, guard)
@@ -99,7 +102,7 @@ readGraphData :: Env -> IO (Either AkyuuError (GraphData, Map Id UTCTime))
 readGraphData env = runExceptT $ do
   let s = envStore env
       c = envCache env
-  (g, ages) <- gc (GC.snapshot c s)
+  (g, ages) <- snap (Snapshot.snapshot c s)
   let stored = Map.keysSet ages
   cached <- cache (Cache.cachedIds c)
   sums <- cache (Cache.summaries c)
@@ -109,7 +112,7 @@ readGraphData env = runExceptT $ do
   extraMems <- catMaybes <$> traverse (memoryFromStore env) uncached
   let extraSums = Map.fromList [(i, Summary i (memKind m) (memAgent m) (memCreated m) (Cache.firstLine (memBody m))) | (i, m) <- extraMems]
       extraLinks = Map.fromList [(i, memAboutRefs m) | (i, m) <- extraMems, not (Set.null (memAboutRefs m))]
-  tombs <- gc (GC.listTombstones s)
+  tombs <- tombstone (Tombstone.listTombstones s)
   let dead = Graph.dangling g
   pure
     ( GraphData
@@ -117,7 +120,7 @@ readGraphData env = runExceptT $ do
           gdSummaries = fromCache <> extraSums,
           gdStore = stored,
           gdCached = cached,
-          gdTombstones = Map.fromList [(i, GC.prunedAt t) | (i, t) <- tombs, i `Set.member` dead],
+          gdTombstones = Map.fromList [(i, Tombstone.prunedAt t) | (i, t) <- tombs, i `Set.member` dead],
           gdAboutRefs = cachedLinks <> extraLinks
         },
       ages
@@ -163,7 +166,7 @@ readStats env = runExceptT $ do
   ids <- store (Store.list s)
   cached <- cache (Cache.cachedIds (envCache env))
   names <- refs (Refs.listRefs (envRefs env))
-  pins <- gc (GC.listPins s)
+  pinned <- pins (Pins.listPins s)
   trash <- io (orMissing [] (listDirectory (root </> "trash")))
   tombs <- io (orMissing [] (listDirectory (root </> "tombstones")))
   shards <- io (orMissing [] (listDirectory (root </> "store")))
@@ -178,7 +181,7 @@ readStats env = runExceptT $ do
       { statMemories = length ids,
         statCached = Set.size cached,
         statRefs = length names,
-        statPins = Set.size pins,
+        statPins = Set.size pinned,
         statTrash = length (filter isObjectName trash),
         statTombstones = length (filter isIdName tombs),
         statNewest = if null times then Nothing else Just (maximum times)
@@ -209,7 +212,7 @@ readMemory env spec = runExceptT $ do
   i <- ExceptT (resolveId env spec)
   m <- ExceptT (getMemory env i)
   cached <- cache (Cache.loadGraph (envCache env))
-  g <- gc (GC.extendGraph (envStore env) cached)
+  g <- snap (Snapshot.extendGraph (envStore env) cached)
   es <- ExceptT (readRefEntries env)
   let holds = refHolds es i
       values = refValues es
@@ -268,21 +271,19 @@ readPages env = runExceptT $ do
 -- if there is no manifest, or no such ref: the page then takes the first ref
 -- by name. Nothing here knows the refs of one agent or one person.
 homePage :: Env -> [Refs.Name] -> IO (Maybe Refs.Name)
-homePage env names = do
-  tiers <- resolveTiersRef Nothing
-  case tiers of
-    Left _ -> pure Nothing
-    Right mr -> do
-      r <- readRef env mr
-      case r of
-        Left _ -> pure Nothing
-        Right ref -> do
-          m <- getMemory env (Refs.current ref)
-          pure $ case m >>= first (const (BadInput "")) . parseManifest . memBody of
-            Right manifest -> case [n | n <- maybe [] id (tierRefs "always" manifest), n `elem` names] of
-              (n : _) -> Just n
-              [] -> Nothing
-            Left _ -> Nothing
+homePage env names = case tiersRefOf (envConfig env) Nothing of
+  Left _ -> pure Nothing
+  Right mr -> do
+    r <- readRef env mr
+    case r of
+      Left _ -> pure Nothing
+      Right ref -> do
+        m <- getMemory env (Refs.current ref)
+        pure $ case m >>= first (const (BadInput "")) . parseManifest . memBody of
+          Right manifest -> case [n | n <- maybe [] id (tierRefs "always" manifest), n `elem` names] of
+            (n : _) -> Just n
+            [] -> Nothing
+          Left _ -> Nothing
 
 -- Search -------------------------------------------------------------------
 
@@ -304,7 +305,7 @@ readSearch env o q = runExceptT $ do
 gcInputs :: Env -> ExceptT AkyuuError IO (Graph.Graph, Observed, GC.Roots)
 gcInputs env = do
   t <- liftIO getCurrentTime
-  (g, ages) <- gc (GC.snapshot (envCache env) (envStore env))
+  (g, ages) <- snap (Snapshot.snapshot (envCache env) (envStore env))
   r <- gc (GC.readRoots webPolicy (envRefs env) (envStore env))
   pure (g, Observed t ages, r)
 
@@ -332,10 +333,10 @@ readExplain env i = runExceptT $ do
 readTrash :: Env -> IO (Either AkyuuError Value)
 readTrash env = runExceptT $ do
   let s = envStore env
-  trash <- gc (GC.listTrash s)
-  tombs <- gc (GC.listTombstones s)
-  pins <- gc (GC.listPins s)
-  there <- forM (Set.toAscList pins) $ \i -> (,) i <$> store (Store.exists s i)
+  trash <- tombstone (Tombstone.listTrash s)
+  tombs <- tombstone (Tombstone.listTombstones s)
+  pinned <- pins (Pins.listPins s)
+  there <- forM (Set.toAscList pinned) $ \i -> (,) i <$> store (Store.exists s i)
   pure (trashJSON webPolicy trash tombs there)
 
 -- | The report of 'verifyStore', and the drift between the cache and the

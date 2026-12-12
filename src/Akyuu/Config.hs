@@ -49,7 +49,9 @@ module Akyuu.Config
     sourceText,
     ConfigError (..),
     describeConfigError,
+    defaultConfig,
     loadConfig,
+    loadConfigWithProfile,
     withRootOption,
 
     -- * Pure parts
@@ -58,6 +60,7 @@ module Akyuu.Config
     parseConfigText,
     parseLegacy,
     resolve,
+    resolveWithProfile,
     expandHome,
   )
 where
@@ -397,7 +400,12 @@ findFiles env = case nonEmpty env "AKYUU_CONFIG" of
 
 -- | Read the config file and the environment.
 loadConfig :: IO (Either ConfigError Config)
-loadConfig = do
+loadConfig = loadConfigWithProfile Nothing
+
+-- | Read the config file and the environment, with an optional profile name
+-- from @--embed-profile@.
+loadConfigWithProfile :: Maybe Text -> IO (Either ConfigError Config)
+loadConfigWithProfile profile = do
   env <- getEnvironment
   found <- findFiles env
   pure $ do
@@ -406,8 +414,12 @@ loadConfig = do
       Nothing -> Right Nothing
       Just (p, t) -> either (Left . ConfigInvalid p) (\(fc, ws) -> Right (Just (p, fc, ws))) (parseConfigText t)
     let legacy = (\(p, t) -> (p, parseLegacy t)) <$> foundLegacy f
-    c <- resolve env ((\(p, fc, _) -> (p, fc)) <$> file) legacy
+    c <- resolveWithProfile profile env ((\(p, fc, _) -> (p, fc)) <$> file) legacy
     pure c {cfgNotes = foundNotes f <> maybe [] (\(p, _, ws) -> map ((T.pack p <> ": ") <>) ws) file <> cfgNotes c}
+
+-- | Default settings with no environment variables and no config file.
+defaultConfig :: Config
+defaultConfig = either (error . T.unpack . describeConfigError) id (resolve [] Nothing Nothing)
 
 -- | Put the @--root@ option over the root of the config.
 withRootOption :: Maybe FilePath -> Config -> Config
@@ -419,7 +431,11 @@ withRootOption (Just r) c
 -- | Put the settings together: the environment, then the TOML file, then the
 -- older file, then the defaults. This function is pure.
 resolve :: [(String, String)] -> Maybe (FilePath, FileConfig) -> Maybe (FilePath, [(String, String)]) -> Either ConfigError Config
-resolve env file legacy = do
+resolve = resolveWithProfile Nothing
+
+-- | Like 'resolve', with an optional profile override from @--embed-profile@.
+resolveWithProfile :: Maybe Text -> [(String, String)] -> Maybe (FilePath, FileConfig) -> Maybe (FilePath, [(String, String)]) -> Either ConfigError Config
+resolveWithProfile flagProfile env file legacy = do
   embed <- embedFrom
   pure
     Config
@@ -511,7 +527,8 @@ resolve env file legacy = do
     fromProfiles =
       let profiles = maybe Map.empty (fcProfiles . snd) file
           wanted =
-            ((\v -> (T.pack v, FromEnv "AKYUU_EMBED_PROFILE")) <$> nonEmpty env "AKYUU_EMBED_PROFILE")
+            ((\n -> (n, FromFlag)) <$> nonBlank flagProfile)
+              <|> ((\v -> (T.pack v, FromEnv "AKYUU_EMBED_PROFILE")) <$> nonEmpty env "AKYUU_EMBED_PROFILE")
               <|> (file >>= \(p, fc) -> (\n -> (n, FromFile p)) <$> nonBlank (fcProfile fc))
               <|> case (file, Map.toList profiles) of
                 (Just (p, _), [(n, _)]) -> Just (n, FromFile p)

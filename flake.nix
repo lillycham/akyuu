@@ -15,7 +15,7 @@
       # The package with its test suite on. `checks.tests` builds this, and
       # the dev shell takes its dependencies (the test libraries too).
       withTests = pkgs: pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callPackage ./akyuu.nix { }) (drv: {
-        testToolDepends = (drv.testToolDepends or [ ]) ++ [ pkgs.git pkgs.bash pkgs.coreutils ];
+        testToolDepends = (drv.testToolDepends or [ ]) ++ [ pkgs.git pkgs.bash pkgs.coreutils pkgs.zstd ];
       });
 
       # The package to install: no tests (they run in `checks`), no haddock,
@@ -124,9 +124,29 @@
         # The unit tests, in the Nix sandbox. The tests of provenance read an
         # archived transcript with zstd, so zstd is a tool of the test run.
         # Without it those tests print "skipped" and pass.
-        tests = pkgs.haskell.lib.overrideCabal (withTests pkgs) (drv: {
-          testToolDepends = (drv.testToolDepends or [ ]) ++ [ pkgs.zstd ];
-        });
+        tests = withTests pkgs;
+        # Build-only check for bench/SyncV1.hs so it cannot silently drift.
+        bench = pkgs.runCommand "akyuu-bench-check"
+          {
+            nativeBuildInputs = [
+              (pkgs.haskellPackages.ghcWithPackages (p: [
+                (withTests pkgs)
+                p.aeson
+                p.bytestring
+                p.containers
+                p.directory
+                p.filepath
+                p.text
+                p.time
+              ]))
+            ];
+            src = ./.;
+          }
+          ''
+            ghc -O0 -Wall -Wprepositive-qualified-module -Wmissing-import-lists -threaded -rtsopts \
+              -outputdir "$PWD/build" -o "$PWD/akyuu-sync-bench" "$src/bench/SyncV1.hs"
+            touch $out
+          '';
         # The backup script on a small store: the copy, a restore, a second
         # snapshot that links to the first, and the keep limit.
         backup = pkgs.runCommand "akyuu-backup-check"

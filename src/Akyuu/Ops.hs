@@ -14,6 +14,7 @@ module Akyuu.Ops
     Env (..),
     resolveRoot,
     withEnv,
+    withEnvConfig,
 
     -- * New memories
     NewMemory (..),
@@ -84,6 +85,8 @@ module Akyuu.Ops
 
     -- * Init
     initStore,
+    policyRefOf,
+    tiersRefOf,
     resolvePolicyRef,
     resolveTiersRef,
 
@@ -110,7 +113,7 @@ import Akyuu.Config qualified as Config
 import Akyuu.Embed qualified as Embed
 import Akyuu.Episode (Walk)
 import Akyuu.Episode qualified as Episode
-import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadConfig, BadIdSpec, BadInput, BadName, CacheFailed, GCFailed, LogInterrupted, NoRoot, NoSuchPrefix, Pruned, RefFailed, RootMissing, StoreFailed), cache, describe, fromBuild, fromSupersede, gc, refs, store)
+import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadConfig, BadIdSpec, BadInput, BadName, CacheFailed, GCFailed, LogInterrupted, NoRoot, NoSuchPrefix, Pruned, RefFailed, RootMissing, StoreFailed), cache, describe, fromBuild, fromSupersede, gc, pins, refs, snap, store, tombstone)
 import Akyuu.Fs (tryAs, tryWith)
 import Akyuu.GC (Policy, RunReport)
 import Akyuu.GC qualified as GC
@@ -120,9 +123,10 @@ import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Init qualified as Init
 import Akyuu.Levels qualified as Levels
-import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memEdges, memKind), MemoryParseError)
-import Akyuu.Mutation (withMutation)
+import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memEdges, memKind), MemoryParseError, headline)
+import Akyuu.Mutation (Mutation, withMutation)
 import Akyuu.NewMemory (NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), buildMemory, checkField)
+import Akyuu.Pins qualified as Pins
 import Akyuu.Query (Neighbour, RefLink, SearchOptions, SearchResult)
 import Akyuu.Query qualified as Query
 import Akyuu.Refs (Expected, Name, Ref (current), RefError, Refs, openRefs)
@@ -131,16 +135,18 @@ import Akyuu.Related qualified as Related
 import Akyuu.Review (Review (Review))
 import Akyuu.Review qualified as Review
 import Akyuu.SearchEval qualified as SearchEval
+import Akyuu.Snapshot qualified as Snapshot
 import Akyuu.Source (Pointer, parsePointer, sourceKind)
 import Akyuu.Store (Store, StoreError (BadMemory, Corrupt, NotFound, StoreIO), openStore)
 import Akyuu.Store qualified as Store
 import Akyuu.Supersede (ReviseError (ReviseFailed, ReviseRefused), SupersedeError (SupersedeRef), supersede, supersedeBy, supersedeFrom)
-import Akyuu.Tier (Place, TierError (BadLogRefs, BadTierName, BadTierRef, NoColon), logRefs, parseManifest, placeLines, placeLog, placeRefs, tierNames, tierRefs)
+import Akyuu.Tier (Place, describeExpandError, describeTierError, expand, logRefs, parseManifest, placeLines, placeLog, tierNames)
+import Akyuu.Tombstone qualified as Tombstone
 import Akyuu.Topic (Entry (Entry))
 import Akyuu.Topic qualified as Topic
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, finally)
-import Control.Monad (filterM, forM, forM_, unless)
+import Control.Monad (filterM, forM, forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), except, runExceptT, throwE, withExceptT)
 import Data.Bifunctor (bimap, first)
@@ -161,11 +167,12 @@ import System.FilePath ((</>))
 
 -- The environment ------------------------------------------------------
 
--- | An open store, with its refs and its cache.
+-- | An open store, with its refs, its cache, and the loaded configuration.
 data Env = Env
   { envStore :: Store,
     envRefs :: Refs,
-    envCache :: Cache
+    envCache :: Cache,
+    envConfig :: Config.Config
   }
 
 -- | Choose the root directory of the store. This function is pure.
@@ -178,14 +185,23 @@ resolveRoot opt env = case filter (not . null) (catMaybes [opt, env]) of
   (r : _) -> Right r
   [] -> Left NoRoot
 
--- | Open the store, the refs and the cache under a root, and run an action.
--- The cache is closed when the action ends, also if it throws.
+-- | Open the store, the refs and the cache under a root, loading the config
+-- once, and run an action. The cache is closed when the action ends, also if
+-- it throws.
 --
 -- The root directory must exist ('RootMissing'). The function makes the
 -- directories inside it (@store@, @trash@, @refs@) if they are not there.
 -- A typo in the root then gives an error, and not a new store.
 withEnv :: FilePath -> (Env -> IO (Either AkyuuError a)) -> IO (Either AkyuuError a)
 withEnv root act = do
+  rc <- Config.loadConfig
+  case rc of
+    Left err -> pure (Left (BadConfig (Config.describeConfigError err)))
+    Right cfg -> withEnvConfig root cfg act
+
+-- | Like 'withEnv', using a 'Config.Config' the caller already loaded.
+withEnvConfig :: FilePath -> Config.Config -> (Env -> IO (Either AkyuuError a)) -> IO (Either AkyuuError a)
+withEnvConfig root cfg act = do
   there <- doesDirectoryExist root
   checkpointMarkers <- traverse (doesPathExist . (root </>)) ["IDENTITY", "CURRENT", "REPLICA"]
   if not there
@@ -198,10 +214,24 @@ withEnv root act = do
             s <- withExceptT StoreFailed (ExceptT (openStore root))
             rs <- withExceptT RefFailed (ExceptT (openRefs root))
             c <- withExceptT CacheFailed (ExceptT (openCache root))
-            pure (Env s rs c)
+            pure (Env s rs c cfg)
           case opened of
             Left e -> pure (Left e)
             Right env -> act env `finally` closeCache (envCache env)
+
+-- | Hold the shared store mutation lock for a ref operation.
+withRefMutation :: Env -> (Mutation -> IO (Either AkyuuError a)) -> IO (Either AkyuuError a)
+withRefMutation env = withMutation (Store.storeRoot (envStore env)) (RefFailed Refs.Locked) (RefFailed . Refs.RefIO)
+
+-- | Read a ref, returning 'Nothing' when it does not exist and failing on
+-- any other ref error (such as corruption or I/O).
+lookupRef :: Env -> Name -> ExceptT AkyuuError IO (Maybe Ref)
+lookupRef env n = do
+  r <- liftIO (readRef env n)
+  case r of
+    Right ref -> pure (Just ref)
+    Left (RefFailed (Refs.NoSuchRef _)) -> pure Nothing
+    Left e -> throwE e
 
 -- New memories ---------------------------------------------------------
 
@@ -233,7 +263,7 @@ addUnderRef env n new = runExceptT $ do
   linkable env new
   m <- buildNow new
   ref <- ExceptT $
-    withMutation (Store.storeRoot (envStore env)) (RefFailed Refs.Locked) (RefFailed . Refs.RefIO) $ \held ->
+    withRefMutation env $ \held ->
       Refs.updateRef held (envRefs env) n Refs.MustBeAbsent createError (fmap (first StoreFailed) (Store.addWith held (envStore env) m))
   let i = current ref
   liftIO (embedNew env i (newBody new))
@@ -246,17 +276,17 @@ addUnderRef env n new = runExceptT $ do
 -- tombstone for it, or else 'NotFound'.
 --
 -- 'Pruned' also holds the memories that replace the deleted one
--- ('Akyuu.Query.resolve'). The graph comes from 'Akyuu.GC.snapshot', which
--- writes nothing, so a read-only caller can use this. If the graph cannot be
--- read, the set is empty and the error is still 'Pruned'.
+-- ('Akyuu.Query.resolve'). The graph comes from 'Akyuu.Snapshot.graphSnapshot',
+-- which writes nothing, so a read-only caller can use this. If the graph cannot
+-- be read, the set is empty and the error is still 'Pruned'.
 missing :: Env -> Id -> ExceptT AkyuuError IO a
 missing env i = do
-  t <- gc (GC.lookupTombstone (envStore env) i)
+  t <- tombstone (Tombstone.lookupTombstone (envStore env) i)
   case t of
     Nothing -> throwE (StoreFailed (NotFound i))
     Just tomb -> do
-      snap <- liftIO (GC.graphSnapshot (envCache env) (envStore env))
-      let successors = either (const Set.empty) (Query.resolve i) snap
+      s <- liftIO (Snapshot.graphSnapshot (envCache env) (envStore env))
+      let successors = either (const Set.empty) (Query.resolve i) s
       throwE (Pruned i tomb successors)
 
 -- | Read a memory, and check its hash ('Akyuu.Store.getVerified').
@@ -342,11 +372,8 @@ withoutSupersedes = Set.filter (\(Edge t _) -> t /= Supersedes)
 -- lost without a word.
 linkable :: Env -> NewMemory -> ExceptT AkyuuError IO ()
 linkable env n = forM_ (Set.toAscList (newAboutRefs n)) $ \r -> do
-  there <- liftIO (readRef env r)
-  case there of
-    Right _ -> pure ()
-    Left (RefFailed (Refs.NoSuchRef _)) -> throwE (BadInput ("The ref " <> Refs.nameText r <> " does not exist. An about-ref link names a ref that exists."))
-    Left e -> throwE e
+  there <- lookupRef env r
+  when (there == Nothing) (throwE (BadInput ("The ref " <> Refs.nameText r <> " does not exist. An about-ref link names a ref that exists.")))
 
 -- | Read a ref.
 readRef :: Env -> Name -> IO (Either AkyuuError Ref)
@@ -358,7 +385,7 @@ readRef env n = runExceptT (refs (Refs.getRef (envRefs env) n))
 -- be in the store, so that no ref points at nothing.
 setRefTo :: Env -> Name -> Expected -> Id -> IO (Either AkyuuError Ref)
 setRefTo env n ex i =
-  withMutation (Store.storeRoot (envStore env)) (RefFailed Refs.Locked) (RefFailed . Refs.RefIO) $ \held -> runExceptT $ do
+  withRefMutation env $ \held -> runExceptT $ do
     there <- store (Store.exists (envStore env) i)
     unless there (missing env i)
     ExceptT (Refs.updateRef held (envRefs env) n ex RefFailed (pure (Right i)))
@@ -377,24 +404,23 @@ listRefValues env = runExceptT $ do
   names <- ExceptT (listRefNames env)
   forM names $ \n -> (,) n . current <$> ExceptT (readRef env n)
 
--- | The first line of the body of each memory, cut to 80 characters. A memory
--- that cannot be read has no entry: this is for a list, which must not fail
--- for one bad memory.
+-- | The first line of the body of each memory, cut to 80 characters. Reads
+-- from the cache when present and falls back to the store for uncached ids.
+-- A memory that cannot be read has no entry: this is for a list, which must
+-- not fail for one bad memory.
 firstLines :: Env -> [Id] -> IO (Map.Map Id Text)
 firstLines env is = do
-  rs <- forM (Set.toList (Set.fromList is)) $ \i -> do
+  let unique = Set.toList (Set.fromList is)
+  cached <- either (const Map.empty) (Map.map (headline 80 . Cache.sumFirstLine)) <$> Cache.summariesFor (envCache env) unique
+  let uncached = filter (`Map.notMember` cached) unique
+  extra <- forM uncached $ \i -> do
     r <- getMemory env i
-    pure (either (const []) (\m -> [(i, cut (memBody m))]) r)
-  pure (Map.fromList (concat rs))
-  where
-    cut b = case filter (not . T.null) (map T.strip (T.lines b)) of
-      (l : _) | T.length l > 80 -> T.take 79 l <> "…"
-      (l : _) -> l
-      [] -> ""
+    pure (either (const []) (\m -> [(i, headline 80 (memBody m))]) r)
+  pure (Map.union cached (Map.fromList (concat extra)))
 
 -- | Pin a memory, so that GC keeps it. Pinning twice is the same as once.
 --
--- "Akyuu.GC" allows a pin for an object that is not in the store. This
+-- "Akyuu.Pins" allows a pin for an object that is not in the store. This
 -- function does not: the person gave an id, and an id that nothing has is
 -- most likely a typo. It gives the same error as 'setRefTo'.
 pinMemory :: Env -> Id -> IO (Either AkyuuError ())
@@ -402,17 +428,17 @@ pinMemory env i =
   withMutation (Store.storeRoot (envStore env)) (GCFailed GC.GCLocked) (GCFailed . GC.GCIO) $ \held -> runExceptT $ do
     there <- store (Store.exists (envStore env) i)
     unless there (missing env i)
-    gc (GC.pinWith held (envStore env) i)
+    pins (Pins.pinWith held (envStore env) i)
 
 -- | Remove a pin. An id that is not pinned is not an error. The memory does
 -- not have to be in the store, so a person can remove the pin of a memory
 -- that GC deleted.
 unpinMemory :: Env -> Id -> IO (Either AkyuuError ())
-unpinMemory env i = runExceptT (gc (GC.unpin (envStore env) i))
+unpinMemory env i = runExceptT (pins (Pins.unpin (envStore env) i))
 
 -- | All the pinned ids, sorted.
 listPinned :: Env -> IO (Either AkyuuError [Id])
-listPinned env = runExceptT (Set.toAscList <$> gc (GC.listPins (envStore env)))
+listPinned env = runExceptT (Set.toAscList <$> pins (Pins.listPins (envStore env)))
 
 -- Ids that a person typed --------------------------------------------------
 
@@ -495,9 +521,10 @@ searchMemories env = searchMemoriesMode env Fused
 -- Command and persistence failures are best effort; cancellation propagates.
 -- Configuration, all chunks and the write share at most 5 seconds.
 -- @akyuu embed@ fills what this missed.
+-- | Embed one new memory, using the config loaded in 'Env'.
 embedNew :: Env -> Id -> Text -> IO ()
 embedNew env i body =
-  Embed.embedOptionalFromConfig (Embed.vectorsPath (Store.storeRoot (envStore env))) i body
+  Embed.embedOptionalWith (Embed.vectorsPath (Store.storeRoot (envStore env))) (envConfig env) i body
 
 -- | What a search uses: only the words ('TextOnly'), the words and the
 -- meaning together ('Fused'), or only the meaning ('MeaningOnly'). The last
@@ -543,27 +570,29 @@ withVectors env act = do
           (either (pure . Left) (fmap Right . act))
   pure (either Left (either Left id) r)
 
+-- | Run a vector-table action with the configured embedder, if one is set.
+withConfiguredVectors :: Env -> (Embed.Embedder -> Embed.VectorStore -> IO a) -> IO (Maybe (Embed.Embedder, Either Text a))
+withConfiguredVectors env act = case Embed.embedderFromConfig (envConfig env) of
+  Nothing -> pure Nothing
+  Just e -> Just . (e,) <$> withVectors env (act e)
+
 -- | The memories nearest to a query in meaning, if the embedding command is
 -- set and works. The other result is the notes for the person.
 meaningFor :: Env -> Bool -> Text -> IO (Maybe Query.Semantic, [Cache.Correction])
 meaningFor env only q = do
-  rc <- Config.loadConfig
-  case Embed.embedderFromConfig <$> rc of
-    Left err -> unavailable (Config.describeConfigError err)
-    Right Nothing -> pure (Nothing, [Cache.MeaningUnavailable "No embedding profile is set (see akyuu config)." | only])
-    Right (Just e) -> do
-      stored <- withVectors env (\vs -> Embed.loadVectors vs (Embed.embModel e))
-      case stored of
+  loaded <- withConfiguredVectors env (\e vs -> Embed.loadVectors vs (Embed.embModel e))
+  case loaded of
+    Nothing -> pure (Nothing, [Cache.MeaningUnavailable "No embedding profile is set (see akyuu config)." | only])
+    Just (_, Left why) -> unavailable why
+    Just (_, Right []) -> unavailable "No memory has a vector yet. Run: akyuu embed"
+    Just (e, Right vs) -> do
+      r <- Embed.runEmbedder e Embed.QueryText q
+      let minScore = fromMaybe (-1) (Embed.embMin e)
+      case r of
         Left why -> unavailable why
-        Right [] -> unavailable "No memory has a vector yet. Run: akyuu embed"
-        Right vs -> do
-          r <- Embed.runEmbedder e Embed.QueryText q
-          let minScore = fromMaybe (-1) (Embed.embMin e)
-          case r of
-            Left why -> unavailable why
-            Right v -> do
-              let ids = take 20 [i | (i, s) <- Embed.rankBySimilarity v vs, s >= minScore]
-              pure (Just (Query.Semantic ids only), [])
+        Right v -> do
+          let ids = take 20 [i | (i, s) <- Embed.rankBySimilarity v vs, s >= minScore]
+          pure (Just (Query.Semantic ids only), [])
   where
     unavailable why = pure (Nothing, [Cache.MeaningUnavailable why])
 
@@ -715,13 +744,12 @@ initStore :: Env -> Name -> Name -> IO (Either AkyuuError [Text])
 initStore env policyRef manifestRef = runExceptT $ do
   logRef <- either (throwE . BadInput . T.pack . show) pure (Refs.mkName "me/log")
   let one n body kind = do
-        there <- liftIO (readRef env n)
+        there <- lookupRef env n
         case there of
-          Right _ -> pure ("kept " <> Refs.nameText n <> " (it exists)")
-          Left (RefFailed (Refs.NoSuchRef _)) -> do
+          Just _ -> pure ("kept " <> Refs.nameText n <> " (it exists)")
+          Nothing -> do
             i <- ExceptT (addUnderRef env n NewMemory {newKind = kind, newAgent = "akyuu", newEdges = Set.empty, newBody = body, newAboutRefs = Set.empty})
             pure ("made " <> Refs.nameText n <> " " <> Id.render i)
-          Left e -> throwE e
   a <- one policyRef Init.defaultPolicy "instruction"
   b <- one manifestRef (Init.defaultManifest (Refs.nameText policyRef) (Refs.nameText logRef)) "instruction"
   pure [a, b]
@@ -769,13 +797,13 @@ statusOf :: Env -> FilePath -> Name -> Name -> IO (Either AkyuuError StatusRepor
 statusOf env root manifestRef policyRef = runExceptT $ do
   ids <- store (Store.list (envStore env))
   rs <- ExceptT (listRefValues env)
-  pins <- ExceptT (listPinned env)
+  pins' <- ExceptT (listPinned env)
   manifest <- liftIO $ do
-    r <- readRef env manifestRef
+    r <- runExceptT (lookupRef env manifestRef)
     case r of
-      Left (RefFailed (Refs.NoSuchRef _)) -> pure (Left "no such ref: context has no tiers.")
+      Right Nothing -> pure (Left "no such ref: context has no tiers.")
       Left e -> pure (Left (describe e))
-      Right ref -> do
+      Right (Just ref) -> do
         m <- getMemory env (current ref)
         pure $ case m of
           Left e -> Left (describe e)
@@ -783,22 +811,22 @@ statusOf env root manifestRef policyRef = runExceptT $ do
             Left e -> Left (describeTierError e)
             Right mf -> Right (tierNames mf, placeLines mf)
   let policyThere = policyRef `elem` map fst rs
-  cfg <- ExceptT (first (BadConfig . Config.describeConfigError) <$> Config.loadConfig)
-  emb <- liftIO $ case Embed.embedderFromConfig cfg of
-    Nothing -> pure Nothing
-    Just e -> do
-      r <- withVectors env $ \vs -> do
-        n <- Set.size . Set.intersection (Set.fromList ids) <$> Embed.storedIds vs (Embed.embModel e)
-        known <- Embed.storedFingerprint vs (Embed.embModel e)
-        pure (n, maybe False (/= Embed.fingerprint e) known)
-      pure (Just (EmbedStatus (Embed.embProfile e) (Embed.embModel e) (fst <$> r) (either (const False) snd r)))
+      cfg = envConfig env
+  emb <- liftIO $ do
+    loaded <- withConfiguredVectors env $ \e vs -> do
+      n <- Set.size . Set.intersection (Set.fromList ids) <$> Embed.storedIds vs (Embed.embModel e)
+      known <- Embed.storedFingerprint vs (Embed.embModel e)
+      pure (n, maybe False (/= Embed.fingerprint e) known)
+    pure $ case loaded of
+      Nothing -> Nothing
+      Just (e, r) -> Just (EmbedStatus (Embed.embProfile e) (Embed.embModel e) (fst <$> r) (either (const False) snd r))
   git <- liftIO (doesDirectoryExist (root </> ".git"))
   pure
     StatusReport
       { stRoot = root,
         stMemories = length ids,
         stRefs = length rs,
-        stPins = length pins,
+        stPins = length pins',
         stManifest = (manifestRef, manifest),
         stPolicy = (policyRef, policyThere),
         stEmbed = emb,
@@ -860,7 +888,7 @@ verifyStore env = runExceptT $ do
   case others of
     (e : _) -> throwE (StoreFailed e)
     [] -> pure ()
-  tombs <- traverse (\i -> (,) i <$> gc (GC.lookupTombstone s i)) (Set.toAscList (Graph.dangling g `Set.difference` Set.fromList ids))
+  tombs <- traverse (\i -> (,) i <$> tombstone (Tombstone.lookupTombstone s i)) (Set.toAscList (Graph.dangling g `Set.difference` Set.fromList ids))
   -- GC moves an object to the trash first, and writes its tombstone when it
   -- deletes the file. In between, the object has neither file nor tombstone.
   inTrash <- liftIO (Set.fromList <$> filterM (doesFileExist . Store.trashPath s) [i | (i, Nothing) <- tombs])
@@ -921,7 +949,7 @@ checkStore env = checkStoreWith env (GC.keepGenerations GC.defaultPolicy)
 checkStoreWith :: Env -> Int -> CheckOptions -> IO (Either AkyuuError [Finding])
 checkStoreWith env generations o = runExceptT $ do
   let s = envStore env
-  g <- gc (GC.graphSnapshot (envCache env) s)
+  g <- snap (Snapshot.graphSnapshot (envCache env) s)
   roots <- gc (GC.readRoots GC.defaultPolicy {GC.keepGenerations = generations} (envRefs env) s)
   judged <- either (const []) (map fst) <$> liftIO (Review.listReviews s)
   ms <- liftIO (traverse (\i -> fmap ((,) i) . either (const Nothing) Just <$> Store.get s i) (Set.toAscList (Graph.heads g)))
@@ -1030,10 +1058,10 @@ data ContextReport = ContextReport
 -- and a tier that it does not have, are errors, with a text that says what
 -- to do. It writes nothing and does not sync the cache.
 contextFor :: Env -> Name -> Text -> Maybe Place -> [Name] -> IO (Either AkyuuError ContextReport)
-contextFor env manifestRef tier place extra = do
-  mrefE <- readRef env manifestRef
-  case mrefE of
-    Left (RefFailed (Refs.NoSuchRef _)) -> runExceptT $ do
+contextFor env manifestRef tier place extra = runExceptT $ do
+  mref <- lookupRef env manifestRef
+  case mref of
+    Nothing -> do
       -- No manifest yet (a new store): the extra refs, and a hint.
       all' <- ExceptT (listRefValues env)
       let held = Map.fromList all'
@@ -1042,37 +1070,21 @@ contextFor env manifestRef tier place extra = do
         Nothing -> pure (Absent n)
         Just i -> Present n i <$> ExceptT (getMemory env i)
       pure ContextReport {ctxTier = tier, ctxEntries = NoManifest manifestRef : entries, ctxOthers = [n | (n, _) <- all', n `notElem` wanted]}
-    Left e -> pure (Left e)
-    Right mref -> contextWithManifest env manifestRef mref tier place extra
+    Just ref -> ExceptT (contextWithManifest env manifestRef ref tier place extra)
 
 contextWithManifest :: Env -> Name -> Ref -> Text -> Maybe Place -> [Name] -> IO (Either AkyuuError ContextReport)
 contextWithManifest env manifestRef mref tier place extra = runExceptT $ do
   m <- ExceptT (getMemory env (current mref))
   manifest <- either (throwE . BadInput . describeTierError) pure (parseManifest (memBody m))
-  names <- case tierRefs tier manifest of
-    Just rs -> pure rs
-    Nothing ->
-      throwE . BadInput $
-        "There is no tier " <> quoted tier <> " in the manifest. It has: " <> T.intercalate ", " (tierNames manifest) <> "."
+  wanted <- either (throwE . BadInput . describeExpandError) pure (expand manifest tier place extra)
   all' <- ExceptT (listRefValues env)
-  let here = maybe [] (`placeRefs` manifest) place
-      wanted = nubOrd (names <> here <> extra)
-      held = Map.fromList all'
+  let held = Map.fromList all'
   entries <- forM wanted $ \n -> case Map.lookup n held of
     Nothing -> pure (Absent n)
     Just i -> do
       mem <- ExceptT (getMemory env i)
       pure (Present n i mem)
   pure ContextReport {ctxTier = tier, ctxEntries = entries, ctxOthers = [n | (n, _) <- all', n `notElem` wanted, n /= manifestRef]}
-  where
-    quoted t = "'" <> t <> "'"
-
-describeTierError :: TierError -> Text
-describeTierError e = case e of
-  NoColon n l -> "The manifest has no ':' on line " <> T.pack (show n) <> ": '" <> l <> "'."
-  BadTierName n l -> "The manifest has a bad tier name on line " <> T.pack (show n) <> ": '" <> l <> "'."
-  BadLogRefs n l -> "The manifest log line " <> T.pack (show n) <> " must name exactly one ref: '" <> l <> "'."
-  BadTierRef n r _ -> "The manifest has a bad ref name on line " <> T.pack (show n) <> ": '" <> r <> "'."
 
 -- Episodes -------------------------------------------------------------
 
@@ -1108,15 +1120,10 @@ appendEpisode env n nm = runExceptT $ do
   linkable env nm
   m <- buildNow nm
   i <- ExceptT $
-    withMutation (Store.storeRoot (envStore env)) (RefFailed Refs.Locked) (RefFailed . Refs.RefIO) $ \held -> runExceptT $ do
-      there <- liftIO (readRef env n)
-      case there of
-        Left (RefFailed (Refs.NoSuchRef _))
-          | count DerivedFrom == 1 ->
-              throwE (BadInput "The first episode of a log cannot have exactly one derived_from edge: older logs link their episodes that way. Give it in the next episode, or use about or refines.")
-        Left (RefFailed (Refs.NoSuchRef _)) -> pure ()
-        Left e -> throwE e
-        Right _ -> pure ()
+    withRefMutation env $ \held -> runExceptT $ do
+      there <- lookupRef env n
+      when (there == Nothing && count DerivedFrom == 1) $
+        throwE (BadInput "The first episode of a log cannot have exactly one derived_from edge: older logs link their episodes that way. Give it in the next episode, or use about or refines.")
       withExceptT fromSupersede (ExceptT (Episode.appendWith held (envStore env) (envRefs env) n m))
   liftIO (embedNew env i (newBody nm))
   pure i
@@ -1166,11 +1173,10 @@ readLevels env n = runExceptT $ do
     above :: Int -> ExceptT AkyuuError IO [Levels.Chain]
     above k = do
       r <- levelName n k
-      there <- liftIO (readRef env r)
+      there <- lookupRef env r
       case there of
-        Left (RefFailed (Refs.NoSuchRef _)) -> pure []
-        Left e -> throwE e
-        Right ref -> (:) <$> walkRef ref <*> above (k + 1)
+        Nothing -> pure []
+        Just ref -> (:) <$> walkRef ref <*> above (k + 1)
 
 -- | The ref of a level of a log ('Akyuu.Levels.levelRef').
 levelName :: Name -> Int -> ExceptT AkyuuError IO Name
@@ -1225,12 +1231,7 @@ data Revision = Revision Text (Maybe (Set Name))
 -- | The ref of a topic. A topic that does not exist is an error that names
 -- the names that are near.
 topicRef :: Env -> Name -> ExceptT AkyuuError IO Ref
-topicRef env n = do
-  r <- liftIO (readRef env n)
-  case r of
-    Left (RefFailed (Refs.NoSuchRef _)) -> noTopic env n
-    Left e -> throwE e
-    Right ref -> pure ref
+topicRef env n = lookupRef env n >>= maybe (noTopic env n) pure
 
 -- | The error for a topic that does not exist, with the names that are
 -- near the one that was given.
@@ -1303,13 +1304,12 @@ relatedTopics env manifestRef cfg leaveOut self = either (const []) id <$> runEx
 -- Without an embedder, or when the table cannot be read, there are none.
 chunkVectors :: Env -> [Id] -> IO (Map.Map Id [Embed.Vector])
 chunkVectors env ids = do
-  rc <- Config.loadConfig
-  case Embed.embedderFromConfig <$> rc of
-    Right (Just e) -> do
-      stored <- withVectors env (\vs -> Embed.loadVectors vs (Embed.embModel e))
-      let wanted = Set.fromList ids
-      pure (either (const Map.empty) (Map.fromListWith (<>) . map (\(i, v) -> (i, [v])) . filter ((`Set.member` wanted) . fst)) stored)
-    _ -> pure Map.empty
+  loaded <- withConfiguredVectors env (\e vs -> Embed.loadVectors vs (Embed.embModel e))
+  let wanted = Set.fromList ids
+  pure $ case loaded of
+    Just (_, Right stored) ->
+      Map.fromListWith (<>) [(i, [v]) | (i, v) <- stored, i `Set.member` wanted]
+    _ -> Map.empty
 
 -- | Search, and show the hits as topics, at most this many.
 --
@@ -1342,19 +1342,16 @@ recallQuery env limit q = runExceptT $ do
 -- current memory of every other ref, so it costs a read for each topic.
 rememberTopic :: Env -> Name -> Text -> Text -> Text -> Set Name -> IO (Either AkyuuError (Id, [Name]))
 rememberTopic env topic agent kind text about = runExceptT $ do
-  there <- liftIO (readRef env topic)
-  case there of
-    Right ref -> do
-      m <- ExceptT (getMemory env (current ref))
-      let (start, _) = Topic.cutText 100 (T.strip (T.takeWhile (/= '\n') (T.strip (memBody m))))
-      throwE . BadInput $
-        "The topic '"
-          <> Refs.nameText topic
-          <> "' exists. Its text starts: "
-          <> start
-          <> " Use add_to to add a line, revise to change a part, or replace to rewrite it."
-    Left (RefFailed (Refs.NoSuchRef _)) -> pure ()
-    Left e -> throwE e
+  there <- lookupRef env topic
+  forM_ there $ \ref -> do
+    m <- ExceptT (getMemory env (current ref))
+    let (start, _) = Topic.cutText 100 (T.strip (T.takeWhile (/= '\n') (T.strip (memBody m))))
+    throwE . BadInput $
+      "The topic '"
+        <> Refs.nameText topic
+        <> "' exists. Its text starts: "
+        <> start
+        <> " Use add_to to add a line, revise to change a part, or replace to rewrite it."
   i <- ExceptT (addUnderRef env topic NewMemory {newKind = kind, newAgent = agent, newEdges = Set.empty, newBody = text, newAboutRefs = about})
   heads <- ExceptT (listRefValues env)
   texts <- liftIO . fmap catMaybes . forM [(n, hi) | (n, hi) <- heads, n /= topic] $ \(n, hi) -> do
@@ -1450,6 +1447,18 @@ retryLocked n act = do
 
 -- The refs of the policy and the manifest ------------------------------------
 
+-- | The ref of the policy from an option, else from a loaded config.
+policyRefOf :: Config.Config -> Maybe Name -> Either AkyuuError Name
+policyRefOf = refFromLoadedConfig Config.cfgPolicyRef
+
+-- | The ref of the manifest of the tiers from an option, else from a loaded config.
+tiersRefOf :: Config.Config -> Maybe Name -> Either AkyuuError Name
+tiersRefOf = refFromLoadedConfig Config.cfgTiersRef
+
+refFromLoadedConfig :: (Config.Config -> Config.Sourced Text) -> Config.Config -> Maybe Name -> Either AkyuuError Name
+refFromLoadedConfig _ _ (Just n) = Right n
+refFromLoadedConfig get c Nothing = let t = Config.sValue (get c) in first (BadName t) (Refs.mkName t)
+
 -- | The ref of the policy of the store: the given name, then the variable
 -- @AKYUU_POLICY_REF@, then @policy-ref@ of the config file, then
 -- @policy/memory@ (see "Akyuu.Config").
@@ -1469,4 +1478,4 @@ refFromConfig get Nothing = do
   rc <- Config.loadConfig
   pure $ case rc of
     Left e -> Left (BadConfig (Config.describeConfigError e))
-    Right c -> let t = Config.sValue (get c) in first (BadName t) (Refs.mkName t)
+    Right c -> refFromLoadedConfig get c Nothing

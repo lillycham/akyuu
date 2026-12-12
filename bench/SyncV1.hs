@@ -10,7 +10,7 @@ import Akyuu.Fs (AtomicStep (TemporaryWritten))
 import Akyuu.Graph (Edge (Edge), EdgeType (DerivedFrom, Follows))
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (memoryId, mkMemory, renderMemory)
-import Akyuu.Ops (NewMemory (NewMemory))
+import Akyuu.NewMemory (NewMemory (NewMemory))
 import Akyuu.Refs (Name, mkName)
 import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId), checkpointObjects, pendingEvents, pendingObjects)
 import Akyuu.Sync.Context qualified as Context

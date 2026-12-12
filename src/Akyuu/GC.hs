@@ -87,6 +87,9 @@ module Akyuu.GC
 
     -- * Errors
     GCError (..),
+    fromPinError,
+    fromTombstoneError,
+    fromSnapshotError,
 
     -- * Sweep
     SweepReport (..),
@@ -115,49 +118,31 @@ where
 
 import Akyuu.Cache (Cache, CacheError, SyncReport)
 import Akyuu.Cache qualified as Cache
-import Akyuu.Fs (atomicWrite, ifMissing, tryWith)
-import Akyuu.Graph (EdgeType, Graph, nodes, predecessors, reachable, retains, singleton, successors)
+import Akyuu.Fs (ifMissing, tryWith)
+import Akyuu.Graph (EdgeType, Graph, nodes, predecessors, reachable, retains, successors)
 import Akyuu.Id (Id)
-import Akyuu.Id qualified as Id
-import Akyuu.Memory (Memory (memEdges), timeFormat)
-import Akyuu.Mutation (Mutation, checkMutation, withMutation)
+import Akyuu.Mutation (Mutation, withMutation)
+import Akyuu.Pins (PinError (PinIO, PinLocked), pinPath)
+import Akyuu.Pins qualified as Pins
 import Akyuu.Refs (RefError (NoSuchRef), Refs, getRef, listRefs, openRefs, retained)
+import Akyuu.Snapshot (SnapshotError (SnapshotCache, SnapshotIO, SnapshotStore))
+import Akyuu.Snapshot qualified as Snapshot
 import Akyuu.Store (Store, StoreError (NotFound), objectPath, storeRoot, trashPath)
 import Akyuu.Store qualified as Store
+import Akyuu.Tombstone (Tombstone (Tombstone, prunedAt), TombstoneError (TombstoneCorrupt, TombstoneIO), TombstoneParseError (BadTombstone, TombstoneNotUtf8), parseTombstone, renderTombstone, tombstonePath, trashId, writeTombstone)
+import Akyuu.Tombstone qualified as Tombstone
 import Control.Exception (IOException)
 import Control.Monad (unless)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT, withExceptT)
 import Data.Bifunctor (first)
-import Data.ByteString (ByteString)
-import Data.ByteString qualified as BS
-import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
+import Data.Maybe (catMaybes, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
-import Data.Text (Text)
-import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
-import Data.Time
-  ( NominalDiffTime,
-    UTCTime,
-    defaultTimeLocale,
-    diffUTCTime,
-    formatTime,
-    getCurrentTime,
-    nominalDay,
-    parseTimeM,
-  )
-import System.Directory
-  ( createDirectoryIfMissing,
-    doesFileExist,
-    getModificationTime,
-    listDirectory,
-    removeFile,
-    setModificationTime,
-  )
+import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime, nominalDay)
+import System.Directory (doesFileExist, getModificationTime, listDirectory, removeFile, setModificationTime)
 import System.FilePath ((</>))
 
 -- Liveness -------------------------------------------------------------
@@ -268,40 +253,27 @@ readRefRoots n rs = runExceptT $ do
 
 -- Pins -----------------------------------------------------------------
 
--- | The directory of the pins: @\<root\>/pins@.
-pinsDir :: Store -> FilePath
-pinsDir s = storeRoot s </> "pins"
-
--- | The file of a pin: @\<root\>/pins/sha256-…@. The file is empty. Its name
--- is the pin.
---
--- This function is pure: it does not look at the disk.
-pinPath :: Store -> Id -> FilePath
-pinPath s i = pinsDir s </> T.unpack (Id.render i)
+-- | Lift a 'PinError' into 'GCError'.
+fromPinError :: PinError -> GCError
+fromPinError (PinIO e) = GCIO e
+fromPinError PinLocked = GCLocked
 
 -- | Pin an object, so that GC keeps it and what it retains. Pinning an object
 -- twice is the same as once. The object does not have to be in the store.
 pin :: Store -> Id -> IO (Either GCError ())
-pin s i = withGCLock s $ \held -> pinWith held s i
+pin s i = first fromPinError <$> Pins.pin s i
 
 -- | Pin under the mutation lock of a compound operation.
 pinWith :: Mutation -> Store -> Id -> IO (Either GCError ())
-pinWith held s i = tryIO $ do
-  checkMutation held (storeRoot s)
-  createDirectoryIfMissing True (pinsDir s)
-  atomicWrite (pinPath s i) BS.empty
+pinWith held s i = first fromPinError <$> Pins.pinWith held s i
 
 -- | Remove a pin. If the object is not pinned, the function does nothing.
 unpin :: Store -> Id -> IO (Either GCError ())
-unpin s i = withGCLock s $ \_ -> tryIO $ ifMissing () (removeFile (pinPath s i))
+unpin s i = first fromPinError <$> Pins.unpin s i
 
--- | All the pins. If there is no @pins@ directory, there are no pins. The
--- function skips each name that is not an 'Id', for example a temporary
--- file of 'atomicWrite'.
+-- | All the pins. See 'Akyuu.Pins.listPins'.
 listPins :: Store -> IO (Either GCError (Set Id))
-listPins s = tryIO $ do
-  names <- ifMissing [] (listDirectory (pinsDir s))
-  pure $ Set.fromList $ mapMaybe (either (const Nothing) Just . Id.parse . T.pack) names
+listPins s = first fromPinError <$> Pins.listPins s
 
 -- The plan -------------------------------------------------------------
 
@@ -479,72 +451,25 @@ pathTo parents = go []
 
 -- Inputs from disk ------------------------------------------------------
 
--- | When each of these objects came into the store: the modification time
--- of its file.
---
--- GC uses the file time, not the @created@ header of the memory. An agent
--- writes @created@, and it can be old (an import) or wrong (a bad clock).
--- The file time says when the object came to /this/ store, and the grace
--- period is about that. A rename to @trash@ keeps the file time, so 'sweep'
--- sets it again.
---
--- 'Akyuu.Store.add' of an object that is already there sets its file time to
--- now. So an agent that adds an old object again gets the grace period too.
---
--- An object that is gone between 'Akyuu.Store.list' and the read is left
--- out, so it counts as young.
-timesOf :: (Foldable f) => Store -> f Id -> IO (Either GCError (Map Id UTCTime))
-timesOf s ids = tryIO $ Map.fromList . catMaybes <$> traverse age (toList ids)
-  where
-    age i = ifMissing Nothing (Just . (i,) <$> getModificationTime (objectPath s i))
+-- | Lift a 'SnapshotError' into 'GCError'.
+fromSnapshotError :: SnapshotError -> GCError
+fromSnapshotError (SnapshotIO e) = GCIO e
+fromSnapshotError (SnapshotStore e) = GCStore e
+fromSnapshotError (SnapshotCache e) = GCCache e
 
 -- | Add to a graph each object of the store that is not a node of it yet.
---
--- The function lists the store and reads only the new objects, so it is
--- cheap when few objects are new. An object that is gone before the read is
--- skipped. Any other store error stops it: GC cannot know the edges of an
--- object that it cannot read, so it must not guess.
+-- See 'Akyuu.Snapshot.extendGraph'.
 extendGraph :: Store -> Graph -> IO (Either GCError Graph)
-extendGraph s g = runExceptT $ do
-  ids <- withExceptT GCStore (ExceptT (Store.list s))
-  ExceptT (extendGraphWith s ids g)
-
-extendGraphWith :: Store -> [Id] -> Graph -> IO (Either GCError Graph)
-extendGraphWith s ids g = runExceptT $ do
-  new <- catMaybes <$> traverse (ExceptT . fetch) (filter (`Set.notMember` nodes g) ids)
-  pure (g <> foldMap (\(i, m) -> singleton i (Set.toList (memEdges m))) new)
-  where
-    fetch i = do
-      r <- Store.get s i
-      pure $ case r of
-        Left (NotFound _) -> Right Nothing
-        Left e -> Left (GCStore e)
-        Right m -> Right (Just (i, m))
+extendGraph s g = first fromSnapshotError <$> Snapshot.extendGraph s g
 
 -- | Read the graph without stating every object file for its modification time.
+-- See 'Akyuu.Snapshot.graphSnapshot'.
 graphSnapshot :: Cache -> Store -> IO (Either GCError Graph)
-graphSnapshot c s = runExceptT $ do
-  cached <- withExceptT GCCache (ExceptT (Cache.loadGraph c))
-  ExceptT (extendGraph s cached)
+graphSnapshot c s = first fromSnapshotError <$> Snapshot.graphSnapshot c s
 
--- | Read the graph and the ages that 'plan' needs. This function writes
--- nothing: not the store, and not the cache.
---
--- The steps are: 'Akyuu.Cache.loadGraph', then 'extendGraph' with the
--- objects that the cache does not have yet, then the file times. So the graph
--- holds every object of the store, also if the cache is out of date. An
--- object that comes later is not in the graph, so 'plan' cannot collect it.
---
--- The cache can also hold a memory that is no longer in the store. It has no
--- file time, so it counts as young: 'plan' does not return it, and it keeps
--- what it retains. This is safe. 'sweepAndSync' brings the cache up to date.
+-- | Read the graph and the ages that 'plan' needs. See 'Akyuu.Snapshot.snapshot'.
 snapshot :: Cache -> Store -> IO (Either GCError (Graph, Map Id UTCTime))
-snapshot c s = runExceptT $ do
-  cached <- withExceptT GCCache (ExceptT (Cache.loadGraph c))
-  ids <- withExceptT GCStore (ExceptT (Store.list s))
-  g <- ExceptT (extendGraphWith s ids cached)
-  ages <- ExceptT (timesOf s ids)
-  pure (g, ages)
+snapshot c s = first fromSnapshotError <$> Snapshot.snapshot c s
 
 -- | Plan again, just before a sweep, with what changed since the snapshot.
 -- The result is a subset of the old plan.
@@ -564,7 +489,7 @@ recheck :: Store -> Refs -> Policy -> UTCTime -> Roots -> Graph -> Set Id -> IO 
 recheck s rs p t r g doomed = runExceptT $ do
   g' <- ExceptT (extendGraph s g)
   fresh <- ExceptT (readRoots p rs s)
-  ages <- ExceptT (timesOf s doomed)
+  ages <- withExceptT fromSnapshotError (ExceptT (Snapshot.timesOf s doomed))
   let r' =
         r
           { rootRefs = rootRefs r <> rootRefs fresh,
@@ -643,8 +568,8 @@ validateSweep s p t doomed
   | otherwise = runExceptT $ do
       rs <- withExceptT GCRefs (ExceptT (openRefs (storeRoot s)))
       ids <- withExceptT GCStore (ExceptT (Store.list s))
-      g <- ExceptT (extendGraphWith s ids mempty)
-      ages <- ExceptT (timesOf s ids)
+      g <- withExceptT fromSnapshotError (ExceptT (Snapshot.extendGraphWith s ids mempty))
+      ages <- withExceptT fromSnapshotError (ExceptT (Snapshot.timesOf s ids))
       roots <- ExceptT (readRoots p rs s)
       pure (doomed `Set.intersection` plan p (Observed t ages) roots g)
 
@@ -684,14 +609,6 @@ purge s p t = tryIO $ do
           ifMissing () (removeFile (trashPath s i))
           pure (Just i)
         _ -> pure Nothing
-
--- | Read an 'Id' from the name of a file in @trash@: the text form and
--- @.md@. Other names (for example a file that a person put there) are
--- skipped.
-trashId :: FilePath -> Maybe Id
-trashId n = do
-  stem <- T.stripSuffix ".md" (T.pack n)
-  either (const Nothing) Just (Id.parse stem)
 
 -- | 'sweep', then 'Akyuu.Cache.sync', so that the cache forgets the swept
 -- objects. GC does not call 'Akyuu.Cache.forget' itself. Both steps run
@@ -764,104 +681,21 @@ collect c s rs p temps = withGCLock s $ \held -> runExceptT $ do
   (rep, syn) <- ExceptT (sweepAndSyncUnlocked held c s p t doomed')
   pure RunReport {planned = doomed', swept = rep, synced = syn}
 
--- Tombstones -----------------------------------------------------------
+-- Tombstones and trash -------------------------------------------------
 
--- | A record that GC deleted an object. A dangling link uses it to say
--- "pruned" and not "missing" (which would mean a damaged store).
---
--- The file is @tombstones/sha256-…@, with one line of UTF-8 text:
---
--- > pruned: 2026-10-10T12:00:00Z
---
--- The time is when phase 2 of 'sweep' deleted the object, in UTC, in whole
--- seconds. A tombstone means only "GC deleted this once". An agent can add
--- the same object again later, so check the store first.
-newtype Tombstone = Tombstone
-  { -- | When GC deleted the object.
-    prunedAt :: UTCTime
-  }
-  deriving (Eq, Show)
+-- | Lift a 'TombstoneError' into 'GCError'.
+fromTombstoneError :: TombstoneError -> GCError
+fromTombstoneError (TombstoneIO e) = GCIO e
+fromTombstoneError (TombstoneCorrupt i e) = CorruptTombstone i e
 
--- | Why some bytes are not a valid tombstone.
-data TombstoneParseError
-  = -- | The bytes are not UTF-8 text.
-    TombstoneNotUtf8
-  | -- | The text is not @pruned: \<time\>@. The error holds the text.
-    BadTombstone Text
-  deriving (Eq, Show)
-
--- | Write a tombstone as bytes: @pruned: \<time\>@ and a newline. The time
--- keeps whole seconds only.
-renderTombstone :: Tombstone -> ByteString
-renderTombstone (Tombstone t) =
-  TE.encodeUtf8 ("pruned: " <> T.pack (formatTime defaultTimeLocale timeFormat t) <> "\n")
-
--- | Read a tombstone from bytes. This reverses 'renderTombstone', for a time
--- in whole seconds. The final newline can be missing.
---
--- Like the @created@ header, the time must be in exactly the form that
--- 'renderTombstone' writes.
-parseTombstone :: ByteString -> Either TombstoneParseError Tombstone
-parseTombstone bs = do
-  t <- first (const TombstoneNotUtf8) (TE.decodeUtf8' bs)
-  let line = fromMaybe t (T.stripSuffix "\n" t)
-      bad = Left (BadTombstone t)
-  case T.stripPrefix "pruned: " line of
-    Nothing -> bad
-    Just v -> case parseTimeM False defaultTimeLocale timeFormat (T.unpack v) of
-      Just u | formatTime defaultTimeLocale timeFormat u == T.unpack v -> Right (Tombstone u)
-      _ -> bad
-
--- | The directory of the tombstones: @\<root\>/tombstones@.
-tombstonesDir :: Store -> FilePath
-tombstonesDir s = storeRoot s </> "tombstones"
-
--- | The file of a tombstone: @\<root\>/tombstones/sha256-…@.
---
--- This function is pure: it does not look at the disk.
-tombstonePath :: Store -> Id -> FilePath
-tombstonePath s i = tombstonesDir s </> T.unpack (Id.render i)
-
--- | Write a tombstone. A tombstone that is already there is replaced. This
--- function throws an 'IOException' on failure. 'purge' catches it.
-writeTombstone :: Store -> Id -> Tombstone -> IO ()
-writeTombstone s i t = do
-  createDirectoryIfMissing True (tombstonesDir s)
-  atomicWrite (tombstonePath s i) (renderTombstone t)
-
--- | Read the tombstone of an object. Returns 'Nothing' if there is none.
--- Returns 'CorruptTombstone' if the file is not a valid tombstone.
+-- | Read the tombstone of an object. See 'Akyuu.Tombstone.lookupTombstone'.
 lookupTombstone :: Store -> Id -> IO (Either GCError (Maybe Tombstone))
-lookupTombstone s i = do
-  r <- tryIO $ ifMissing Nothing (Just <$> BS.readFile (tombstonePath s i))
-  pure $ r >>= traverse (first (CorruptTombstone i) . parseTombstone)
+lookupTombstone s i = first fromTombstoneError <$> Tombstone.lookupTombstone s i
 
--- | All the tombstones, sorted by 'Id'. If there is no @tombstones@
--- directory, there are none. The function skips each name that is not an
--- 'Id', for example a temporary file of 'atomicWrite'.
---
--- A tombstone that is not valid is an error for the whole list
--- ('CorruptTombstone'), like a damaged ref in a list of refs. A person then
--- sees that something is wrong, and not only a shorter list.
+-- | All the tombstones, sorted by 'Id'. See 'Akyuu.Tombstone.listTombstones'.
 listTombstones :: Store -> IO (Either GCError [(Id, Tombstone)])
-listTombstones s = do
-  names <- tryIO $ ifMissing [] (listDirectory (tombstonesDir s))
-  case names of
-    Left e -> pure (Left e)
-    Right ns -> runExceptT $ do
-      let ids = Set.toAscList (Set.fromList (mapMaybe (either (const Nothing) Just . Id.parse . T.pack) ns))
-      catMaybes <$> traverse (\i -> fmap ((,) i) <$> ExceptT (lookupTombstone s i)) ids
+listTombstones s = first fromTombstoneError <$> Tombstone.listTombstones s
 
--- Trash ----------------------------------------------------------------
-
--- | The objects in @trash@, sorted by 'Id', each with the time that phase 1
--- of 'sweep' moved it there (the file time, which 'sweep' sets). Phase 2
--- deletes a file when this time is more than 'trashTTL' ago.
---
--- If there is no @trash@ directory, the list is empty. A name that is not an
--- object is skipped. A file that phase 2 deletes during the call is skipped.
+-- | The objects in @trash@, sorted by 'Id'. See 'Akyuu.Tombstone.listTrash'.
 listTrash :: Store -> IO (Either GCError [(Id, UTCTime)])
-listTrash s = tryIO $ do
-  names <- ifMissing [] (listDirectory (storeRoot s </> "trash"))
-  let ids = Set.toAscList (Set.fromList (mapMaybe trashId names))
-  catMaybes <$> traverse (\i -> ifMissing Nothing (Just . (i,) <$> getModificationTime (trashPath s i))) ids
+listTrash s = first fromTombstoneError <$> Tombstone.listTrash s

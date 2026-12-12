@@ -38,6 +38,7 @@ module Akyuu.Embed
     runEmbedder,
     embedText,
     embedOptional,
+    embedOptionalWith,
     embedOptionalFromConfig,
 
     -- * The table
@@ -393,6 +394,11 @@ embedOptional :: FilePath -> Embedder -> Id -> Text -> IO ()
 embedOptional path e i body = do
   start <- getMonotonicTimeNSec
   embedOptionalSince start path e i body
+
+-- | Best-effort vectors using a pre-loaded 'Config' (no config reload).
+embedOptionalWith :: FilePath -> Config -> Id -> Text -> IO ()
+embedOptionalWith path cfg i body =
+  forM_ (embedderFromConfig cfg) $ \e -> embedOptional path e i body
 
 -- | Load configuration within the optional operation's five-second deadline.
 -- Once known, a shorter configured timeout is measured from the same start.

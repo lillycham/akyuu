@@ -5,7 +5,7 @@ module EmbedTests (embedTests) where
 import Akyuu.Config (Config (cfgEmbed), EmbedSettings (esCommand, esCommandEnv, esKey, esQueryPrefix), loadConfig)
 import Akyuu.Embed (Embedder (Embedder, embArgs, embDocumentPrefix, embMaxChars, embQueryPrefix, embTimeout), Role (Document, QueryText), chunkText, closeVectors, cosine, decodeVector, encodeVector, fingerprint, fuse, loadVectors, openVectors, parseVector, pruneVectors, putVectors, rankBySimilarity, recordFingerprint, runEmbedder, storedFingerprint)
 import Akyuu.Embed qualified
-import Akyuu.Ops (EmbedReport (embedChanged, embedded), SearchMode (MeaningOnly, TextOnly), addMemory, addUnderRef, embedMissing, relatedTopics, searchMemoriesMode)
+import Akyuu.Ops (EmbedReport (embedChanged, embedded), Env (envConfig), SearchMode (MeaningOnly, TextOnly), addMemory, addUnderRef, embedMissing, relatedTopics, searchMemoriesMode)
 import Akyuu.Query (Match (matchId), SearchResult (corrections, matches), defaultSearchOptions)
 import Akyuu.Refs (mkName, nameText)
 import Akyuu.Related (Reason (SimilarText), Related (relName, relReason), defaultConfig)
@@ -351,14 +351,15 @@ searchCases =
     "search by meaning"
     AllFinish
     [ testCase "a memory with no word of the query is found by its meaning" $
-        withOpsEnv $ \_ env -> withFakeModel $ do
-          a <- right =<< addMemory env (note "Lilly drinks tea every morning" [])
-          _ <- right =<< addMemory env (note "The compiler is GHC" [])
-          -- The vector of a new memory was made when it was added.
-          r <- right =<< searchMemoriesMode env TextOnly defaultSearchOptions "beverage"
-          map matchId (matches r) @?= []
-          m <- right =<< searchMemoriesMode env MeaningOnly defaultSearchOptions "beverage"
-          take 1 (map matchId (matches m)) @?= [a],
+        withFakeModel $
+          withOpsEnv $ \_ env -> do
+            a <- right =<< addMemory env (note "Lilly drinks tea every morning" [])
+            _ <- right =<< addMemory env (note "The compiler is GHC" [])
+            -- The vector of a new memory was made when it was added.
+            r <- right =<< searchMemoriesMode env TextOnly defaultSearchOptions "beverage"
+            map matchId (matches r) @?= []
+            m <- right =<< searchMemoriesMode env MeaningOnly defaultSearchOptions "beverage"
+            take 1 (map matchId (matches m)) @?= [a],
       testCase "embed fills what is missing, and does it once" $
         withOpsEnv $ \_ env -> do
           _ <- right =<< addMemory env (note "one tea" [])
@@ -402,17 +403,20 @@ searchCases =
         withOpsEnv $ \_ env -> do
           let topic n body = right =<< addUnderRef env (either (error . show) id (mkName n)) (note body [])
           mapM_ (uncurry topic) [("notes/a", "tea at breakfast"), ("notes/b", "tea in the evening"), ("notes/c", "the compiler is GHC"), ("notes/d", "the linker is lld")]
-          e <- withFakeModel (maybe (assertFailure "no embedder") pure =<< embedderNow)
+          cfg <- withFakeModel (either (assertFailure . show) pure =<< loadConfig)
+          e <- maybe (assertFailure "no embedder") pure (Akyuu.Embed.embedderFromConfig cfg)
           _ <- right =<< embedMissing env e
-          let related n = withFakeModel (map (\r -> (nameText (relName r), relReason r)) <$> relatedTopics env (either (error . show) id (mkName "policy/tiers")) defaultConfig Set.empty (either (error . show) id (mkName n)))
+          let env' = env {envConfig = cfg}
+              related n = map (\r -> (nameText (relName r), relReason r)) <$> relatedTopics env' (either (error . show) id (mkName "policy/tiers")) defaultConfig Set.empty (either (error . show) id (mkName n))
           related "notes/a" >>= (@?= [("notes/b", SimilarText)])
           related "notes/c" >>= (@?= [("notes/d", SimilarText)]),
       testCase "a command that fails leaves a text search, with a note" $
         withOpsEnv $ \_ env -> do
           _ <- right =<< addMemory env (note "plain text about tea" [])
           setEnv "AKYUU_EMBED_COMMAND" "exit 1"
-          r <- right =<< searchMemoriesMode env MeaningOnly defaultSearchOptions "tea"
+          cfg <- either (assertFailure . show) pure =<< loadConfig
           unsetEnv "AKYUU_EMBED_COMMAND"
+          r <- right =<< searchMemoriesMode env {envConfig = cfg} MeaningOnly defaultSearchOptions "tea"
           length (matches r) @?= 1
           assertBool "has a note" (not (null (corrections r)))
     ]

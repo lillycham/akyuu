@@ -5,6 +5,7 @@ module ReplicaLogTests (replicaLogTests) where
 import Akyuu.Graph (Edge (Edge), EdgeType (DerivedFrom, Follows))
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
+import Akyuu.Levels qualified as Levels
 import Akyuu.Memory (Memory (memEdges), memoryId, renderMemory)
 import Akyuu.NewMemory (NewMemory (newEdges), buildMemory)
 import Akyuu.Refs (Name, mkName)
@@ -258,6 +259,30 @@ replicaLogTests =
         _ <- summary local 1 (take 3 (drop 1 ids)) "bcd"
         after <- readLevels local logName >>= right
         todo 2 1 after @?= Right [(2, reverse (map fst (logEntries (levelsReads after !! 1))))],
+      testCase "DAG and legacy chain level algorithms agree on clean chains and differ only on overlapping keep" $ withLocal $ \_ local -> do
+        ids <- traverse (append local) ["e1", "e2", "e3", "e4", "e5", "e6"]
+        s1 <- summary local 1 (take 2 ids) "s12"
+        s2 <- summary local 1 (take 2 (drop 2 ids)) "s34"
+        beforeL2 <- readLevels local logName >>= right
+        let chainsBefore = [reverse (logEntries r) | r <- levelsReads beforeL2]
+        todo 2 1 beforeL2 @?= Right [(Levels.runLevel r, map fst (Levels.runMemories r)) | r <- Levels.todo 2 1 chainsBefore]
+        s3 <- summary local 2 [s1, s2] "s1234"
+        levels <- readLevels local logName >>= right
+        let chains = [reverse (logEntries r) | r <- levelsReads levels]
+            legacyItemId (Levels.Episode i _) = (0, i)
+            legacyItemId (Levels.Brief i _) = (0, i)
+            legacyItemId (Levels.Summary k i _ _ _ _) = (k, i)
+        -- Clean chain with keep=1: both select [e6, e5, s3].
+        dagItems <- right (resolution 1 levels)
+        map (\x -> (itemLevel x, itemId x)) dagItems @?= map legacyItemId (Levels.resolution True 1 chains)
+        map itemId dagItems @?= [ids !! 5, ids !! 4, s3]
+        -- Semantic gap when a summary overlaps the kept recent episodes (keep=3):
+        -- DAG keeps disjoint coverage (skips s2/s3 and shows e3, e2/e1 via s1);
+        -- legacy splits the chain first and still emits s3 for the older slice.
+        dagOverlap <- right (resolution 3 levels)
+        assertCover ids dagOverlap
+        map itemId dagOverlap @?= [ids !! 5, ids !! 4, ids !! 3, ids !! 2, s1]
+        map (snd . legacyItemId) (Levels.resolution True 3 chains) @?= [ids !! 5, ids !! 4, ids !! 3, s3],
       testProperty "DAG order is independent of input order and respects every edge" $ \(NonEmpty clocks) ->
         let fixture = generated (take 30 clocks)
          in do

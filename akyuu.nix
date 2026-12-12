@@ -24,6 +24,9 @@ mkDerivation {
     optparse-applicative process sqlite-simple tasty tasty-hunit
     tasty-quickcheck temporary text time unix wai
   ];
+  benchmarkHaskellDepends = [
+    aeson base bytestring containers directory filepath text time
+  ];
   homepage = "https://github.com/lillycham/akyuu";
   description = "A content-addressed memory store for AI agents";
   license = lib.meta.getLicenseFromSpdxId "MIT";

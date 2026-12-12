@@ -1,5 +1,6 @@
 module Akyuu.Id
   ( IdParseError (..),
+    describeIdReason,
     Id,
     fromDigest,
     toBytes,
@@ -112,3 +113,9 @@ parse t = do
     else Left (BadHex hex)
   where
     isLowerHex c = isDigit c || (c >= 'a' && c <= 'f')
+
+-- | The reason of an 'IdParseError', with no full stop.
+describeIdReason :: IdParseError -> Text
+describeIdReason (BadPrefix _) = "it must start with sha256-"
+describeIdReason (BadHex _) = "the part after sha256- must be hex digits"
+describeIdReason (BadLength n) = "it has " <> T.pack (show n) <> " bytes, and an id has 32"

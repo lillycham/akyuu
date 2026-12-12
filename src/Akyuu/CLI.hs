@@ -41,7 +41,7 @@ import Akyuu.Check (CheckOptions (CheckOptions, hubDegree, longLog, minWords, ne
 import Akyuu.Config qualified as Config
 import Akyuu.Disabled qualified as Disabled
 import Akyuu.Embed qualified as Embed
-import Akyuu.Error (AkyuuError (BadConfig, BadInput, BadName), describe, fromBuild)
+import Akyuu.Error (AkyuuError (BadConfig, BadInput, BadName, ReplicaFailed, SyncFailed), describe, fromBuild)
 import Akyuu.Frontend (checkFindings, contextLines, contextOf, neighbourText, readLogWithin, searchLines, sourceShow, walkInterrupted)
 import Akyuu.Fs (tryWith)
 import Akyuu.GC (Policy (Policy, gracePeriod, keepGenerations, trashTTL), defaultPolicy)
@@ -52,7 +52,7 @@ import Akyuu.Levels (LogView (Plain, Resolution, Todo), defaultKeep, defaultSize
 import Akyuu.MCP qualified as MCP
 import Akyuu.Memory (renderMemory)
 import Akyuu.NewMemory (NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), checkField)
-import Akyuu.Ops (Env (envStore), IdSpec, SearchMode (Fused, MeaningOnly, TextOnly), addMemory, addUnderRef, amendMemory, appendEpisode, compareMemories, dryRunGC, embedMissing, evalSearch, getMemory, initStore, listPinned, listRefValues, listReviewed, noteEpisode, parseDuration, parseIdSpec, pinMemory, pruneEmbeddings, readLevels, readRef, reindexCache, resolveId, resolvePolicyRef, resolveRoot, resolveTiersRef, reviewPair, runGC, setRefTo, sourcePointers, statusOf, summariseLog, supersedeMemory, unfoldMemory, unpinMemory, unreviewPair, verifyOk, verifyStore, withEnv)
+import Akyuu.Ops (Env (envConfig, envStore), IdSpec, SearchMode (Fused, MeaningOnly, TextOnly), addMemory, addUnderRef, amendMemory, appendEpisode, compareMemories, dryRunGC, embedMissing, evalSearch, getMemory, initStore, listPinned, listRefValues, listReviewed, noteEpisode, parseDuration, parseIdSpec, pinMemory, policyRefOf, pruneEmbeddings, readLevels, readRef, reindexCache, resolveId, resolveRoot, reviewPair, runGC, setRefTo, sourcePointers, statusOf, summariseLog, supersedeMemory, tiersRefOf, unfoldMemory, unpinMemory, unreviewPair, verifyOk, verifyStore, withEnvConfig)
 import Akyuu.Ops qualified as Ops
 import Akyuu.Query (SearchOptions (SearchOptions, searchFollow, searchHops, searchLimit), defaultSearchOptions)
 import Akyuu.Refs (Expected (MustBe, MustBeAbsent, Unchecked), Name, Ref (current), mkName, nameText)
@@ -95,7 +95,7 @@ import Data.Version (showVersion)
 import Options.Applicative (Alternative (many, some, (<|>)), CompletionResult (execCompletion), Parser, ParserInfo, ParserResult (CompletionInvoked, Failure, Success), ReadM, argument, auto, command, defaultPrefs, eitherReader, execParserPure, flag', footer, fullDesc, help, helper, hsubparser, info, infoOption, long, metavar, option, optional, progDesc, readerError, renderFailure, short, showDefault, showDefaultWith, strArgument, strOption, switch, value, (<**>))
 import Paths_akyuu qualified as Pkg
 import System.Directory (createDirectoryIfMissing, getCurrentDirectory)
-import System.Environment (getArgs, getProgName, lookupEnv, setEnv)
+import System.Environment (getArgs, getProgName, lookupEnv)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess), exitWith)
 import System.IO (hFlush, hIsTerminalDevice, hPutStrLn, stderr, stdout)
 import System.Posix.Files (setFileCreationMask)
@@ -822,7 +822,6 @@ runCommand env c = runExceptT $ case c of
     pure (ok [Id.render i])
   Unfold i -> ok . concatMap (episodeLines True) <$> ExceptT (unfoldMemory env i)
   SourceAdd a -> do
-    cfg <- config
     now <- liftIO getCurrentTime
     p0 <- either (throwE . BadInput) pure (Source.mkPointer (saFormat a) (saSession a) (fromMaybe now (saAt a)) (saFrom a) (saTo a) (saHint a))
     -- With --hash, the hash of the span comes from the file of the session as
@@ -836,14 +835,12 @@ runCommand env c = runExceptT $ case c of
     i <- ExceptT (addMemory env NewMemory {newKind = Source.sourceKind, newAgent = agentOr cfg (saAgent a), newEdges = Set.empty, newBody = Source.renderPointer p, newAboutRefs = Set.empty})
     pure (ok [Id.render i])
   SourceShow i before after -> do
-    cfg <- config
     (ls, allShown) <- ExceptT (sourceShow env (Config.sValue (Config.cfgSourceRoots cfg)) i before after)
     pure ((ok ls) {outOk = allShown})
   SourceHook format -> do
     payload <- liftIO BS.getContents
     pure (ok (maybe [] T.lines (Source.sessionHook format payload)))
   SourceVerify i -> do
-    cfg <- config
     ps <- ExceptT (sourcePointers env i)
     let roots = Config.sValue (Config.cfgSourceRoots cfg)
     found <- liftIO (mapM (\(pid, p) -> (,) (pid, p) <$> Source.locate roots p) ps)
@@ -867,14 +864,13 @@ runCommand env c = runExceptT $ case c of
     if off
       then pure (ok [])
       else do
-        manifest <- liftIO (resolveTiersRef given)
+        mr <- except (tiersRefOf cfg given)
         place <- liftIO (placeFor cwd)
-        r <- ExceptT (either (pure . Left) (\mr -> contextOf env mr tier (Just place) extra) manifest)
+        r <- ExceptT (contextOf env mr tier (Just place) extra)
         pure (ok (contextLines budget page r))
   Note cwd kind agent given about text -> do
-    mr <- ExceptT (liftIO (resolveTiersRef given))
+    mr <- except (tiersRefOf cfg given)
     place <- liftIO (placeFor cwd)
-    cfg <- config
     (n, i) <- ExceptT (noteEpisode env mr place NewMemory {newKind = kind, newAgent = agentOr cfg agent, newEdges = Set.empty, newBody = text, newAboutRefs = Set.fromList about})
     pure (ok ["noted in " <> nameText n <> " " <> Id.render i])
   Disable -> do
@@ -884,16 +880,15 @@ runCommand env c = runExceptT $ case c of
     liftIO (Disabled.setDisabled (Store.storeRoot (envStore env)) False)
     pure (ok ["akyuu is on."])
   Init -> do
-    mr <- ExceptT (liftIO (resolveTiersRef Nothing))
-    pr <- ExceptT (liftIO (resolvePolicyRef Nothing))
+    mr <- except (tiersRefOf cfg Nothing)
+    pr <- except (policyRefOf cfg Nothing)
     ls <- ExceptT (initStore env pr mr)
     pure (ok (ls <> ["next: connect an agent (akyuu mcp), and see akyuu status"]))
   Status -> do
-    mr <- ExceptT (liftIO (resolveTiersRef Nothing))
-    pr <- ExceptT (liftIO (resolvePolicyRef Nothing))
+    mr <- except (tiersRefOf cfg Nothing)
+    pr <- except (policyRefOf cfg Nothing)
     ok . statusLines <$> ExceptT (statusOf env (Store.storeRoot (envStore env)) mr pr)
   Embed prune -> do
-    cfg <- config
     e <- maybe (ExceptT (pure (Left (BadInput "No embedding profile is set. Add one to the config file (see akyuu config and docs/embeddings.md).")))) pure (Embed.embedderFromConfig cfg)
     removed <- if prune then ExceptT (pruneEmbeddings env e) else pure 0
     ls <- embedLines (Embed.embModel e) <$> ExceptT (embedMissing env e)
@@ -919,21 +914,20 @@ runCommand env c = runExceptT $ case c of
           | otherwise = encodeUtf8 (T.unlines (findingLines Id.render refs fs))
     pure (Output out (not (caStrict a && any ((== Problem) . findingSeverity) fs)) False)
   Mcp givenPolicy givenTiers toolSet -> do
-    policy <- liftIO (resolvePolicyRef givenPolicy)
-    tiers <- liftIO (resolveTiersRef givenTiers)
+    policy <- except (policyRefOf cfg givenPolicy)
+    tiers <- except (tiersRefOf cfg givenTiers)
     place <- liftIO (placeFor Nothing)
     -- Empty: the server takes the name of the client (MCP.clientAgent),
     -- unless the environment or the config file names an agent.
-    cfg <- config
     let agent = configuredAgent cfg
-    let related
+        related
           | Config.sValue (Config.cfgRelated cfg) = Just (Related.Config (Config.sValue (Config.cfgParallel cfg)))
           | otherwise = Nothing
-    -- The tool that shows a session is offered only if the config turns it on.
-    let source
+        -- The tool that shows a session is offered only if the config turns it on.
+        source
           | Config.sValue (Config.cfgSourceMcp cfg) = Just (Config.sValue (Config.cfgSourceRoots cfg))
           | otherwise = Nothing
-    mcpConfig <- ExceptT (pure ((\p t -> MCP.McpConfig (nameText p) (nameText t) agent (Just place) toolSet related source (Just (Store.storeRoot (envStore env)))) <$> policy <*> tiers))
+        mcpConfig = MCP.McpConfig (nameText policy) (nameText tiers) agent (Just place) toolSet related source (Just (Store.storeRoot (envStore env)))
     liftIO (MCP.serve mcpConfig env)
     pure (Output BS.empty True False)
   Serve port -> do
@@ -945,9 +939,9 @@ runCommand env c = runExceptT $ case c of
   -- 'main' runs seed and config before it opens a store, so these cases are
   -- not used.
   Seed _ -> ExceptT (pure (Left (BadInput "seed makes its own store. It does not run on an open one.")))
-  ShowConfig -> ok . configLines <$> config
+  ShowConfig -> pure (ok (configLines cfg))
   where
-    config = ExceptT (first (BadConfig . Config.describeConfigError) <$> Config.loadConfig)
+    cfg = envConfig env
     -- The address goes to stdout alone, so a script can read it.
     announce p = do
       putStrLn ("http://127.0.0.1:" <> show p <> "/")
@@ -957,12 +951,21 @@ runCommand env c = runExceptT $ case c of
     expected MustBeNew = MustBeAbsent
     expected (MustBeAt i) = MustBe i
 
--- | Run one replica command on the checkpoint repository at the root.
+-- | Run one replica command on the checkpoint repository at the root, loading
+-- config once.
+runReplicaCommand :: FilePath -> Bool -> ReplicaCommand Id -> IO (Either AkyuuError Output)
+runReplicaCommand root json operation = do
+  rc <- Config.loadConfig
+  case rc of
+    Left err -> pure (Left (BadConfig (Config.describeConfigError err)))
+    Right cfg -> runReplicaCommandWith cfg root json operation
+
+-- | Run one replica command with a pre-loaded 'Config.Config'.
 -- 'True' prints JSON, also for an operation that fails; @serve@ and @viz@
 -- ignore it. The commands that the MCP server shares go through
 -- 'Api.run', so both front ends give the same JSON.
-runReplicaCommand :: FilePath -> Bool -> ReplicaCommand Id -> IO (Either AkyuuError Output)
-runReplicaCommand root json operation = case operation of
+runReplicaCommandWith :: Config.Config -> FilePath -> Bool -> ReplicaCommand Id -> IO (Either AkyuuError Output)
+runReplicaCommandWith cfg root json operation = case operation of
   ReplicaSyncConfigure remote branch -> syncOutput json $ fmap (fmap (const (object ["configured" .= True]))) (ReplicaSync.configure root remote branch)
   ReplicaSync preview -> syncOutput json (ReplicaSync.runSync root preview)
   ReplicaSyncStatus -> syncOutput json (ReplicaSync.status root)
@@ -981,10 +984,10 @@ runReplicaCommand root json operation = case operation of
             Right plan -> case expected of
               Nothing -> pure (Left (ReplicaSync.SyncInvalid "Give --expected from replica migrate --dry-run before a copy."))
               Just token -> ReplicaMigration.copyMigration root plan token
-  ReplicaServe port options -> replicaWebAction root options $ \local settings -> do
+  ReplicaServe port options -> replicaWebAction cfg root options $ \local settings -> do
     ExceptT (tryWith Topics.TopicIO (ReplicaWeb.serve local settings port (\actual -> putStrLn ("http://127.0.0.1:" <> show actual <> "/") >> hFlush stdout)))
     pure (Output BS.empty True False)
-  ReplicaViz options -> replicaWebAction root options $ \local settings -> do
+  ReplicaViz options -> replicaWebAction cfg root options $ \local settings -> do
     bytes <- ExceptT (ReplicaWeb.staticPage local settings)
     pure (Output bytes True False)
   ReplicaInit label -> topic $ do
@@ -1045,24 +1048,19 @@ runReplicaCommand root json operation = case operation of
       pure $ case result of
         Right (payload, text) -> Right (output True payload text)
         Left err | json -> Right (output False (Topics.errorJSON err) (Topics.describeError err))
-        Left err -> Left (BadInput (Topics.describeError err <> details err))
+        Left err -> Left (ReplicaFailed err)
     withLocal action = topic (ExceptT (Topics.openLocal root) >>= action)
     -- A shared operation. Only a resolution and the configured context read
     -- the settings.
     call = callWith defaultReplicaContext
     callWith args make = withLocal $ \local -> do
       request <- make
-      ExceptT (Api.run (runExceptT (replicaSettings args)) local request)
+      ExceptT (Api.run (runExceptT (replicaSettings cfg args)) local request)
     store = ExceptT . fmap (first Topics.StorageError)
     repository = store (ReplicaRepository.openRepository root)
     new args = ExceptT (first (Topics.InvalidInput . describe) <$> runExceptT (newMemory args))
     output success payload text = Output (if json then BL.toStrict (encode payload) <> "\n" else encodeUtf8 (withTextNewline text)) success False
     withTextNewline text = if T.isSuffixOf "\n" text then text else text <> "\n"
-    details err = case err of
-      Topics.ExistingTopic report -> "\n" <> Topics.renderView report
-      Topics.NeedsResolution report -> "\n" <> Topics.renderView report
-      Topics.StaleTopic report -> "\n" <> Topics.renderView report
-      _ -> ""
 
 defaultReplicaContext :: ReplicaContextArgs
 defaultReplicaContext = ReplicaContextArgs Nothing Nothing defaultTier Nothing [] ReplicaLogs.defaultPageOptions
@@ -1073,22 +1071,22 @@ syncOutput json action = do
   pure $ case result of
     Right payload -> Right (Output (BL.toStrict (encode payload) <> "\n") True False)
     Left err | json -> Right (Output (BL.toStrict (encode (object ["error" .= ("sync-error" :: Text), "message" .= ReplicaSync.describeSyncError err])) <> "\n") False False)
-    Left err -> Left (BadInput (ReplicaSync.describeSyncError err))
+    Left err -> Left (SyncFailed err)
 
-replicaSettings :: ReplicaContextArgs -> ExceptT Topics.TopicError IO ReplicaContext.ContextOptions
-replicaSettings (ReplicaContextArgs policy tiers tier cwd extras pages) = do
-  p <- ExceptT (first (Topics.InvalidInput . describe) <$> resolvePolicyRef policy)
-  t <- ExceptT (first (Topics.InvalidInput . describe) <$> resolveTiersRef tiers)
+replicaSettings :: Config.Config -> ReplicaContextArgs -> ExceptT Topics.TopicError IO ReplicaContext.ContextOptions
+replicaSettings cfg (ReplicaContextArgs policy tiers tier cwd extras pages) = do
+  p <- except (first (Topics.InvalidInput . describe) (policyRefOf cfg policy))
+  t <- except (first (Topics.InvalidInput . describe) (tiersRefOf cfg tiers))
   place <- ExceptT (tryWith Topics.TopicIO (placeFor cwd))
   pure (ReplicaContext.ContextOptions p t tier (Just place) extras pages)
 
-replicaWebAction :: FilePath -> ReplicaContextArgs -> (Topics.LocalReplica -> ReplicaContext.ContextOptions -> ExceptT Topics.TopicError IO Output) -> IO (Either AkyuuError Output)
-replicaWebAction root options action = do
+replicaWebAction :: Config.Config -> FilePath -> ReplicaContextArgs -> (Topics.LocalReplica -> ReplicaContext.ContextOptions -> ExceptT Topics.TopicError IO Output) -> IO (Either AkyuuError Output)
+replicaWebAction cfg root options action = do
   result <- runExceptT $ do
     local <- ExceptT (Topics.openLocal root)
-    settings <- replicaSettings options
+    settings <- replicaSettings cfg options
     action local settings
-  pure (first (BadInput . Topics.describeError) result)
+  pure (first ReplicaFailed result)
 
 -- | The program: parse the arguments, find the store, run the command.
 main :: IO ()
@@ -1104,51 +1102,43 @@ main = do
   prog <- getProgName
   case parseCli args of
     Success cli -> do
-      -- The option goes into the environment, so that every part that reads
-      -- the config (and an MCP server, for its whole life) sees it.
-      mapM_ (setEnv "AKYUU_EMBED_PROFILE" . T.unpack) (cliProfile cli)
-      rc <- Config.loadConfig
+      rc <- Config.loadConfigWithProfile (cliProfile cli)
       let seedRoot = case cliCommand cli of
             Seed r -> r
             _ -> Nothing
-          configRoot = either (const Nothing) (fmap Config.sValue . Config.cfgRoot) rc
-      case (cliCommand cli, rc) of
+      cfg <- case (cliCommand cli, rc) of
         -- config shows the settings, or says what is wrong with the file.
         (ShowConfig, Left err) -> failWith 2 (BadConfig (Config.describeConfigError err))
         (ShowConfig, Right c) -> do
-          let fromFlag e = case cliProfile cli of
-                Just _ -> e {Config.esSource = Config.FromFlag}
-                Nothing -> e
-              c' = (Config.withRootOption (cliRoot cli) c) {Config.cfgEmbed = fromFlag <$> Config.cfgEmbed c}
-          BS.putStr (encodeUtf8 (T.unlines (configLines c')))
+          BS.putStr (encodeUtf8 (T.unlines (configLines (Config.withRootOption (cliRoot cli) c))))
           exitWith ExitSuccess
         (_, Left err) -> failWith 2 (BadConfig (Config.describeConfigError err))
-        _ -> pure ()
-      case resolveRoot (maybe (cliRoot cli) Just seedRoot) configRoot of
+        (_, Right c) -> pure c
+      case resolveRoot (maybe (cliRoot cli) Just seedRoot) (fmap Config.sValue (Config.cfgRoot cfg)) of
         Left e -> failWith 2 e
         Right root -> do
           r <- case cliCommand cli of
             Replica json operation -> case traverse fullId operation of
               Left err -> pure (Left err)
-              Right resolved -> runReplicaCommand root json resolved
+              Right resolved -> runReplicaCommandWith cfg root json resolved
             Mcp givenPolicy givenTiers MCP.Replicated -> runExceptT $ do
-              policy <- ExceptT (resolvePolicyRef givenPolicy)
-              tiers <- ExceptT (resolveTiersRef givenTiers)
-              local <- ExceptT (first (BadInput . Topics.describeError) <$> Topics.openLocal root)
+              policy <- except (policyRefOf cfg givenPolicy)
+              tiers <- except (tiersRefOf cfg givenTiers)
+              local <- ExceptT (first ReplicaFailed <$> Topics.openLocal root)
               place <- liftIO (placeFor Nothing)
-              let configured = either (const "") configuredAgent rc
+              let configured = configuredAgent cfg
               liftIO (MCP.serveReplica (MCP.defaultMcpConfig {MCP.mcpAgent = configured, MCP.mcpPolicyRef = nameText policy, MCP.mcpTiersRef = nameText tiers, MCP.mcpPlace = Just place, MCP.mcpToolSet = MCP.Replicated, MCP.mcpRoot = Just root}) local)
               pure (Output BS.empty True False)
-            -- seed makes the store, so it runs before withEnv.
+            -- seed makes the store, so it runs before withEnvConfig.
             Seed _ -> do
               now <- getCurrentTime
               fmap (ok . Seed.demoLines root) <$> Seed.seedDemo root now
             -- init may make the root; every other command needs it to exist.
             Init -> do
               createDirectoryIfMissing True root
-              withEnv root $ \env -> runCommand env Init
+              withEnvConfig root cfg $ \env -> runCommand env Init
             _ ->
-              withEnv root $ \env -> runExceptT $ do
+              withEnvConfig root cfg $ \env -> runExceptT $ do
                 c <- ExceptT (resolveCommand env (cliCommand cli))
                 ExceptT (runCommand env c)
           case r of

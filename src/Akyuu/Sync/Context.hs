@@ -22,13 +22,14 @@ import Akyuu.Sync.Repository (Snapshot, snapshotId, snapshotState)
 import Akyuu.Sync.State (version)
 import Akyuu.Sync.Topics (LocalReplica, ResolutionGuard, TopicError (InvalidInput, LogChanged), TopicHead (headMemory), TopicStatus (Conflicted, LogTopic, Missing, Resolved, TypeConflicted), TopicView (viewHeads, viewName, viewStatus), captureSnapshot, describeError, renderView, topicNames, topicViewAt, viewJSON)
 import Akyuu.Sync.Types (Resource (RefResource))
-import Akyuu.Tier (Place, parseManifest, placeRefs, tierNames, tierRefs)
+import Akyuu.Tier (Place, describeExpandError, describeTierError, parseManifest, tierNames)
+import Akyuu.Tier qualified as Tier
 import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT, throwE)
 import Data.Aeson (Value, object, (.=))
-import Data.List (nub)
-import Data.Maybe (isJust)
+import Data.Containers.ListUtils (nubOrd)
+import Data.Either (isRight)
 import Data.Text (Text)
 import Data.Text qualified as T
 
@@ -80,19 +81,21 @@ configuredWith viewOf pageOf snapshot options = runExceptT $ do
   policy <- ExceptT (viewOf (policyRef options))
   manifest <- ExceptT (viewOf (manifestRef options))
   let controlIssues = issues "Policy" policy <> issues "Tier manifest" manifest
-      parsed = resolvedBody manifest >>= either (const Nothing) Just . parseManifest
-      parseIssues = case (resolvedBody manifest, parsed) of
-        (Just _, Nothing) -> ["The tier manifest is invalid. Repair it before configured expansion."]
+      parsed = parseManifest <$> resolvedBody manifest
+      parseIssues = case parsed of
+        Just (Left err) -> ["The tier manifest is invalid: " <> describeTierError err]
         _ -> []
-      requested = parsed >>= tierRefs (wantedTier options)
-      tierIssues = case (parsed, requested) of
-        (Just _, Nothing) -> ["The tier " <> wantedTier options <> " does not exist."]
+      expandedResult = case parsed of
+        Just (Right tiers) -> Just (Tier.expand tiers (wantedTier options) (wantedPlace options) (extraRefs options))
+        _ -> Nothing
+      tierIssues = case expandedResult of
+        Just (Left err) -> [describeExpandError err]
         _ -> []
       diagnostics = controlIssues <> parseIssues <> tierIssues
-      expanded = case (null diagnostics, parsed, requested) of
-        (True, Just tiers, Just refs) -> refs <> maybe [] (`placeRefs` tiers) (wantedPlace options)
-        _ -> []
-      wanted = nub ([policyRef options, manifestRef options] <> expanded <> extraRefs options)
+      expanded = case (null diagnostics, expandedResult) of
+        (True, Just (Right refs)) -> refs
+        _ -> extraRefs options
+      wanted = nubOrd ([policyRef options, manifestRef options] <> expanded)
       cachedView name
         | name == policyRef options = pure policy
         | name == manifestRef options = pure manifest
@@ -111,7 +114,7 @@ configuredWith viewOf pageOf snapshot options = runExceptT $ do
         contextLogs = [report | (_, Right report) <- logs],
         contextLogVersion = pagesToken logs,
         contextOthers = filter (`notElem` wanted) (topicNames snapshot),
-        availableTiers = maybe [] tierNames parsed,
+        availableTiers = case parsed of Just (Right tiers) -> tierNames tiers; _ -> [],
         maintenanceReady = controlsReady policy manifest
       }
 
@@ -120,7 +123,7 @@ configuredWith viewOf pageOf snapshot options = runExceptT $ do
 controlsReady :: TopicView -> TopicView -> Bool
 controlsReady policy manifest =
   all ((`elem` [Missing, Resolved]) . viewStatus) [policy, manifest]
-    && (viewStatus manifest == Missing || isJust (resolvedBody manifest >>= either (const Nothing) Just . parseManifest))
+    && (viewStatus manifest == Missing || maybe False (isRight . parseManifest) (resolvedBody manifest))
 
 issues :: Text -> TopicView -> [Text]
 issues label view = case viewStatus view of
@@ -149,7 +152,7 @@ resolutionGuard options target snapshot
       manifest <- ExceptT (topicViewAt snapshot (manifestRef options))
       if not (controlsReady policy manifest)
         then throwE (InvalidInput "Configured policy or tiers are unresolved. Read configured_context and repair the control refs before another resolution.")
-        else pure [(RefResource ref, version (snapshotState snapshot) (RefResource ref)) | ref <- nub [policyRef options, manifestRef options]]
+        else pure [(RefResource ref, version (snapshotState snapshot) (RefResource ref)) | ref <- nubOrd [policyRef options, manifestRef options]]
 
 reportJSON :: ContextReport -> Value
 reportJSON report =

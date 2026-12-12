@@ -39,6 +39,7 @@ module Akyuu.Refs
   ( -- * Names
     Name,
     NameError (..),
+    describeName,
     mkName,
     nameText,
 
@@ -450,3 +451,13 @@ listRefs r = tryIO (walk [])
         parts' = parts ++ [e]
 
     asText = T.intercalate "/" . map T.pack
+
+-- | The text of a 'NameError', for a person.
+describeName :: Text -> NameError -> Text
+describeName _ EmptyName = "A ref name cannot be empty."
+describeName t (BadSegment s) =
+  "'"
+    <> t
+    <> "' is not a valid ref name. The part '"
+    <> s
+    <> "' must have 1 to 64 of the characters a-z, 0-9, '-', '_' and '.', and must not start with '.'."

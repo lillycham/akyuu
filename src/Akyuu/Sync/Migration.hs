@@ -4,11 +4,11 @@
 module Akyuu.Sync.Migration (MigrationPlan, MigrationPoint (..), planMigration, migrationJSON, migrationToken, copyMigration, copyMigrationWith) where
 
 import Akyuu.Fs (atomicWrite, ifMissing, ignoreIO, tryWith)
-import Akyuu.GC qualified as GC
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (memoryId, mkMemory, renderMemory)
 import Akyuu.Mutation (withLockFile, withMutation)
+import Akyuu.Pins qualified as Pins
 import Akyuu.Refs (Ref (current, history), nameText)
 import Akyuu.Refs qualified as Refs
 import Akyuu.Review (Review (reviewAgent, reviewAt, reviewNote))
@@ -20,6 +20,7 @@ import Akyuu.Sync.Run (SyncError (SyncBusy, SyncIO, SyncInvalid, SyncStorage))
 import Akyuu.Sync.State (State, storeId)
 import Akyuu.Sync.Topics (describeError, initialiseLocal)
 import Akyuu.Sync.Types (Action (AppendLog, RegisterReplica, SetPin, SetReview, SetTopic), Nonce (Nonce), ReplicaId (ReplicaId), ReviewValue (ReviewValue), StoreId (StoreId), mkIdentifier)
+import Akyuu.Tombstone qualified as Tombstone
 import Control.Monad (forM, forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT, throwE)
@@ -83,9 +84,9 @@ planMigration root classification = do
                 memory <- legacy (Store.getVerified store digest)
                 pure (digest, renderMemory memory)
             )
-      pins <- legacy (GC.listPins store)
+      pins <- legacy (Pins.listPins store)
       reviews <- legacy (Review.listReviews store)
-      tombstones <- legacy (GC.listTombstones store)
+      tombstones <- legacy (Tombstone.listTombstones store)
       forM_ values $ \(_, ref) -> unless (Map.member (current ref) payloads) (throwE (SyncInvalid "A current ref has no available memory."))
       unless (pins `Set.isSubsetOf` Map.keysSet payloads) (throwE (SyncInvalid "A pin has no available memory."))
       reviewNames <- liftIO (ifMissing [] (listDirectory (root </> "reviewed")))
@@ -119,7 +120,7 @@ planMigration root classification = do
                 "pins" .= map Id.render (Set.toAscList pins),
                 "reviews" .= [object ["a" .= Id.render a, "b" .= Id.render b, "author" .= reviewAgent review, "at" .= reviewAt review, "reason" .= reviewNote review] | ((a, b), review) <- reviews],
                 "reviews_without_memory" .= [object ["a" .= Id.render a, "b" .= Id.render b] | ((a, b), _) <- orphanReviews],
-                "tombstones" .= [object ["memory" .= Id.render i, "record" .= decodeUtf8 (GC.renderTombstone tombstone)] | (i, tombstone) <- tombstones],
+                "tombstones" .= [object ["memory" .= Id.render i, "record" .= decodeUtf8 (Tombstone.renderTombstone tombstone)] | (i, tombstone) <- tombstones],
                 "baseline_time" .= ("1970-01-01T00:00:00Z: import sentinel; original action dates are unknown" :: Text)
               ]
           fingerprint = Id.hashBytes (BL.toStrict (encode report))
