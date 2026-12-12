@@ -5,16 +5,16 @@ module MCPTests (mcpTests) where
 import Akyuu.Amend (Edit (Replace))
 import Akyuu.Check (CheckOptions (hubDegree, nearThreshold), FindingKind (Fork), Severity (Problem), defaultCheckOptions)
 import Akyuu.Disabled qualified as Disabled
-import Akyuu.Error (AkyuuError (BadField, BadId, StoreFailed), describe)
+import Akyuu.Error (AkyuuError (BadField, BadId, NoSuchPrefix, StoreFailed), describe)
 import Akyuu.GC (Policy (gracePeriod), defaultPolicy)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, Supersedes))
 import Akyuu.Id (IdParseError (BadHex), hashBytes, parse, render)
-import Akyuu.Levels (LogView (Plain, Resolution, Todo), defaultKeep, defaultSize)
-import Akyuu.MCP (CallError (BadArguments, UnknownTool), McpConfig (mcpAgent, mcpPlace, mcpPolicyRef), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSearchMode, CallSummarise, CallUnfold), ToolResult (ToolResult), clientAgent, defaultMcpConfig, expandCall, firstLine, handleLine, handleMessage, maxRequestLine, parseToolCall, resolvePrefix, runTool, supportedVersions)
+import Akyuu.Levels (LogView (Resolution, Todo), defaultKeep, defaultSize)
+import Akyuu.MCP (CallError (BadArguments, UnknownTool), ContextArgs (ctxBudget, ctxCwd, ctxPage, ctxRefs, ctxTier), Draft (Draft), LogArgs (logFull, logLimit, logView), McpConfig (mcpAgent, mcpPlace, mcpPolicyRef), ReplicaCall, ReviewArgs (ReviewArgs), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSummarise, CallSupersede, CallUnfold), ToolResult (ToolResult), clientAgent, defaultMcpConfig, firstLine, handleLine, handleMessage, logArgs, maxRequestLine, noContextArgs, parseToolCallFor, runTool, supportedVersions)
 import Akyuu.MCP qualified as MCP
-import Akyuu.Ops (NewMemory (newAboutRefs), SearchMode (TextOnly), runGC)
+import Akyuu.Ops (IdSpec (Full, Prefix), NewMemory (newAboutRefs), SearchMode (Fused, TextOnly), runGC)
 import Akyuu.Query (SearchOptions (SearchOptions), defaultSearchOptions)
-import Akyuu.Refs (Expected (MustBe, MustBeAbsent), Name, mkName)
+import Akyuu.Refs (Name, mkName)
 import Akyuu.Render (shortId)
 import Akyuu.Store (StoreError (NotFound))
 import Akyuu.Tier (Place (Place))
@@ -87,14 +87,14 @@ ordinaryCases =
         let r = runIdentity (handleMessage defaultMcpConfig (pure . fake) (callReq "ref_list" (object [])))
         errCode r @?= Just (Number (-32602)),
       testCase "ordinary creation requires a ref" $
-        MCP.parseToolCallFor defaultMcpConfig "add" (args [("kind", "fact"), ("body", "x")])
+        legacyCall defaultMcpConfig "add" (args [("kind", "fact"), ("body", "x")])
           @?= Left (BadArguments "The argument 'ref' is missing."),
       testCase "both sets require expected in schemas and parsers" $ do
         sequence_
           [ do
               let cfg = defaultMcpConfig {MCP.mcpToolSet = set}
                   as = args ([("ref", "me/topic")] <> if tool == "supersede" then [("kind", "fact"), ("agent", "me"), ("body", "x")] else [])
-              MCP.parseToolCallFor cfg tool as @?= Left (BadArguments "The argument 'expected' is missing.")
+              legacyCall cfg tool as @?= Left (BadArguments "The argument 'expected' is missing.")
               let schemas = [rs | t <- MCP.toolsFor set, at ["name"] t == Just (String tool), Just (Array rs) <- [at ["inputSchema", "required"] t]]
               assertBool "schema requires expected" (not (null schemas) && all (elem (String "expected")) schemas)
           | set <- [MCP.Ordinary, MCP.Maintenance],
@@ -104,21 +104,25 @@ ordinaryCases =
         withOpsEnv $ \_ env -> do
           let cfg = defaultMcpConfig {mcpAgent = "test-agent"}
               invoke tool as = do
-                c <- right (MCP.parseToolCallFor cfg tool (args as))
+                c <- right (legacyCall cfg tool (args as))
                 runTool cfg env c
-          ToolResult first False <- invoke "add" [("ref", "me/topic"), ("kind", "fact"), ("body", "tea")]
-          ToolResult _ True <- invoke "add" [("ref", "me/topic"), ("kind", "fact"), ("body", "duplicate")]
+          ToolResult first False _ <- invoke "add" [("ref", "me/topic"), ("kind", "fact"), ("body", "tea")]
+          ToolResult _ True _ <- invoke "add" [("ref", "me/topic"), ("kind", "fact"), ("body", "duplicate")]
           _ <- right =<< runGC env defaultPolicy {gracePeriod = 0}
           n <- right (mkName "me/topic")
-          ToolResult initial False <- runTool cfg env (CallGet (Left n))
+          ToolResult initial False _ <- runTool cfg env (CallGet (Left n))
           assertBool "configured author" ("agent: test-agent" `T.isInfixOf` initial)
+          -- expected can be a prefix: the call holds it as it is, and runTool
+          -- finds the memory.
           let short = T.take 15 first
-          Right expanded <- expandCall (resolvePrefix env) (BL.toStrict (A.encode (callReq "supersede" (object ["ref" .= ("me/topic" :: Text), "expected" .= short]))))
-          (A.decodeStrict expanded >>= at ["params", "arguments", "expected"]) @?= Just (String first)
-          ToolResult second False <- invoke "supersede" [("ref", "me/topic"), ("expected", String first), ("kind", "fact"), ("agent", "override"), ("body", "tea and coffee")]
-          ToolResult _ True <- invoke "supersede" [("ref", "me/topic"), ("expected", String first), ("kind", "fact"), ("body", "stale")]
-          ToolResult _ True <- invoke "amend" [("ref", "me/topic"), ("expected", String first), ("replace", A.toJSON [object ["from" .= ("tea" :: Text), "to" .= ("water" :: Text)]])]
-          ToolResult currentText False <- runTool cfg env (CallGet (Left n))
+              revision = [("ref", "me/topic"), ("expected", String short), ("kind", "fact"), ("agent", "override"), ("body", "tea and coffee")]
+          case legacyCall cfg "supersede" (args revision) of
+            Right (CallSupersede _ e _) -> e @?= Prefix short
+            other -> assertFailure ("not a supersede: " <> show other)
+          ToolResult second False _ <- invoke "supersede" revision
+          ToolResult _ True _ <- invoke "supersede" [("ref", "me/topic"), ("expected", String first), ("kind", "fact"), ("body", "stale")]
+          ToolResult _ True _ <- invoke "amend" [("ref", "me/topic"), ("expected", String first), ("replace", A.toJSON [object ["from" .= ("tea" :: Text), "to" .= ("water" :: Text)]])]
+          ToolResult currentText False _ <- runTool cfg env (CallGet (Left n))
           assertBool "current id survives" (("id: " <> second) `T.isPrefixOf` currentText)
           assertBool "current text survives" ("tea and coffee" `T.isSuffixOf` currentText)
           assertBool "explicit author" ("agent: override" `T.isInfixOf` currentText)
@@ -128,8 +132,56 @@ ordinaryCases =
 
 -- A tool runner that runs nothing. It answers with the Show form of the
 -- call, so a test can see which call the handler made.
-fake :: ToolCall -> ToolResult
-fake tc = ToolResult (T.pack (show tc)) False
+fake :: ToolCall IdSpec -> ToolResult
+fake tc = ToolResult (T.pack (show tc)) False Nothing
+
+-- Parse a call of a legacy tool set.
+legacyCall :: McpConfig -> Text -> KM.KeyMap Value -> Either CallError (ToolCall IdSpec)
+legacyCall = parseToolCallFor
+
+-- Parse a call of the maintenance set, which has every legacy tool.
+maintCall :: Text -> KM.KeyMap Value -> Either CallError (ToolCall IdSpec)
+maintCall = legacyCall (defaultMcpConfig {MCP.mcpToolSet = MCP.Maintenance})
+
+-- A call that adds a memory, or appends it to a log, with no edges to
+-- resolve but its own.
+addMem :: NewMemory -> ToolCall IdSpec
+addMem m = CallAdd (Draft m [])
+
+appendMem :: Name -> NewMemory -> ToolCall IdSpec
+appendMem n m = CallAppend n (Draft m [])
+
+-- The edges of the memory of a call, if it has one.
+draftEdgesOf :: ToolCall i -> [(EdgeType, i)]
+draftEdgesOf c = case c of
+  CallAdd (Draft _ es) -> es
+  MCP.CallAddRef _ (Draft _ es) -> es
+  _ -> []
+
+-- The whole id that a tool printed.
+full :: Text -> IdSpec
+full = Full . either (error . show) id . parse
+
+-- Check that the parser of a config knows each tool that tools/list shows,
+-- and each argument of its schema.
+knownToCall :: McpConfig -> (Text -> KM.KeyMap Value -> Either CallError c) -> IO ()
+knownToCall cfg parse' =
+  sequence_
+    [ check
+    | t <- MCP.toolsForConfig cfg,
+      Just (String n) <- [at ["name"] t],
+      let ks = case at ["inputSchema", "properties"] t of
+            Just (Object ps) -> map K.toText (KM.keys ps)
+            _ -> [],
+      check <- known n : map (takes n) ks
+    ]
+  where
+    known n = case parse' n KM.empty of
+      Left (UnknownTool _) -> assertFailure ("tools/call does not know " <> T.unpack n)
+      _ -> pure ()
+    takes n k = case parse' n (KM.singleton (K.fromText k) Null) of
+      Left (BadArguments e) | "has no argument" `T.isInfixOf` e -> assertFailure (T.unpack e)
+      _ -> pure ()
 
 -- Answer one message with the fake runner.
 answer :: Value -> Maybe Value
@@ -218,7 +270,7 @@ protocolCases =
           other -> assertFailure ("no tools: " <> show other),
       testCase "a tool call runs the tool" $ do
         let r = answer (callReq "neighbours" (object ["id" .= render (nid 1)]))
-        toolOut r @?= Just (String (T.pack (show (CallNeighbours (nid 1)))), Bool False),
+        toolOut r @?= Just (String (T.pack (show (CallNeighbours (Full (nid 1)) :: ToolCall IdSpec))), Bool False),
       testCase "bad arguments give a tool error with the friendly text" $ do
         let r = answer (callReq "neighbours" (object ["id" .= ("sha256-zz" :: Text)]))
         toolOut r @?= Just (String (describe (BadId "sha256-zz" (BadHex "zz"))), Bool True),
@@ -236,21 +288,14 @@ protocolCases =
         case toolOut (answer (callReq "neighbours" (object ["id" .= render (nid 1), "colour" .= ("blue" :: Text)]))) of
           Just (String t, Bool True) -> assertBool (T.unpack t) (not ("did you mean" `T.isInfixOf` t))
           other -> assertFailure ("no tool error: " <> show other),
-      testCase "each tool of tools/list is known to tools/call, with each argument of its schema" $
-        case answer (req (Number 2) "tools/list" (object [])) >>= at ["result", "tools"] of
-          Just (Array ts) ->
-            sequence_
-              [ do
-                  parseToolCall n KM.empty /= Left (UnknownTool n) @? ("tools/call does not know " <> T.unpack n)
-                  case parseToolCall n (KM.singleton (K.fromText k) Null) of
-                    Left (BadArguments e) | "has no argument" `T.isInfixOf` e -> assertFailure (T.unpack e)
-                    _ -> pure ()
-              | t <- foldr (:) [] ts,
-                Just (String n) <- [at ["name"] t],
-                Just (Object ps) <- [at ["inputSchema", "properties"] t],
-                k <- map K.toText (KM.keys ps)
-              ]
-          other -> assertFailure ("no tools: " <> show other),
+      testCase "each tool of tools/list is known to tools/call, with each argument of its schema, in every set" $ do
+        sequence_
+          [ knownToCall cfg (legacyCall cfg)
+          | set <- [MCP.Ordinary, MCP.Maintenance, MCP.Topic],
+            let cfg = defaultMcpConfig {MCP.mcpToolSet = set, MCP.mcpSource = Just []}
+          ]
+        let replicated = defaultMcpConfig {MCP.mcpToolSet = MCP.Replicated}
+        knownToCall replicated (parseToolCallFor replicated :: Text -> KM.KeyMap Value -> Either CallError ReplicaCall),
       testCase "an unknown tool gives -32602" $
         errCode (answer (callReq "nope" (object []))) @?= Just (Number (-32602)),
       testCase "tools/call with no params gives -32602" $
@@ -297,86 +342,86 @@ ref t = either (error . show) id (mkName t)
 toolCallCases :: TestTree
 toolCallCases =
   testGroup
-    "parseToolCall"
+    "parseToolCallFor"
     [ testCase "add with edges" $
-        parseToolCall "add" (args [("kind", "fact"), ("agent", "claude"), ("body", "hi"), ("about", A.toJSON [render (nid 1)]), ("supersedes", A.toJSON [render (nid 2)])])
-          @?= Right (CallAdd (newMem "fact" "claude" (Set.fromList [Edge About (nid 1), Edge Supersedes (nid 2)]) "hi")),
+        maintCall "add" (args [("kind", "fact"), ("agent", "claude"), ("body", "hi"), ("about", A.toJSON [render (nid 1)]), ("supersedes", A.toJSON [render (nid 2)])])
+          @?= Right (CallAdd (Draft (newMem "fact" "claude" Set.empty "hi") [(About, Full (nid 1)), (Supersedes, Full (nid 2))])),
       testCase "add with about_refs" $
-        parseToolCall "add" (args [("kind", "fact"), ("agent", "claude"), ("body", "hi"), ("about_refs", A.toJSON ["me/topic" :: Text, "me/notes"])])
-          @?= Right (CallAdd ((newMem "fact" "claude" Set.empty "hi") {newAboutRefs = Set.fromList [ref "me/topic", ref "me/notes"]})),
+        maintCall "add" (args [("kind", "fact"), ("agent", "claude"), ("body", "hi"), ("about_refs", A.toJSON ["me/topic" :: Text, "me/notes"])])
+          @?= Right (CallAdd (Draft (newMem "fact" "claude" Set.empty "hi") {newAboutRefs = Set.fromList [ref "me/topic", ref "me/notes"]} [])),
       testCase "note with about_refs" $
-        fmap (\c -> case c of CallNote _ _ m -> newAboutRefs m; _ -> Set.empty) (parseToolCall "note" (args [("body", "hi"), ("about_refs", A.toJSON ["me/topic" :: Text])]))
+        fmap (\c -> case c of CallNote _ _ (Draft m _) -> newAboutRefs m; _ -> Set.empty) (maintCall "note" (args [("body", "hi"), ("about_refs", A.toJSON ["me/topic" :: Text])]))
           @?= Right (Set.singleton (ref "me/topic")),
       testCase "about_refs refuses a bad ref name" $
-        either (const True) (const False) (parseToolCall "add" (args [("kind", "fact"), ("agent", "claude"), ("body", "hi"), ("about_refs", A.toJSON ["Bad Name" :: Text])]))
+        either (const True) (const False) (maintCall "add" (args [("kind", "fact"), ("agent", "claude"), ("body", "hi"), ("about_refs", A.toJSON ["Bad Name" :: Text])]))
           @?= True,
       testCase "add checks the kind" $
-        parseToolCall "add" (args [("kind", "a\nb"), ("agent", "claude"), ("body", "hi")])
+        maintCall "add" (args [("kind", "a\nb"), ("agent", "claude"), ("body", "hi")])
           @?= Left (BadArguments (describe (BadField "kind" "a\nb"))),
       testCase "get needs exactly one of id and ref" $ do
-        parseToolCall "get" (args []) @?= Left (BadArguments "Give exactly one of the arguments 'id' and 'ref'.")
+        maintCall "get" (args []) @?= Left (BadArguments "Give exactly one of the arguments 'id' and 'ref'.")
         n <- right (mkName "claude/notes")
-        parseToolCall "get" (args [("ref", "claude/notes")]) @?= Right (CallGet (Left n)),
+        maintCall "get" (args [("ref", "claude/notes")]) @?= Right (CallGet (Left n)),
       testCase "search fills in the defaults" $
-        parseToolCall "search" (args [("query", "haskell")]) @?= Right (CallSearch defaultSearchOptions "haskell"),
+        maintCall "search" (args [("query", "haskell")]) @?= Right (CallSearch Fused defaultSearchOptions "haskell"),
       testCase "search reads limit, hops and follow" $
-        parseToolCall "search" (args [("query", "x"), ("limit", Number 3), ("hops", Number 0), ("follow", A.toJSON ["about" :: Text])])
-          @?= Right (CallSearch (SearchOptions 3 0 (Set.singleton About)) "x"),
+        maintCall "search" (args [("query", "x"), ("limit", Number 3), ("hops", Number 0), ("follow", A.toJSON ["about" :: Text])])
+          @?= Right (CallSearch Fused (SearchOptions 3 0 (Set.singleton About)) "x"),
       testCase "search refuses a limit of 0 and a fraction" $ do
-        parseToolCall "search" (args [("query", "x"), ("limit", Number 0)]) @?= Left (BadArguments "The argument 'limit' must be at least 1.")
-        parseToolCall "search" (args [("query", "x"), ("hops", Number 1.5)]) @?= Left (BadArguments "The argument 'hops' must be a whole number."),
+        maintCall "search" (args [("query", "x"), ("limit", Number 0)]) @?= Left (BadArguments "The argument 'limit' must be at least 1.")
+        maintCall "search" (args [("query", "x"), ("hops", Number 1.5)]) @?= Left (BadArguments "The argument 'hops' must be a whole number."),
       testCase "ref_set needs expected or create" $ do
         n <- right (mkName "a")
-        parseToolCall "ref_set" (args [("ref", "a"), ("id", String (render (nid 1)))])
+        maintCall "ref_set" (args [("ref", "a"), ("id", String (render (nid 1)))])
           @?= Left (BadArguments "Give 'expected' (the id that the ref points to now), or 'create': true for a new ref.")
-        parseToolCall "ref_set" (args [("ref", "a"), ("id", String (render (nid 1))), ("create", Bool True)])
-          @?= Right (CallRefSet n MustBeAbsent (nid 1))
-        parseToolCall "ref_set" (args [("ref", "a"), ("id", String (render (nid 1))), ("expected", String (render (nid 2)))])
-          @?= Right (CallRefSet n (MustBe (nid 2)) (nid 1)),
+        maintCall "ref_set" (args [("ref", "a"), ("id", String (render (nid 1))), ("create", Bool True)])
+          @?= Right (CallRefSet n Nothing (Full (nid 1)))
+        maintCall "ref_set" (args [("ref", "a"), ("id", String (render (nid 1))), ("expected", String (render (nid 2)))])
+          @?= Right (CallRefSet n (Just (Full (nid 2))) (Full (nid 1))),
       testCase "check fills in the defaults" $
-        parseToolCall "check" (args []) @?= Right (CallCheck defaultCheckOptions [] Nothing),
+        maintCall "check" (args []) @?= Right (CallCheck defaultCheckOptions [] Nothing),
       testCase "check reads kinds, severity and the options" $
-        parseToolCall "check" (args [("kinds", A.toJSON ["fork" :: Text]), ("severity", "problem"), ("near_threshold", Number 0.5), ("hub_degree", Number 9)])
+        maintCall "check" (args [("kinds", A.toJSON ["fork" :: Text]), ("severity", "problem"), ("near_threshold", Number 0.5), ("hub_degree", Number 9)])
           @?= Right (CallCheck defaultCheckOptions {nearThreshold = 0.5, hubDegree = 9} [Fork] (Just Problem)),
       testCase "check refuses a kind that does not exist and a threshold above 1" $ do
-        parseToolCall "check" (args [("kinds", A.toJSON ["nope" :: Text])])
+        maintCall "check" (args [("kinds", A.toJSON ["nope" :: Text])])
           @?= Left (BadArguments "The argument 'kinds' has 'nope', which is not a kind of finding.")
-        parseToolCall "check" (args [("near_threshold", Number 2)])
+        maintCall "check" (args [("near_threshold", Number 2)])
           @?= Left (BadArguments "The argument 'near_threshold' must be from 0 to 1."),
       testCase "compare needs both ids" $ do
-        parseToolCall "compare" (args [("a", String (render (nid 1))), ("b", String (render (nid 2)))])
-          @?= Right (CallCompare (nid 1) (nid 2))
-        parseToolCall "compare" (args [("a", String (render (nid 1)))])
+        maintCall "compare" (args [("a", String (render (nid 1))), ("b", String (render (nid 2)))])
+          @?= Right (CallCompare (Full (nid 1)) (Full (nid 2)))
+        maintCall "compare" (args [("a", String (render (nid 1)))])
           @?= Left (BadArguments "The argument 'b' is missing."),
       testCase "review needs a, b and agent" $ do
-        parseToolCall "review" (args [("a", String (render (nid 1))), ("b", String (render (nid 2))), ("agent", "claude")])
-          @?= Right (CallReview (nid 1) (nid 2) "claude" "")
-        parseToolCall "review" (args [("a", String (render (nid 1))), ("b", String (render (nid 2)))])
+        maintCall "review" (args [("a", String (render (nid 1))), ("b", String (render (nid 2))), ("agent", "claude")])
+          @?= Right (CallReview (ReviewArgs (Full (nid 1)) (Full (nid 2)) "claude" ""))
+        maintCall "review" (args [("a", String (render (nid 1))), ("b", String (render (nid 2)))])
           @?= Left (BadArguments "The argument 'agent' is missing."),
       testCase "append and log read their arguments" $ do
         n <- right (mkName "agent/episodes")
-        parseToolCall "append" (args [("ref", "agent/episodes"), ("kind", "episode"), ("agent", "claude"), ("body", "x")])
-          @?= Right (CallAppend n (newMem "episode" "claude" Set.empty "x"))
-        parseToolCall "log" (args [("ref", "agent/episodes"), ("limit", Number 3), ("full", Bool True)])
-          @?= Right (CallLog n (Just 3) True Nothing Plain)
-        parseToolCall "log" (args [("ref", "agent/episodes"), ("todo", Bool True)])
-          @?= Right (CallLog n Nothing False Nothing (Todo defaultSize defaultKeep))
-        parseToolCall "log" (args [("ref", "agent/episodes"), ("resolution", Bool True), ("keep", Number 3), ("budget", Number 900)])
-          @?= Right (CallLog n Nothing False Nothing (Resolution 3 (Just 900)))
-        either (const True) (const False) (parseToolCall "log" (args [("ref", "agent/episodes"), ("todo", Bool True), ("resolution", Bool True)]))
+        maintCall "append" (args [("ref", "agent/episodes"), ("kind", "episode"), ("agent", "claude"), ("body", "x")])
+          @?= Right (CallAppend n (Draft (newMem "episode" "claude" Set.empty "x") []))
+        maintCall "log" (args [("ref", "agent/episodes"), ("limit", Number 3), ("full", Bool True)])
+          @?= Right (CallLog (logArgs n) {logLimit = Just 3, logFull = True})
+        maintCall "log" (args [("ref", "agent/episodes"), ("todo", Bool True)])
+          @?= Right (CallLog (logArgs n) {logView = Todo defaultSize defaultKeep})
+        maintCall "log" (args [("ref", "agent/episodes"), ("resolution", Bool True), ("keep", Number 3), ("budget", Number 900)])
+          @?= Right (CallLog (logArgs n) {logView = Resolution 3 (Just 900)})
+        either (const True) (const False) (maintCall "log" (args [("ref", "agent/episodes"), ("todo", Bool True), ("resolution", Bool True)]))
           @?= True,
       testCase "summarise and unfold read their arguments" $ do
         n <- right (mkName "agent/episodes")
-        parseToolCall "summarise" (args [("ref", "agent/episodes"), ("sources", A.toJSON [render (nid 1), render (nid 2)]), ("agent", "claude"), ("body", "sum")])
-          @?= Right (CallSummarise n 1 [nid 1, nid 2] (newMem "summary" "claude" Set.empty "sum"))
-        parseToolCall "unfold" (args [("id", A.toJSON (render (nid 1)))]) @?= Right (CallUnfold (nid 1)),
+        maintCall "summarise" (args [("ref", "agent/episodes"), ("sources", A.toJSON [render (nid 1), render (nid 2)]), ("agent", "claude"), ("body", "sum")])
+          @?= Right (CallSummarise n 1 [Full (nid 1), Full (nid 2)] (newMem "summary" "claude" Set.empty "sum"))
+        maintCall "unfold" (args [("id", A.toJSON (render (nid 1)))]) @?= Right (CallUnfold (Full (nid 1))),
       testCase "context reads the tier and the refs" $ do
-        parseToolCall "context" (args []) @?= Right (CallContext Nothing Nothing [] Nothing Nothing)
+        maintCall "context" (args []) @?= Right (CallContext noContextArgs)
         n <- right (mkName "claude/projects/x")
-        parseToolCall "context" (args [("tier", "background"), ("refs", A.toJSON ["claude/projects/x" :: Text])])
-          @?= Right (CallContext (Just "background") Nothing [n] Nothing Nothing),
+        maintCall "context" (args [("tier", "background"), ("refs", A.toJSON ["claude/projects/x" :: Text])])
+          @?= Right (CallContext noContextArgs {ctxTier = Just "background", ctxRefs = [n]}),
       testCase "an unknown tool" $
-        parseToolCall "rm" (args []) @?= Left (UnknownTool "rm")
+        maintCall "rm" (args []) @?= Left (UnknownTool "rm")
     ]
 
 -- runTool --------------------------------------------------------------
@@ -387,75 +432,105 @@ runToolCases =
     "runTool"
     [ testCase "add, ref_set, get by ref and search" $
         withOpsEnv $ \_ env -> do
-          ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "Lilly prefers Haskell"))
+          ToolResult i False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty "Lilly prefers Haskell"))
           n <- right (mkName "claude/notes")
-          ToolResult _ False <- runTool defaultMcpConfig env =<< either (assertFailure . show) pure (parseToolCall "ref_set" (args [("ref", "claude/notes"), ("id", String i), ("create", Bool True)]))
-          ToolResult g False <- runTool defaultMcpConfig env (CallGet (Left n))
+          ToolResult _ False _ <- runTool defaultMcpConfig env =<< either (assertFailure . show) pure (maintCall "ref_set" (args [("ref", "claude/notes"), ("id", String i), ("create", Bool True)]))
+          ToolResult g False _ <- runTool defaultMcpConfig env (CallGet (Left n))
           T.isSuffixOf "\n\nLilly prefers Haskell" g @?= True
           -- The first line is the id that the ref names: the value for expected.
           take 1 (T.lines g) @?= ["id: " <> i]
-          ToolResult byId False <- runTool defaultMcpConfig env =<< either (assertFailure . show) pure (parseToolCall "get" (args [("id", String i)]))
+          ToolResult byId False _ <- runTool defaultMcpConfig env =<< either (assertFailure . show) pure (maintCall "get" (args [("id", String i)]))
           byId @?= g
-          ToolResult s False <- runTool defaultMcpConfig env (CallSearch defaultSearchOptions "haskell")
+          ToolResult s False _ <- runTool defaultMcpConfig env (CallSearch Fused defaultSearchOptions "haskell")
           T.isPrefixOf (shortOf i) s @?= True,
       testCase "search text has the same brackets as the CLI" $
         withOpsEnv $ \_ env -> do
-          ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "see [x] and Haskell"))
-          ToolResult s False <- runTool defaultMcpConfig env (CallSearch defaultSearchOptions "haskell")
+          ToolResult i False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty "see [x] and Haskell"))
+          ToolResult s False _ <- runTool defaultMcpConfig env (CallSearch Fused defaultSearchOptions "haskell")
           s @?= shortOf i <> "  see \\[x\\] and [Haskell]",
       testCase "a failed operation is a tool error with the CLI text" $
         withOpsEnv $ \_ env -> do
-          r <- runTool defaultMcpConfig env (CallGet (Right (nid 7)))
-          r @?= ToolResult (describe (StoreFailed (NotFound (nid 7)))) True,
+          r <- runTool defaultMcpConfig env (CallGet (Right (Full (nid 7))))
+          r @?= ToolResult (describe (StoreFailed (NotFound (nid 7)))) True Nothing,
       testCase "check shows a fork and says when there is nothing" $
         withOpsEnv $ \_ env -> do
-          ToolResult none False <- runTool defaultMcpConfig env (CallCheck defaultCheckOptions [] Nothing)
+          ToolResult none False _ <- runTool defaultMcpConfig env (CallCheck defaultCheckOptions [] Nothing)
           none @?= "No findings."
-          ToolResult old False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "the old text"))
+          ToolResult old False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty "the old text"))
           let oldId = either (error . show) id (parse old)
               sup = Set.singleton (Edge Supersedes oldId)
-          _ <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" sup "new one"))
-          _ <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" sup "new two"))
-          ToolResult r False <- runTool defaultMcpConfig env (CallCheck defaultCheckOptions [Fork] (Just Problem))
+          _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" sup "new one"))
+          _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" sup "new two"))
+          ToolResult r False _ <- runTool defaultMcpConfig env (CallCheck defaultCheckOptions [Fork] (Just Problem))
           T.isPrefixOf "[problem] fork:" r @?= True,
       testCase "compare says what each memory has alone" $
         withOpsEnv $ \_ env -> do
-          ToolResult a False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "Shared one. Mine."))
-          ToolResult b False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "Shared one. Yours."))
+          ToolResult a False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty "Shared one. Mine."))
+          ToolResult b False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty "Shared one. Yours."))
           let ida = either (error . show) id (parse a)
               idb = either (error . show) id (parse b)
-          ToolResult r False <- runTool defaultMcpConfig env (CallCompare ida idb)
+          ToolResult r False _ <- runTool defaultMcpConfig env (CallCompare (Full ida) (Full idb))
           let ls = T.lines r
           assertBool "A alone" ("  - Mine." `elem` ls)
           assertBool "B alone" ("  - Yours." `elem` ls),
       testCase "search names the refs that hold a hit, and ref_list shows the first line" $
         withOpsEnv $ \_ env -> do
-          ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "Lilly likes tea\nand more"))
+          ToolResult i False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty "Lilly likes tea\nand more"))
           n <- right (mkName "claude/tea")
-          _ <- runTool defaultMcpConfig env (CallRefSet n MustBeAbsent (either (error . show) id (parse i)))
-          ToolResult s False <- runTool defaultMcpConfig env (CallSearch defaultSearchOptions "tea")
+          _ <- runTool defaultMcpConfig env (CallRefSet n Nothing (full i))
+          ToolResult s False _ <- runTool defaultMcpConfig env (CallSearch Fused defaultSearchOptions "tea")
           assertBool "held by" ("  held by claude/tea" `elem` T.lines s)
-          ToolResult l False <- runTool defaultMcpConfig env CallRefList
+          ToolResult l False _ <- runTool defaultMcpConfig env CallRefList
           l @?= "claude/tea  " <> shortOf i <> "  Lilly likes tea",
-      testCase "a prefix of 8 digits names the memory, and a shared prefix is an error" $
+      testCase "an id argument is a whole id or a prefix of 8 hex digits or more" $ do
+        let i = render (nid 1)
+            digits = T.drop 7 i
+            neighbours v = maintCall "neighbours" (args [("id", String v)])
+        neighbours i @?= Right (CallNeighbours (Full (nid 1)))
+        neighbours digits @?= Right (CallNeighbours (Full (nid 1)))
+        neighbours (T.take 15 i) @?= Right (CallNeighbours (Prefix (T.take 15 i)))
+        neighbours (T.take 8 digits) @?= Right (CallNeighbours (Prefix (T.take 15 i)))
+        neighbours (T.take 11 i) @?= Left (BadArguments "'sha256-0101' is too short to name one memory. Give the whole id, or its first 8 or more hex digits.")
+        neighbours "sha256-zz" @?= Left (BadArguments (describe (BadId "sha256-zz" (BadHex "zz"))))
+        -- The ids in a list are read the same way.
+        fmap (map snd . draftEdgesOf) (maintCall "add" (args [("kind", "fact"), ("agent", "a"), ("body", "b"), ("about", A.toJSON [T.take 15 i]), ("refines", A.toJSON [i])]))
+          @?= Right [Prefix (T.take 15 i), Full (nid 1)],
+      testCase "runTool resolves a prefix, and says when no memory has it" $
         withOpsEnv $ \_ env -> do
-          ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "one"))
-          let short = T.take (7 + 8) i
-              call = BL.toStrict (A.encode (callReq "get" (object ["id" .= short])))
-          Right out <- expandCall (resolvePrefix env) call
-          (A.decodeStrict out >>= at ["params", "arguments", "id"]) @?= Just (String i)
-          -- 4 digits are too few to look up: the normal check gives the error.
-          let few = BL.toStrict (A.encode (callReq "get" (object ["id" .= T.take 11 i])))
-          Right out2 <- expandCall (resolvePrefix env) few
-          (A.decodeStrict out2 >>= at ["params", "arguments", "id"]) @?= Just (String (T.take 11 i))
+          let cfg = defaultMcpConfig {MCP.mcpToolSet = MCP.Maintenance}
+              ask v = MCP.answerLine cfg (runTool cfg env) (BL.toStrict (A.encode v))
+          ToolResult i False _ <- runTool cfg env (addMem (newMem "fact" "claude" Set.empty "one"))
+          ToolResult j False _ <- runTool cfg env (addMem (newMem "fact" "claude" Set.empty "two"))
+          let short = T.take 15 i
+          got <- ask (callReq "get" (object ["id" .= short]))
+          case toolOut got of
+            Just (String t, Bool False) -> take 1 (T.lines t) @?= ["id: " <> i]
+            other -> assertFailure ("get by prefix: " <> show other)
+          -- A prefix without sha256- names it too.
+          bare <- ask (callReq "get" (object ["id" .= T.drop 7 short]))
+          fmap snd (toolOut bare) @?= Just (Bool False)
+          -- The ids of edges and pairs are resolved too.
+          added <- ask (callReq "add" (object ["kind" .= ("fact" :: Text), "agent" .= ("a" :: Text), "body" .= ("three" :: Text), "about" .= [short]]))
+          case toolOut added of
+            Just (String k, Bool False) -> do
+              ToolResult g False _ <- runTool cfg env (CallGet (Right (full k)))
+              assertBool "the edge has the whole id" (("about: " <> i) `T.isInfixOf` g)
+            other -> assertFailure ("add with a prefix: " <> show other)
+          reviewed <- ask (callReq "review" (object ["a" .= short, "b" .= T.take 15 j, "agent" .= ("a" :: Text)]))
+          toolOut reviewed @?= Just (String ("reviewed " <> i <> " " <> j), Bool False)
           -- No memory has this prefix.
-          Left bad <- expandCall (resolvePrefix env) (BL.toStrict (A.encode (callReq "get" (object ["id" .= ("sha256-00000000" :: Text)]))))
-          (at ["result", "isError"] bad) @?= Just (Bool True),
+          missing <- ask (callReq "get" (object ["id" .= ("sha256-00000000" :: Text)]))
+          toolOut missing @?= Just (String (describe (NoSuchPrefix "sha256-00000000")), Bool True)
+          -- Too few digits to look up: the check of the arguments says so.
+          few <- ask (callReq "get" (object ["id" .= T.take 11 i]))
+          case toolOut few of
+            Just (String t, Bool True) -> assertBool (T.unpack t) ("too short" `T.isInfixOf` t)
+            other -> assertFailure ("a short prefix: " <> show other),
       testCase "a notification with a bad prefix gets no answer" $
         withOpsEnv $ \_ env -> do
           let note' = BL.toStrict (A.encode (object ["jsonrpc" .= ("2.0" :: Text), "method" .= ("tools/call" :: Text), "params" .= object ["name" .= ("get" :: Text), "arguments" .= object ["id" .= ("sha256-00000000" :: Text)]]]))
-          r <- expandCall (resolvePrefix env) note'
-          r @?= Right note',
+          r <- MCP.answerLine defaultMcpConfig (runTool defaultMcpConfig env) note'
+          r @?= Nothing,
       testCase "the name of the client becomes an agent name" $ do
         let ini n = BL.toStrict (A.encode (req (Number 1) "initialize" (object ["clientInfo" .= object ["name" .= (n :: Text), "version" .= ("1" :: Text)]])))
         clientAgent (ini "claude-code") @?= Just "claude-code"
@@ -468,28 +543,30 @@ runToolCases =
         withOpsEnv $ \_ env -> do
           let external = "sha256-" <> T.replicate 64 "e"
               body = "zstd " <> external
-          ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty body))
+          ToolResult i False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty body))
           n <- right (mkName "claude/zstd")
-          _ <- runTool defaultMcpConfig env (CallRefSet n MustBeAbsent (either (error . show) id (parse i)))
-          ToolResult s False <- runTool defaultMcpConfig env (CallSearchMode TextOnly defaultSearchOptions "zstd")
+          _ <- runTool defaultMcpConfig env (CallRefSet n Nothing (full i))
+          ToolResult s False _ <- runTool defaultMcpConfig env (CallSearch TextOnly defaultSearchOptions "zstd")
           take 1 (T.lines s) @?= [shortOf i <> "  [zstd] " <> external]
-          ToolResult l False <- runTool defaultMcpConfig env CallRefList
+          ToolResult l False _ <- runTool defaultMcpConfig env CallRefList
           l @?= "claude/zstd  " <> shortOf i <> "  " <> body
           logRef <- right (mkName "claude/downloads")
-          ToolResult e False <- runTool defaultMcpConfig env (CallAppend logRef (newMem "episode" "claude" Set.empty body))
-          ToolResult lg False <- runTool defaultMcpConfig env (CallLog logRef Nothing False Nothing Plain)
+          ToolResult e False _ <- runTool defaultMcpConfig env (appendMem logRef (newMem "episode" "claude" Set.empty body))
+          ToolResult lg False _ <- runTool defaultMcpConfig env (CallLog (logArgs logRef))
           assertBool "the log line starts with a short id" (shortOf e `T.isPrefixOf` lg)
           assertBool "the log line keeps the hash whole" (external `T.isInfixOf` lg)
           assertBool "no whole memory id in a list" (not (any (`T.isInfixOf` (s <> l <> lg)) [i, e])),
       testCase "a turned-off store answers a tool call before it reads an id prefix" $
         withOpsEnv $ \root env -> do
-          ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "one"))
-          ToolResult _ False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "two"))
+          ToolResult i False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty "one"))
+          ToolResult _ False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty "two"))
           Disabled.setDisabled root True
+          -- The runner counts its calls. Only it reads the store, prefixes
+          -- too, so no call means no read.
           probes <- newIORef (0 :: Int)
           let cfg = defaultMcpConfig {MCP.mcpRoot = Just root}
-              expand l = modifyIORef' probes (+ 1) >> expandCall (resolvePrefix env) l
-              ask v = MCP.answerLine cfg expand (runTool cfg env) (BL.toStrict (A.encode v))
+              run c = modifyIORef' probes (+ 1) >> runTool cfg env c
+              ask v = MCP.answerLine cfg run (BL.toStrict (A.encode v))
               off = Just (String (T.pack Disabled.disabledMessage), Bool True)
           -- A prefix of an id that exists, one that no id has, and one that
           -- is too short to look up: each gives only the message.
@@ -502,84 +579,84 @@ runToolCases =
           assertBool "tools/list answers" (isJust (listed >>= at ["result", "tools"]))
           noAnswer <- ask (object ["jsonrpc" .= ("2.0" :: Text), "method" .= ("notifications/initialized" :: Text)])
           noAnswer @?= Nothing
-          -- Turned on again, the prefix is expanded as before.
+          -- Turned on again, the prefix is resolved as before.
           Disabled.setDisabled root False
           r <- ask (callReq "get" (object ["id" .= T.take 15 i]))
           fmap snd (toolOut r) @?= Just (Bool False)
           readIORef probes >>= (@?= 1),
       testCase "amend changes one passage, keeps the edges and moves the ref" $
         withOpsEnv $ \_ env -> do
-          ToolResult t False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "target"))
+          ToolResult t False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty "target"))
           let tid = either (error . show) id (parse t)
-          ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" (Set.singleton (Edge About tid)) "Lilly likes tea."))
+          ToolResult i False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" (Set.singleton (Edge About tid)) "Lilly likes tea."))
           n <- right (mkName "claude/tea")
-          _ <- runTool defaultMcpConfig env (CallRefSet n MustBeAbsent (either (error . show) id (parse i)))
-          call <- either (assertFailure . show) pure (parseToolCall "amend" (args [("ref", "claude/tea"), ("expected", String i), ("replace", Array (pure (object ["from" .= ("tea" :: Text), "to" .= ("coffee" :: Text)])))]))
-          ToolResult new False <- runTool defaultMcpConfig env call
-          ToolResult g False <- runTool defaultMcpConfig env (CallGet (Left n))
+          _ <- runTool defaultMcpConfig env (CallRefSet n Nothing (full i))
+          call <- either (assertFailure . show) pure (maintCall "amend" (args [("ref", "claude/tea"), ("expected", String i), ("replace", Array (pure (object ["from" .= ("tea" :: Text), "to" .= ("coffee" :: Text)])))]))
+          ToolResult new False _ <- runTool defaultMcpConfig env call
+          ToolResult g False _ <- runTool defaultMcpConfig env (CallGet (Left n))
           assertBool "new text" ("\n\nLilly likes coffee." `T.isSuffixOf` g)
           assertBool "edge kept" (("about: " <> t) `T.isInfixOf` g)
           assertBool "replaces" (("supersedes: " <> i) `T.isInfixOf` g)
           assertBool "a new memory" (new /= i)
           -- A text that is not there is an error, and the ref stays.
-          bad <- either (assertFailure . show) pure (parseToolCall "amend" (args [("ref", "claude/tea"), ("expected", String new), ("replace", Array (pure (object ["from" .= ("milk" :: Text), "to" .= ("x" :: Text)])))]))
-          ToolResult _ True <- runTool defaultMcpConfig env bad
-          ToolResult g2 False <- runTool defaultMcpConfig env (CallGet (Left n))
+          bad <- either (assertFailure . show) pure (maintCall "amend" (args [("ref", "claude/tea"), ("expected", String new), ("replace", Array (pure (object ["from" .= ("milk" :: Text), "to" .= ("x" :: Text)])))]))
+          ToolResult _ True _ <- runTool defaultMcpConfig env bad
+          ToolResult g2 False _ <- runTool defaultMcpConfig env (CallGet (Left n))
           g2 @?= g,
       testCase "context adds the refs of a directory, and note goes to its log" $
         withOpsEnv $ \_ env -> do
           let cfg = defaultMcpConfig {mcpPlace = Just (Place "/h" "/h/devel/p/src"), mcpAgent = "me"}
               addRef r t = do
-                ToolResult i False <- runTool cfg env (CallAdd (newMem "fact" "claude" Set.empty t))
+                ToolResult i False _ <- runTool cfg env (addMem (newMem "fact" "claude" Set.empty t))
                 n <- right (mkName r)
-                _ <- runTool cfg env (CallRefSet n MustBeAbsent (either (error . show) id (parse i)))
+                _ <- runTool cfg env (CallRefSet n Nothing (full i))
                 pure ()
           addRef "claude/profile" "profile text"
           n0 <- right (mkName "claude/long")
           addRef "claude/proj" "project text"
           addRef "policy/tiers" "always: claude/profile\nat ~/devel/p: claude/proj\nlog *: claude/log/general\nlog ~/devel/p: claude/log/p"
-          ToolResult c False <- runTool cfg env (CallContext Nothing Nothing [] Nothing Nothing)
+          ToolResult c False _ <- runTool cfg env (CallContext noContextArgs)
           assertBool "profile" ("profile text" `T.isInfixOf` c)
           assertBool "project" ("project text" `T.isInfixOf` c)
-          ToolResult c2 False <- runTool cfg env (CallContext Nothing (Just "/elsewhere") [] Nothing Nothing)
+          ToolResult c2 False _ <- runTool cfg env (CallContext noContextArgs {ctxCwd = Just "/elsewhere"})
           -- With a budget, a memory that does not fit is one line and a pointer.
           addRef "claude/long" (T.replicate 300 "long text ")
-          ToolResult c3 False <- runTool cfg env (CallContext Nothing Nothing [n0] (Just 700) Nothing)
+          ToolResult c3 False _ <- runTool cfg env (CallContext noContextArgs {ctxRefs = [n0], ctxBudget = Just 700})
           assertBool "under the budget" (T.length c3 <= 700)
           assertBool "points at the next page" ("more on page 2: claude/long" `T.isInfixOf` c3 && not ("long text long text" `T.isInfixOf` c3))
-          ToolResult c4 False <- runTool cfg env (CallContext Nothing Nothing [n0] (Just 700) (Just 2))
+          ToolResult c4 False _ <- runTool cfg env (CallContext noContextArgs {ctxRefs = [n0], ctxBudget = Just 700, ctxPage = Just 2})
           assertBool "page 2 has the long memory, cut" ("== claude/long" `T.isInfixOf` c4 && "Read it with get" `T.isInfixOf` c4 && T.length c4 < 1500)
-          ToolResult c5 False <- runTool cfg env (CallContext Nothing Nothing [n0] (Just 700) (Just 9))
+          ToolResult c5 False _ <- runTool cfg env (CallContext noContextArgs {ctxRefs = [n0], ctxBudget = Just 700, ctxPage = Just 9})
           c5 @?= ""
           assertBool "short memory still in full" ("profile text" `T.isInfixOf` c3)
           assertBool "no project elsewhere" (not ("project text" `T.isInfixOf` c2))
-          ToolResult r False <- runTool cfg env (CallNote Nothing Nothing (newMem "note" "" Set.empty "a small thing"))
+          ToolResult r False _ <- runTool cfg env (CallNote Nothing Nothing (Draft (newMem "note" "" Set.empty "a small thing") []))
           assertBool "named log" ("noted in claude/log/p " `T.isPrefixOf` r)
-          ToolResult l False <- runTool cfg env =<< either (assertFailure . show) pure (parseToolCall "log" (args [("ref", "claude/log/p")]))
+          ToolResult l False _ <- runTool cfg env =<< either (assertFailure . show) pure (maintCall "log" (args [("ref", "claude/log/p")]))
           assertBool "agent and text" ("me  note  a small thing" `T.isInfixOf` l)
-          ToolResult r2 False <- runTool cfg env (CallNote (Just "/tmp") (Just "x") (newMem "note" "" Set.empty "other"))
+          ToolResult r2 False _ <- runTool cfg env (CallNote (Just "/tmp") (Just "x") (Draft (newMem "note" "" Set.empty "other") []))
           assertBool "default log" ("noted in claude/log/general " `T.isPrefixOf` r2),
       testCase "add with a ref makes the ref, and refuses a ref that exists" $
         withOpsEnv $ \_ env -> do
-          c1 <- either (assertFailure . show) pure (parseToolCall "add" (args [("kind", "fact"), ("agent", "claude"), ("body", "first"), ("ref", "claude/new")]))
-          ToolResult i False <- runTool defaultMcpConfig env c1
+          c1 <- either (assertFailure . show) pure (maintCall "add" (args [("kind", "fact"), ("agent", "claude"), ("body", "first"), ("ref", "claude/new")]))
+          ToolResult i False _ <- runTool defaultMcpConfig env c1
           n <- right (mkName "claude/new")
-          ToolResult g False <- runTool defaultMcpConfig env (CallGet (Left n))
+          ToolResult g False _ <- runTool defaultMcpConfig env (CallGet (Left n))
           assertBool "the ref holds it" ("\n\nfirst" `T.isSuffixOf` g)
-          c2 <- either (assertFailure . show) pure (parseToolCall "add" (args [("kind", "fact"), ("agent", "claude"), ("body", "second"), ("ref", "claude/new")]))
-          ToolResult why True <- runTool defaultMcpConfig env c2
+          c2 <- either (assertFailure . show) pure (maintCall "add" (args [("kind", "fact"), ("agent", "claude"), ("body", "second"), ("ref", "claude/new")]))
+          ToolResult why True _ <- runTool defaultMcpConfig env c2
           assertBool "says to supersede" ("supersede" `T.isInfixOf` why)
-          ToolResult s False <- runTool defaultMcpConfig env (CallSearch defaultSearchOptions "second")
+          ToolResult s False _ <- runTool defaultMcpConfig env (CallSearch Fused defaultSearchOptions "second")
           s @?= "No matches."
           assertBool "id printed" ("sha256-" `T.isPrefixOf` i),
       testCase "search takes a mode" $ do
-        parseToolCall "search" (args [("query", "x"), ("mode", "text")]) @?= Right (CallSearchMode TextOnly defaultSearchOptions "x")
-        parseToolCall "search" (args [("query", "x"), ("mode", "fused")]) @?= Right (CallSearch defaultSearchOptions "x")
-        assertBool "bad mode" (either (const True) (const False) (parseToolCall "search" (args [("query", "x"), ("mode", "vibes")]))),
+        maintCall "search" (args [("query", "x"), ("mode", "text")]) @?= Right (CallSearch TextOnly defaultSearchOptions "x")
+        maintCall "search" (args [("query", "x"), ("mode", "fused")]) @?= maintCall "search" (args [("query", "x")])
+        assertBool "bad mode" (either (const True) (const False) (maintCall "search" (args [("query", "x"), ("mode", "vibes")]))),
       testCase "an empty search says so" $
         withOpsEnv $ \_ env -> do
-          r <- runTool defaultMcpConfig env (CallSearch defaultSearchOptions "nothing")
-          r @?= ToolResult "No matches." False
+          r <- runTool defaultMcpConfig env (CallSearch Fused defaultSearchOptions "nothing")
+          r @?= ToolResult "No matches." False Nothing
     ]
 
 -- The topic tool set ---------------------------------------------------
@@ -591,8 +668,8 @@ toolNames :: MCP.ToolSet -> [Text]
 toolNames set = [n | t <- MCP.toolsFor set, Just (String n) <- [at ["name"] t]]
 
 -- Parse a call in the topic set.
-topicCall :: Text -> [(Text, Value)] -> Either CallError ToolCall
-topicCall t kvs = MCP.parseToolCallFor topicCfg t (args kvs)
+topicCall :: Text -> [(Text, Value)] -> Either CallError (ToolCall IdSpec)
+topicCall t kvs = legacyCall topicCfg t (args kvs)
 
 topicSetCases :: TestTree
 topicSetCases =
@@ -623,6 +700,9 @@ topicSetCases =
           @?= Right (MCP.CallRemember (MCP.RememberArgs (ref "kitchen/oven") "fact" "x" Set.empty))
         topicCall "remember" [("topic", "kitchen/oven"), ("text", "x"), ("kind", "preference"), ("about", A.toJSON ["kitchen/rota" :: Text])]
           @?= Right (MCP.CallRemember (MCP.RememberArgs (ref "kitchen/oven") "preference" "x" (Set.singleton (ref "kitchen/rota")))),
+      testCase "a topic that looks like an id prefix is a topic, not an id" $
+        topicCall "remember" [("topic", "kitchen/oven"), ("text", "x"), ("about", A.toJSON ["deadbeefcafe" :: Text])]
+          @?= Right (MCP.CallRemember (MCP.RememberArgs (ref "kitchen/oven") "fact" "x" (Set.singleton (ref "deadbeefcafe")))),
       testCase "a topic name that is not a ref name is refused" $
         assertBool "bad name" (either (const True) (const False) (topicCall "add_to" [("topic", "Kitchen Oven!"), ("text", "x")])),
       testCase "replace needs the version, and the links are optional" $ do
@@ -643,11 +723,11 @@ topicSetCases =
             assertBool "lists" ("text" `T.isInfixOf` t && "topic" `T.isInfixOf` t)
           other -> assertFailure (show other),
       testCase "log shows the bodies unless told not to" $ do
-        topicCall "log" [("ref", "me/log")] @?= Right (CallLog (ref "me/log") Nothing True Nothing Plain)
-        topicCall "log" [("ref", "me/log"), ("full", Bool False)] @?= Right (CallLog (ref "me/log") Nothing False Nothing Plain),
+        topicCall "log" [("ref", "me/log")] @?= Right (CallLog (logArgs (ref "me/log")) {logFull = True})
+        topicCall "log" [("ref", "me/log"), ("full", Bool False)] @?= Right (CallLog (logArgs (ref "me/log"))),
       testCase "note takes text and topics" $
         topicCall "note" [("text", "x"), ("topics", A.toJSON ["kitchen/oven" :: Text])]
-          @?= Right (CallNote Nothing Nothing (newMem "note" "" Set.empty "x") {newAboutRefs = Set.singleton (ref "kitchen/oven")}),
+          @?= Right (CallNote Nothing Nothing (Draft (newMem "note" "" Set.empty "x") {newAboutRefs = Set.singleton (ref "kitchen/oven")} [])),
       testCase "the instructions of the topic set speak of topics, not of supersede" $ do
         let r = runIdentity (handleMessage topicCfg (pure . fake) (req (Number 1) "initialize" (object [])))
         case r >>= at ["result", "instructions"] of
@@ -664,7 +744,7 @@ topicSetCases =
         withOpsEnv $ \_ env -> do
           let call t kvs = do
                 c <- either (assertFailure . show) pure (topicCall t kvs)
-                ToolResult out failed <- runTool topicCfg env c
+                ToolResult out failed _ <- runTool topicCfg env c
                 assertBool ("no id in: " <> T.unpack out) (not ("sha256-" `T.isInfixOf` out))
                 pure (out, failed)
               versionIn out = case [T.drop 9 l | l <- T.lines out, "version: " `T.isPrefixOf` l] of
@@ -701,7 +781,7 @@ topicSetCases =
         withOpsEnv $ \_ env -> do
           let call t kvs = do
                 c <- either (assertFailure . show) pure (topicCall t kvs)
-                ToolResult out failed <- runTool topicCfg env c
+                ToolResult out failed _ <- runTool topicCfg env c
                 assertBool ("no id in: " <> T.unpack out) (not ("sha256-" `T.isInfixOf` out))
                 pure (out, failed)
           _ <- call "remember" [("topic", "policy/tiers"), ("text", "log *: me/log")]

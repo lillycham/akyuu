@@ -6,7 +6,7 @@ import Akyuu.Graph (Edge (Edge), EdgeType (DerivedFrom))
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.MCP (CallError (BadArguments, UnknownTool), McpConfig (mcpSource, mcpToolSet), ToolCall (CallSourceShow), ToolResult (ToolResult), ToolSet (Maintenance, Ordinary, Topic), defaultMcpConfig, handleMessage, parseToolCallFor, runTool, toolsForConfig)
-import Akyuu.Ops (Env, NewMemory (NewMemory), addMemory)
+import Akyuu.Ops (Env, IdSpec (Full), NewMemory (NewMemory), addMemory)
 import Akyuu.Source (Root (Root), mkPointer, renderPointer)
 import Data.Aeson (Value (Array, Bool, Number, Object, String), object, (.=))
 import Data.Aeson.Key qualified as K
@@ -42,20 +42,20 @@ sourceMcpTests =
         fmap (map K.toText . KM.keys) (at ["properties"] schema >>= asObject) @?= Just ["after", "before", "id"]
         at ["additionalProperties"] schema @?= Just (Bool False),
       testCase "without the flag a call is an unknown tool" $
-        parseToolCallFor (cfg Ordinary Nothing) "source_show" (args [("id", String idText)]) @?= Left (UnknownTool "source_show"),
+        parse (cfg Ordinary Nothing) "source_show" (args [("id", String idText)]) @?= Left (UnknownTool "source_show"),
       testCase "with the flag a call parses, with the default window" $
-        parseToolCallFor (cfg Ordinary (Just [])) "source_show" (args [("id", String idText)]) @?= Right (CallSourceShow (nid 1) 6 2),
+        parse (cfg Ordinary (Just [])) "source_show" (args [("id", String idText)]) @?= Right (CallSourceShow (Full (nid 1)) 6 2),
       testCase "the window can be set" $
-        parseToolCallFor (cfg Topic (Just [])) "source_show" (args [("id", String idText), ("before", Number 3), ("after", Number 0)]) @?= Right (CallSourceShow (nid 1) 3 0),
+        parse (cfg Topic (Just [])) "source_show" (args [("id", String idText), ("before", Number 3), ("after", Number 0)]) @?= Right (CallSourceShow (Full (nid 1)) 3 0),
       testCase "a negative window is refused" $ do
-        assertBad (parseToolCallFor (cfg Ordinary (Just [])) "source_show" (args [("id", String idText), ("before", Number (-1))]))
-        assertBad (parseToolCallFor (cfg Ordinary (Just [])) "source_show" (args [("id", String idText), ("after", Number (-2))])),
+        assertBad (parse (cfg Ordinary (Just [])) "source_show" (args [("id", String idText), ("before", Number (-1))]))
+        assertBad (parse (cfg Ordinary (Just [])) "source_show" (args [("id", String idText), ("after", Number (-2))])),
       testCase "an argument that the schema does not have is refused" $
-        assertBad (parseToolCallFor (cfg Ordinary (Just [])) "source_show" (args [("id", String idText), ("limit", Number 3)])),
+        assertBad (parse (cfg Ordinary (Just [])) "source_show" (args [("id", String idText), ("limit", Number 3)])),
       testCase "the id is needed" $
-        assertBad (parseToolCallFor (cfg Ordinary (Just [])) "source_show" (args [])),
+        assertBad (parse (cfg Ordinary (Just [])) "source_show" (args [])),
       testCase "tools/list shows the tool with the flag" $ do
-        let r = runIdentity (handleMessage (cfg Ordinary (Just [])) (pure . const (ToolResult "" False)) (object ["jsonrpc" .= ("2.0" :: Text), "id" .= Number 1, "method" .= ("tools/list" :: Text)]))
+        let r = runIdentity (handleMessage (cfg Ordinary (Just [])) (\(_ :: ToolCall IdSpec) -> pure (ToolResult "" False Nothing)) (object ["jsonrpc" .= ("2.0" :: Text), "id" .= Number 1, "method" .= ("tools/list" :: Text)]))
             listed = [n | Just v <- [r], Just (Array ts) <- [at ["result", "tools"] v], Object t <- foldr (:) [] ts, Just (String n) <- [KM.lookup "name" t]]
         assertBool "listed" ("source_show" `elem` listed),
       testCase "run: the records around the time of a pointer, from a live file" $
@@ -63,7 +63,7 @@ sourceMcpTests =
           B.writeFile (root </> "s1.jsonl") transcript
           withOpsEnv $ \_ env -> do
             pid <- addPointer env "s1"
-            ToolResult out bad <- runTool (cfg Ordinary (Just [Root "claude-code" root])) env (CallSourceShow pid 6 2)
+            ToolResult out bad _ <- runTool (cfg Ordinary (Just [Root "claude-code" root])) env (CallSourceShow (Full pid) 6 2)
             bad @?= False
             assertBool "question" ("why did you pick zstd" `T.isInfixOf` out)
             assertBool "answer" ("it compresses these files well" `T.isInfixOf` out),
@@ -73,26 +73,26 @@ sourceMcpTests =
           withOpsEnv $ \_ env -> do
             pid <- addPointer env "s1"
             note <- right =<< addMemory env (NewMemory "note" "claude" (Set.singleton (Edge DerivedFrom pid)) "we chose zstd" Set.empty)
-            ToolResult out bad <- runTool (cfg Ordinary (Just [Root "claude-code" root])) env (CallSourceShow note 6 2)
+            ToolResult out bad _ <- runTool (cfg Ordinary (Just [Root "claude-code" root])) env (CallSourceShow (Full note) 6 2)
             bad @?= False
             assertBool "answer" ("it compresses these files well" `T.isInfixOf` out),
       testCase "run: a session that is not here is an error result that says so" $
         withSystemTempDirectory "mcp-src" $ \root ->
           withOpsEnv $ \_ env -> do
             pid <- addPointer env "gone"
-            ToolResult out bad <- runTool (cfg Ordinary (Just [Root "claude-code" root])) env (CallSourceShow pid 6 2)
+            ToolResult out bad _ <- runTool (cfg Ordinary (Just [Root "claude-code" root])) env (CallSourceShow (Full pid) 6 2)
             bad @?= True
             assertBool "says not available" ("not available" `T.isInfixOf` out),
       testCase "run: the flag with no root says that a root is needed" $
         withOpsEnv $ \_ env -> do
           pid <- addPointer env "s1"
-          ToolResult out bad <- runTool (cfg Ordinary (Just [])) env (CallSourceShow pid 6 2)
+          ToolResult out bad _ <- runTool (cfg Ordinary (Just [])) env (CallSourceShow (Full pid) 6 2)
           bad @?= True
           assertBool "mentions the config" ("[source]" `T.isInfixOf` out),
       testCase "run: a memory with no pointer is an error result" $
         withOpsEnv $ \_ env -> do
           plain <- right =<< addMemory env (NewMemory "fact" "claude" Set.empty "no source" Set.empty)
-          ToolResult out bad <- runTool (cfg Ordinary (Just [])) env (CallSourceShow plain 6 2)
+          ToolResult out bad _ <- runTool (cfg Ordinary (Just [])) env (CallSourceShow (Full plain) 6 2)
           bad @?= True
           assertBool "says what is missing" ("pointer" `T.isInfixOf` out)
     ]
@@ -117,7 +117,11 @@ asObject _ = Nothing
 args :: [(Text, Value)] -> KM.KeyMap Value
 args kvs = KM.fromList [(K.fromText k, v) | (k, v) <- kvs]
 
-assertBad :: Either CallError ToolCall -> IO ()
+-- | Parse a call of a legacy tool set.
+parse :: McpConfig -> Text -> KM.KeyMap Value -> Either CallError (ToolCall IdSpec)
+parse = parseToolCallFor
+
+assertBad :: Either CallError (ToolCall IdSpec) -> IO ()
 assertBad (Left (BadArguments _)) = pure ()
 assertBad r = assertFailure ("expected bad arguments, got " <> show r)
 

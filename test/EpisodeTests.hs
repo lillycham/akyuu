@@ -56,7 +56,7 @@ episodeTests =
             walkEnd w @?= Limited (ids !! 1)
             cli <- right =<< CLI.runCommand env (CLI.Log n (Just 2) True Nothing Plain)
             CLI.outOk cli @?= True
-            mcp <- MCP.runTool MCP.defaultMcpConfig env (MCP.CallLog n (Just 2) False Nothing Plain)
+            mcp <- MCP.runTool MCP.defaultMcpConfig env (MCP.CallLog (MCP.logArgs n) {MCP.logLimit = Just 2})
             MCP.resultIsError mcp @?= False,
         testCase "other links are allowed, and derived_from is evidence" $
           withOpsEnv $ \_ env -> do
@@ -151,7 +151,7 @@ episodeTests =
                  CLI.outOk cli @?= False
                  let cliText = decodeUtf8 (CLI.outBytes cli)
                  assertBool "CLI identifies the failed episode" (render failed `T.isInfixOf` cliText)
-                 mcp <- MCP.runTool MCP.defaultMcpConfig env (MCP.CallLog n Nothing full Nothing Plain)
+                 mcp <- MCP.runTool MCP.defaultMcpConfig env (MCP.CallLog (MCP.logArgs n) {MCP.logFull = full})
                  MCP.resultIsError mcp @?= True
                  let failedText = (if full then render else shortId) failed
                  assertBool "MCP identifies the failed episode" (failedText `T.isInfixOf` MCP.resultText mcp)
