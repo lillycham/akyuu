@@ -8,7 +8,7 @@ import Akyuu.Disabled qualified as Disabled
 import Akyuu.Error (AkyuuError (BadField, BadId, StoreFailed), describe)
 import Akyuu.GC (Policy (gracePeriod), defaultPolicy)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, Supersedes))
-import Akyuu.Id (IdParseError (BadHex), parse, render)
+import Akyuu.Id (IdParseError (BadHex), hashBytes, parse, render)
 import Akyuu.Levels (LogView (Plain, Resolution, Todo), defaultKeep, defaultSize)
 import Akyuu.MCP (CallError (BadArguments, UnknownTool), McpConfig (mcpAgent, mcpPlace, mcpPolicyRef), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSearchMode, CallSummarise, CallUnfold), ToolResult (ToolResult), clientAgent, defaultMcpConfig, expandCall, firstLine, handleLine, handleMessage, maxRequestLine, parseToolCall, resolvePrefix, runTool, supportedVersions)
 import Akyuu.MCP qualified as MCP
@@ -39,12 +39,41 @@ mcpTests :: TestTree
 mcpTests =
   testGroup
     "Akyuu.MCP"
-    [ ordinaryCases,
+    [ goldenCases,
+      ordinaryCases,
       topicSetCases,
       protocolCases,
       toolCallCases,
       runToolCases
     ]
+
+-- tools/list ------------------------------------------------------------
+
+-- | The bytes of tools/list must not change by accident: an MCP client
+-- caches the schemas, and a model reads every word of them. Each case is a
+-- tool set, with source_show off and on, and the SHA-256 of the JSON that
+-- tools/list sends. A change that is intended updates the hash here.
+goldenCases :: TestTree
+goldenCases =
+  testGroup
+    "tools/list is stable"
+    [ testCase (show set <> (if source then " with source_show" else "")) $ do
+        let bytes = A.encode (MCP.toolsForConfig defaultMcpConfig {MCP.mcpToolSet = set, MCP.mcpSource = if source then Just [] else Nothing})
+            got = render (hashBytes (BL.toStrict bytes))
+        assertBool ("tools/list changed; its hash is now " <> T.unpack got) (got == expected)
+    | (set, source, expected) <- golden
+    ]
+  where
+    golden =
+      [ (MCP.Ordinary, False, "sha256-6a6233b8518e10713492f480e49f30af8d17d83a29f6e3f0dea63d25b890e4bd"),
+        (MCP.Ordinary, True, "sha256-302bda2277b954021a9377364d702b4c999796b02f498195b415bde98f23a2cc"),
+        (MCP.Maintenance, False, "sha256-1274d4bb5eaa0e4c8352bb345c048d6b439031361b22c2b7a63c47352446cff8"),
+        (MCP.Maintenance, True, "sha256-97d3ba0ed65eb2f10adf9552a97e215b14098a3654b00a4b267a1d3f1115c919"),
+        (MCP.Topic, False, "sha256-4bc28665a1ad0dcccaca796c2ec031f9643364ed9cacadd2e55ee9e3650f1e3a"),
+        (MCP.Topic, True, "sha256-31f0724612da6b7d5e4a505eedab980b61b64fe665e676f0f3636a83b3f41b43"),
+        (MCP.Replicated, False, "sha256-41a23a9fd002cfbf3e28c5c851a373a9ed5638eeec9aa66f25376872384ec7eb"),
+        (MCP.Replicated, True, "sha256-41a23a9fd002cfbf3e28c5c851a373a9ed5638eeec9aa66f25376872384ec7eb")
+      ]
 
 ordinaryCases :: TestTree
 ordinaryCases =
