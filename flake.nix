@@ -52,7 +52,7 @@
       backupFor = pkgs:
         pkgs.writeShellApplication {
           name = "akyuu-backup";
-          runtimeInputs = [ pkgs.rsync pkgs.coreutils pkgs.findutils ];
+          runtimeInputs = [ pkgs.rsync pkgs.coreutils pkgs.findutils pkgs.flock ];
           text = builtins.readFile ./nix/backup.sh;
         };
 
@@ -131,9 +131,24 @@
         # snapshot that links to the first, and the keep limit.
         backup = pkgs.runCommand "akyuu-backup-check"
           {
-            nativeBuildInputs = [ (akyuuFor pkgs) (backupFor pkgs) pkgs.coreutils ];
+            nativeBuildInputs = [ (akyuuFor pkgs) (backupFor pkgs) pkgs.coreutils pkgs.flock ];
           }
           (builtins.readFile ./nix/backup-check.sh);
+        # The main web page: HTML-sink guard, pure layout/wiki/search logic,
+        # fake-DOM checks on a seeded export, and edge routing invariants.
+        web = pkgs.runCommand "akyuu-web-check"
+          {
+            nativeBuildInputs = [ (akyuuFor pkgs) pkgs.nodejs pkgs.coreutils ];
+          }
+          ''
+            export AKYUU_CONFIG=$PWD/no-config.toml
+            unset AKYUU_DISABLED AKYUU_EMBED_COMMAND AKYUU_EMBED_MODEL AKYUU_EMBED_PROFILE
+            akyuu seed --demo --root "$PWD/demo" >/dev/null
+            akyuu --root "$PWD/demo" viz > "$PWD/demo.html"
+            node ${./test/check-page.js} ${./web/index.html} "$PWD/demo.html"
+            node ${./test/check-routing.js} ${./web/index.html} "$PWD/demo.html"
+            touch $out
+          '';
         # Live model identity, concurrent startup and failed/stale state, using
         # fake servers only: this check never fetches or loads model weights.
         embed-llama = pkgs.runCommand "akyuu-embed-llama-check"

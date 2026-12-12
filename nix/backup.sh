@@ -52,17 +52,33 @@ done
 case $keep in '' | *[!0-9]*) echo "akyuu-backup: --keep needs a number." >&2; exit 2 ;; esac
 [ "$keep" -ge 1 ] || { echo "akyuu-backup: --keep must be at least 1." >&2; exit 2; }
 
+root_real=$(realpath -- "$root")
+dest_real=$(realpath -m -- "$dest")
+case "$dest_real/" in
+  "$root_real/"*)
+    echo "akyuu-backup: --dest must be outside --root." >&2
+    exit 2
+    ;;
+esac
+
 mkdir -p "$dest"
+exec 9> "$dest/.lock"
+if ! flock -n 9; then
+  echo "akyuu-backup: another backup is already running in $dest." >&2
+  exit 1
+fi
+
 stamp=$(date -u +%Y-%m-%dT%H%M%SZ)
 snap=$dest/$stamp
-tmp=$dest/.incomplete-$stamp
 [ ! -e "$snap" ] || { echo "akyuu-backup: $snap exists already. Try again in a second." >&2; exit 1; }
 
 prev=$(find "$dest" -mindepth 1 -maxdepth 1 -type d -name '20*' | sort | tail -n 1)
 
-# An unfinished snapshot of a run that died is removed here.
-trap 'rm -rf "$tmp"' EXIT
-mkdir "$tmp"
+# An unfinished snapshot of a run that died is removed here. Register the trap
+# only after mktemp creates a unique directory so concurrent runs cannot remove
+# each other's staging directories.
+tmp=$(mktemp -d "$dest/.incomplete-$stamp.XXXXXX")
+trap 'if [ -n "$tmp" ]; then rm -rf "$tmp"; fi' EXIT
 
 for d in refs pins store trash tombstones reviewed; do
   [ -d "$root/$d" ] || continue
@@ -76,9 +92,10 @@ for d in refs pins store trash tombstones reviewed; do
 done
 
 mv "$tmp" "$snap"
+tmp=
 
 # Keep the newest N snapshots.
-find "$dest" -mindepth 1 -maxdepth 1 -type d -name '20*' | sort | head -n "-$keep" | while read -r old; do
+find "$dest" -mindepth 1 -maxdepth 1 -type d -name '20*' | sort | head -n "-$keep" | while IFS= read -r old; do
   rm -rf "$old"
 done
 

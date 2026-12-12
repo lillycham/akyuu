@@ -76,7 +76,7 @@ The history of the decisions is in [docs/development-log.md](docs/development-lo
   have many fields by position (`CallContext` has five, `CallReview` has two
   `Text` fields side by side). Records or small argument types would let the
   compiler catch fields in the wrong order.
-- **The script of the web view in files.** `web/index.html` holds about 2000
+- **The script of the web view in files.** `web/index.html` holds about 2600
   lines of JavaScript. Keep it in `web/*.js` and join the files at build time,
   as `Page.hs` does for `web/fonts.css`, so the page stays one file.
 

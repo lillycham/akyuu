@@ -20,4 +20,5 @@ model=${AKYUU_EMBED_API_MODEL:-}
 [ -n "$model" ] || { echo "akyuu-embed-openai: set api-model in the args of the profile (AKYUU_EMBED_API_MODEL)." >&2; exit 2; }
 
 jq -Rs --arg m "$model" '{model: $m, input: .}' \
-  | curl -sS --fail --max-time 30 -H 'Content-Type: application/json' -d @- "$url"
+  | curl -sS --fail --max-time 30 --proto =http,https --noproxy 'localhost,127.0.0.1,[::1]' \
+    -H 'Content-Type: application/json' -d @- "$url"

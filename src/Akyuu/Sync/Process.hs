@@ -4,7 +4,7 @@ module Akyuu.Sync.Process (Deadline, deadline, remaining, runGit, ProcessError (
 
 import Akyuu.Fs (ifMissing, ignoreIO, tryWith)
 import Control.Concurrent (forkIO, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay)
-import Control.Exception (bracket, finally, mask)
+import Control.Exception (bracket, finally, mask, mask_)
 import Control.Monad (forM_, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -86,6 +86,8 @@ runGit end watched args input limit = do
       pid <- getPid ph
       forM_ [hin, hout, herr] (`hSetBinaryMode` True)
       overflow <- newIORef False
+      reaped <- newIORef False
+      finished <- newIORef False
       -- The time of the last disk budget check. 0 makes the first poll check.
       lastDisk <- newIORef (0 :: Word64)
       output <- newEmptyMVar
@@ -103,9 +105,19 @@ runGit end watched args input limit = do
       reader <- forkIO (tryWith (const GitProcessIO) (drain hout limit True) >>= putMVar output)
       diagnostics <- newEmptyMVar
       errors <- forkIO (tryWith (const GitProcessIO) (drain herr 16384 False) >>= putMVar diagnostics . either (const BS.empty) id)
-      let stop = do
-            (forM_ pid (\group -> ignoreIO (signalProcessGroup sigTERM group)) >> void (timeout 20000 (waitForProcess ph)))
-              `finally` (forM_ pid (\group -> ignoreIO (signalProcessGroup sigKILL group)) >> void (timeout 2000000 (waitForProcess ph)))
+      let stop = mask_ $ do
+            alreadyReaped <- readIORef reaped
+            unless alreadyReaped $ do
+              done <- readIORef finished
+              let finishKill = do
+                    forM_ pid (\group -> ignoreIO (signalProcessGroup sigKILL group))
+                    void (timeout 2000000 (waitForProcess ph))
+                    writeIORef reaped True
+              if done
+                then finishKill
+                else
+                  (forM_ pid (\group -> ignoreIO (signalProcessGroup sigTERM group)) >> threadDelay 20000)
+                    `finally` finishKill
           clean = do
             forM_ [writer, reader, errors] killThread
             forM_ [hin, hout, herr] (ignoreIO . hClose)
@@ -131,8 +143,8 @@ runGit end watched args input limit = do
                       else do
                         result <- ifMissing Nothing (Just <$> BS.readFile status)
                         case result >>= parseStatus of
-                          Just 0 -> pure (Right ())
-                          Just code -> pure (Left (GitFailed code ""))
+                          Just 0 -> writeIORef finished True >> pure (Right ())
+                          Just code -> writeIORef finished True >> pure (Left (GitFailed code ""))
                           Nothing -> do
                             -- The anchor ends only when something kills it or
                             -- its shell fails. Do not wait for the deadline.
@@ -140,6 +152,7 @@ runGit end watched args input limit = do
                             case gone of
                               Nothing -> threadDelay (min left 10000) >> poll
                               Just _ -> do
+                                writeIORef reaped True
                                 final <- ifMissing Nothing (Just <$> BS.readFile status)
                                 pure $ case final >>= parseStatus of
                                   Just 0 -> Right ()

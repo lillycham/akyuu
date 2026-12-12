@@ -17,10 +17,46 @@ gguf=${AKYUU_EMBED_GGUF:-}
 # callers in different directories agree; aliases and basenames are not proof.
 gguf=$(realpath -- "$gguf")
 port=${AKYUU_EMBED_LLAMA_PORT:-8767}
+case "$port" in
+  '' | *[!0-9]*) echo "akyuu-embed-llama: AKYUU_EMBED_LLAMA_PORT must be a port number (1-65535)." >&2; exit 2 ;;
+esac
+port=$((10#$port))
+if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+  echo "akyuu-embed-llama: AKYUU_EMBED_LLAMA_PORT must be a port number (1-65535)." >&2
+  exit 2
+fi
 idle=${AKYUU_EMBED_IDLE:-120}
-state=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/akyuu-embed-llama-$port
+case "$idle" in
+  '' | *[!0-9]*) echo "akyuu-embed-llama: AKYUU_EMBED_IDLE must be a non-negative integer." >&2; exit 2 ;;
+esac
+idle=$((10#$idle))
+uid=$(id -u)
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  state=${XDG_RUNTIME_DIR%/}/akyuu-embed-llama-$port
+else
+  state=${TMPDIR:-/tmp}
+  state=${state%/}/akyuu-embed-llama-$uid-$port
+fi
 umask 077
+if [ -L "$state" ]; then
+  echo "akyuu-embed-llama: state path $state must not be a symlink." >&2
+  exit 1
+fi
 mkdir -p "$state"
+if [ -L "$state" ] || [ ! -d "$state" ]; then
+  echo "akyuu-embed-llama: state path $state is not a regular directory." >&2
+  exit 1
+fi
+owner=$(stat -c %u "$state")
+if [ "$owner" != "$uid" ]; then
+  echo "akyuu-embed-llama: state directory $state is not owned by user $uid." >&2
+  exit 1
+fi
+chmod 700 "$state"
+if [ -L "$state/start.lock" ] || [ -L "$state/last" ]; then
+  echo "akyuu-embed-llama: refusing symlink inside state directory $state." >&2
+  exit 1
+fi
 base=http://127.0.0.1:$port
 
 # llama.cpp v0.5.0 documents GET /props.model_path as the -m argument:

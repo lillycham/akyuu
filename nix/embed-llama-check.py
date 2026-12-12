@@ -338,6 +338,40 @@ class HelperCheck(unittest.TestCase):
     def test_missing_startup_identity_stops_owned_server(self):
         self.check_startup_identity("missing")
 
+    def test_invalid_port_and_idle_are_refused(self):
+        for bad_port in ["../escape", "0", "70000", "abc"]:
+            error = self.finish(self.helper(AKYUU_EMBED_LLAMA_PORT=bad_port), False)
+            self.assertIn("AKYUU_EMBED_LLAMA_PORT", error)
+        for bad_idle in ["-1", "1+1", "soon"]:
+            error = self.finish(self.helper(AKYUU_EMBED_IDLE=bad_idle), False)
+            self.assertIn("AKYUU_EMBED_IDLE", error)
+        self.assertEqual(self.events("launch"), [])
+
+    def test_symlinks_in_state_dir_are_refused(self):
+        victim = self.root / "victim"
+        victim.write_text("untouched")
+        state = self.runtime / f"akyuu-embed-llama-{self.port}"
+        state.mkdir(parents=True)
+        (state / "start.lock").symlink_to(victim)
+        error = self.finish(self.helper(), False)
+        self.assertIn("symlink", error)
+        self.assertEqual(victim.read_text(), "untouched")
+        (state / "start.lock").unlink()
+        (state / "last").symlink_to(victim)
+        error = self.finish(self.helper(), False)
+        self.assertIn("symlink", error)
+        self.assertEqual(victim.read_text(), "untouched")
+        self.assertEqual(self.events("launch"), [])
+
+    def test_symlink_state_dir_is_refused(self):
+        target = self.root / "real-state"
+        target.mkdir()
+        state = self.runtime / f"akyuu-embed-llama-{self.port}"
+        state.symlink_to(target)
+        error = self.finish(self.helper(), False)
+        self.assertIn("symlink", error)
+        self.assertEqual(self.events("launch"), [])
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--serve":

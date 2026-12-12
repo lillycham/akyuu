@@ -317,6 +317,10 @@ parseConfigText t = case decode t of
            | k <- Map.keys (prArgs p),
              argVar k `elem` controlVars
            ]
+        <> [ "embed.profiles." <> n <> ".args." <> T.intercalate " and " ks <> " both become " <> T.pack var
+           | (var, ks) <- Map.toList (Map.fromListWith (flip (<>)) [(argVar k, [k]) | k <- Map.keys (prArgs p)]),
+             length ks > 1
+           ]
 
 -- | Read the older @embed.env@: lines of @NAME=value@. The value is
 -- everything after the first @=@ (spaces stay). A line that starts with @#@ is

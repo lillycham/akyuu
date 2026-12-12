@@ -52,4 +52,24 @@ if akyuu-backup --root "$PWD/empty" --dest "$dest" > /dev/null 2>&1; then
   exit 1
 fi
 
+# A destination inside the root is refused without creating it.
+if akyuu-backup --root "$root" --dest "$root/store/backups" > /dev/null 2>&1; then
+  echo "expected a failure for --dest inside --root" >&2
+  exit 1
+fi
+test ! -e "$root/store/backups"
+
+# A concurrent run while the destination lock is held fails cleanly and leaves
+# existing staging directories intact.
+mkdir "$dest/.incomplete-other"
+(
+  flock -x 9
+  if akyuu-backup --dest "$dest" > /dev/null 2>&1; then
+    echo "expected a failure while backup lock is held" >&2
+    exit 1
+  fi
+) 9> "$dest/.lock"
+test -d "$dest/.incomplete-other"
+rmdir "$dest/.incomplete-other"
+
 touch "$out"

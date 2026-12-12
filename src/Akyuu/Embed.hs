@@ -68,6 +68,7 @@ import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder (floatLE, toLazyByteString)
+import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.Char (isAlphaNum)
 import Data.List (sortOn)
@@ -83,13 +84,13 @@ import Data.Word (Word64)
 import Database.SQLite.Simple (Connection, Only (Only), SQLError, close, execute, execute_, open, query, query_, withTransaction)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Float (castWord32ToFloat)
-import System.Exit (ExitCode (ExitSuccess))
+import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
 import System.IO (hClose, hSetBinaryMode)
 import System.Posix.Files (setFileMode)
-import System.Posix.Signals (sigKILL, sigTERM, signalProcessGroup)
+import System.Posix.Signals (sigKILL, sigTERM, signalProcess, signalProcessGroup)
 import System.Posix.Types (ProcessID)
-import System.Process (CreateProcess (create_group, env, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe, NoStream), createProcess, getPid, getProcessExitCode, shell)
+import System.Process (CreateProcess (create_group, env, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe), createProcess, getPid, getProcessExitCode, proc)
 import System.Timeout (timeout)
 
 -- | A vector of one model.
@@ -304,17 +305,27 @@ runEmbedder e role t = do
   let (role', prefix) = case role of
         Document -> ("document", embDocumentPrefix e)
         QueryText -> ("query", embQueryPrefix e)
+      -- Keep an anchor shell alive and unreaped until we decide whether to
+      -- leave detached background children running (on success) or kill the
+      -- process group (on failure), so its PID cannot be recycled before
+      -- group cleanup signals are sent.
+      anchorScript =
+        "cmd=$1; shift; (eval -- \"$cmd\") 2>/dev/null; code=$?; exec 0<&- 1>&-; printf '%s\\n' \"$code\" >&2; exec 2>&-; exec sleep 86400"
       proc' =
-        (shell (T.unpack (embCommand e)))
+        (proc "sh" ["-c", anchorScript, "akyuu-embed", T.unpack (embCommand e)])
           { std_in = CreatePipe,
             std_out = CreatePipe,
-            std_err = NoStream,
+            std_err = CreatePipe,
             env = Just (("AKYUU_EMBED_ROLE", role') : filter ((/= "AKYUU_EMBED_ROLE") . fst) (embEnv e)),
             -- Its own process group, so that a timeout stops the children too
             -- (the curl of a script), not only the shell.
             create_group = True
           }
       input = encodeUtf8 (prefix <> T.take (embMaxChars e) t)
+      parseExit bytes = case BC.readInt bytes of
+        Just (0, rest) | rest == "\n" -> Just ExitSuccess
+        Just (n, rest) | rest == "\n" && n > 0 && n <= 255 -> Just (ExitFailure n)
+        _ -> Nothing
       start = do
         p@(_, _, _, ph) <- createProcess proc'
         pid <- getPid ph
@@ -322,29 +333,40 @@ runEmbedder e role t = do
       clean ((mi, mo, me, _), _) =
         forM_ [mi, mo, me] (mapM_ (ignoreIO . hClose))
       go = mask $ \restore -> do
-        resource@((mi, mo, _, ph), pid) <- start
-        flip finally (clean resource) $
-          flip onException (stopGroup pid ph) $ do
-            result <- restore $ case (mi, mo) of
-              (Just hin, Just hout) -> do
-                hSetBinaryMode hin True
-                hSetBinaryMode hout True
-                -- A command that exits before it reads its input closes the pipe.
-                _ <- try (BS.hPut hin input) :: IO (Either IOException ())
-                _ <- try (hClose hin) :: IO (Either IOException ())
-                out <- BS.hGetContents hout
-                code <- waitForExit ph
-                evaluate $
-                  if code /= ExitSuccess
-                    then Left ("The embedding command failed (" <> T.pack (show code) <> ").")
-                    else either (Left . ("The embedding command: " <>)) Right (parseVector out)
-              _ -> ioError (userError "no pipes")
-            case result of
-              Left _ -> stopGroup pid ph
-              -- Successful commands may intentionally start a persistent model
-              -- server. Leave their detached-stdio background children alive.
-              Right _ -> pure ()
-            pure result
+        resource@((mi, mo, me, ph), pid) <- start
+        flip finally (clean resource) $ do
+          outcome <- flip onException (stopGroup pid ph) $ restore $ case (mi, mo, me) of
+            (Just hin, Just hout, Just herr) -> do
+              hSetBinaryMode hin True
+              hSetBinaryMode hout True
+              hSetBinaryMode herr True
+              -- A command that exits before it reads its input closes the pipe.
+              _ <- try (BS.hPut hin input) :: IO (Either IOException ())
+              _ <- try (hClose hin) :: IO (Either IOException ())
+              out <- BS.hGetContents hout
+              statusBytes <- BS.hGetContents herr
+              evaluate (out, parseExit statusBytes)
+            _ -> ioError (userError "no pipes")
+          case outcome of
+            (out, Just ExitSuccess) -> do
+              res <- evaluate (either (Left . ("The embedding command: " <>)) Right (parseVector out))
+              case res of
+                -- Successful commands may intentionally start a persistent
+                -- model server. Stop only the anchor shell, leaving detached
+                -- background children alive.
+                Right _ -> stopAnchor pid ph
+                Left _ -> stopGroup pid ph
+              pure res
+            (_, Just code) -> do
+              stopGroup pid ph
+              pure (Left ("The embedding command failed (" <> T.pack (show code) <> ")."))
+            (_, Nothing) -> do
+              gone <- getProcessExitCode ph
+              case gone of
+                Just code -> pure (Left ("The embedding command failed (" <> T.pack (show code) <> ")."))
+                Nothing -> do
+                  stopGroup pid ph
+                  pure (Left "The embedding command exited unexpectedly.")
   r <- try (timeout (embTimeout e * 1000000) go) :: IO (Either IOException (Maybe (Either Text Vector)))
   pure $ case r of
     Left ex -> Left ("The embedding command could not run: " <> T.pack (show ex))
@@ -474,13 +496,20 @@ storedIds (VectorStore c) model = do
   rows <- query c "SELECT DISTINCT id FROM chunks WHERE model = ? AND length(vec) % 4 = 0" (Only model) :: IO [Only Text]
   pure (Set.fromList (mapMaybe (\(Only i) -> either (const Nothing) Just (Id.parse i)) rows))
 
+-- | Stop only the anchor shell, leaving detached background children alive.
+stopAnchor :: Maybe ProcessID -> ProcessHandle -> IO ()
+stopAnchor mp ph = mask_ $ do
+  forM_ mp (ignoreIO . signalProcess sigKILL)
+  void (timeout cleanupWait (waitForExit ph))
+
 -- | Stop the shell and its children, even if they ignore TERM. Keep the group
--- id captured at spawn: 'getPid' loses it once the shell has been reaped.
+-- leader unreaped until after KILL so its PID cannot be recycled before the
+-- final signal is sent.
 stopGroup :: Maybe ProcessID -> ProcessHandle -> IO ()
 stopGroup mp ph = mask_ $ do
   forM_ mp $ \p -> do
     ignoreIO (signalProcessGroup sigTERM p)
-    void (timeout cleanupWait (waitForExit ph))
+    threadDelay cleanupWait
       `finally` ignoreIO (signalProcessGroup sigKILL p)
   void (timeout cleanupWait (waitForExit ph))
 

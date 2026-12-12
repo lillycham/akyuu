@@ -61,6 +61,9 @@ fileCases =
         assertBool "error" (isLeft (parseConfigText "[embed.profiles.a]\ncommand = \"c\"\n")),
       testCase "an argument that would be a variable of akyuu is an error" $
         assertBool "error" (isLeft (parseConfigText "[embed.profiles.a]\ncommand = \"c\"\nkey = \"k\"\nargs = { role = \"x\" }\n")),
+      testCase "arguments that fold to the same environment variable are an error" $ do
+        assertBool "punctuation collision" (isLeft (parseConfigText "[embed.profiles.a]\ncommand = \"c\"\nkey = \"k\"\nargs = { \"api-key\" = \"1\", \"api.key\" = \"2\" }\n"))
+        assertBool "case collision" (isLeft (parseConfigText "[embed.profiles.a]\ncommand = \"c\"\nkey = \"k\"\nargs = { url = \"1\", URL = \"2\" }\n")),
       testCase "a minimum out of range is an error" $
         assertBool "error" (isLeft (parseConfigText "[embed.profiles.a]\ncommand = \"c\"\nkey = \"k\"\nmin = 2\n")),
       testCase "embed.env lines are read as before" $

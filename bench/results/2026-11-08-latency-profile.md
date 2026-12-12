@@ -117,14 +117,14 @@ Raw records:
 - [Size-aware control](2026-11-08-profile-sized.json)
 - [Initial runtime controls](2026-11-08-profile-runtime-controls.json)
 
-Reproduction tools:
+Reproduction tools (removed from the tree in `8cab5ef`; still available in git history at `8cab5ef^`):
 
-- [Harness](../profile-latency.cjs)
-- [Trace summary](../profile-summary.cjs)
-- [Baseline timer patch](../profiling/phase-timers.patch)
-- [Timer and size-aware control patch](../profiling/sized-read-control.patch)
+- `bench/profile-latency.cjs` (harness)
+- `bench/profile-summary.cjs` (trace summary)
+- `bench/profiling/phase-timers.patch` (baseline timer patch)
+- `bench/profiling/sized-read-control.patch` (timer and size-aware control patch)
 
-Apply one patch to a clean checkout of `b7ac5ae`; do not apply both together.
+Check out those files from `8cab5ef^`, then apply one patch to a clean checkout of `b7ac5ae`; do not apply both together.
 Build a separate driver for each patch with the commands in `bench/README.md`.
 Use an uninstrumented `b7ac5ae` driver to seed the fixtures. Through Nix Node, run:
 

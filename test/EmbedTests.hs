@@ -164,6 +164,18 @@ commandCases =
           assertBool "the command failed" (isLeft r)
           threadDelay 1200000
           doesFileExist survived >>= (@?= False),
+      testCase "invalid vector output also stops detached-stdio background children" $
+        withTempDir $ \dir -> do
+          let survived = dir </> "survived"
+              command =
+                "(sleep 1; printf survived > "
+                  <> shellQuote survived
+                  <> ") </dev/null >/dev/null 2>&1 & echo not-a-vector"
+          e <- fake command
+          r <- runEmbedder e Document "x"
+          assertBool "invalid output failed" (isLeft r)
+          threadDelay 1200000
+          doesFileExist survived >>= (@?= False),
       testCase "cancellation kills children that ignore TERM and propagates to the caller" $
         withTempDir $ \dir -> do
           let ready = dir </> "ready"
