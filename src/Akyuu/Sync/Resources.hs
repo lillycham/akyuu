@@ -2,11 +2,11 @@
 module Akyuu.Sync.Resources (readResource, writeResource, resourceJSON) where
 
 import Akyuu.Id qualified as Id
-import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId))
+import Akyuu.Sync.Checkpoint (checkpointText)
 import Akyuu.Sync.Repository (Snapshot, snapshotId, snapshotState)
 import Akyuu.Sync.State (ResourceState (PinState, ReviewState), Version, interpret, version, versionText)
 import Akyuu.Sync.Topics (LocalReplica, TopicError (InvalidInput), captureSnapshot, changeResource)
-import Akyuu.Sync.Types (Action, EventId (EventId), Resource (PinResource, ReviewResource), ReviewValue (reviewAuthor, reviewReason), resourceOf)
+import Akyuu.Sync.Types (Action, Resource (PinResource, ReviewResource), ReviewValue (reviewAuthor, reviewReason), eventText, resourceOf)
 import Data.Aeson (Value, object, (.=))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -21,9 +21,8 @@ writeResource :: LocalReplica -> Version -> Action -> IO (Either TopicError Valu
 writeResource local expected action = fmap (resourceJSON (resourceOf action)) <$> changeResource local expected action
 
 resourceJSON :: Resource -> Snapshot -> Value
-resourceJSON resource snapshot = object (["checkpoint" .= Id.render checkpoint, "version" .= versionText (version state resource)] <> details)
+resourceJSON resource snapshot = object (["checkpoint" .= checkpointText (snapshotId snapshot), "version" .= versionText (version state resource)] <> details)
   where
-    CheckpointId checkpoint = snapshotId snapshot
     state = snapshotState snapshot
     details = case resource of
       PinResource digest -> ["type" .= ("pin" :: Text), "memory" .= Id.render digest, "pinned" .= (interpret state resource == PinState True)]
@@ -35,11 +34,11 @@ resourceJSON resource snapshot = object (["checkpoint" .= Id.render checkpoint, 
               "reviewed" .= not (Map.null records),
               "records"
                 .= [ object
-                       [ "event" .= Id.render digest,
+                       [ "event" .= eventText event,
                          "author" .= reviewAuthor value,
                          "reason" .= reviewReason value
                        ]
-                   | (EventId digest, value) <- Map.toAscList records
+                   | (event, value) <- Map.toAscList records
                    ]
             ]
       _ -> []

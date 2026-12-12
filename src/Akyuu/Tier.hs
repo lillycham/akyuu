@@ -46,6 +46,7 @@ module Akyuu.Tier
     placeLines,
     defaultPolicyRef,
     defaultTiersRef,
+    defaultTier,
     policyRefVar,
     tiersRefVar,
   )
@@ -54,9 +55,9 @@ where
 import Akyuu.Refs (Name, NameError, mkName)
 import Data.Bifunctor (first)
 import Data.Char (isSpace)
+import Data.Containers.ListUtils (nubOrd)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 
@@ -70,6 +71,10 @@ defaultPolicyRef = "policy/memory"
 -- ('tiersRefVar') names another.
 defaultTiersRef :: Text
 defaultTiersRef = "policy/tiers"
+
+-- | The tier that @context@ reads when no tier is given.
+defaultTier :: Text
+defaultTier = "always"
 
 -- | The environment variables that name other refs for the policy and the
 -- manifest. An empty value is no value.
@@ -199,11 +204,3 @@ placeLog p m = case [(specific d, r) | (d, r) <- manLog m, contains p d] of
   xs -> Just (snd (foldl1 (\a b -> if fst b >= fst a then b else a) xs))
   where
     specific d = if d == "*" then 0 else T.length (normaliseDir p d) + 1 :: Int
-
-nubOrd :: (Ord a) => [a] -> [a]
-nubOrd = go Set.empty
-  where
-    go _ [] = []
-    go seen (x : xs)
-      | x `Set.member` seen = go seen xs
-      | otherwise = x : go (Set.insert x seen) xs

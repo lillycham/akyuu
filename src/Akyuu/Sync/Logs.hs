@@ -41,9 +41,9 @@ import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Levels qualified as Levels
 import Akyuu.Memory (Memory (memBody, memCreated, memEdges))
-import Akyuu.Ops (NewMemory (newEdges))
+import Akyuu.NewMemory (NewMemory (newEdges))
 import Akyuu.Refs (Name, nameText)
-import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId))
+import Akyuu.Sync.Checkpoint (checkpointText)
 import Akyuu.Sync.Repository (RepositoryError, Snapshot, readMemory)
 import Akyuu.Sync.State (Version, versionText)
 import Akyuu.Sync.Topics (LocalReplica, TopicError (InvalidInput, LogChanged, MissingTopic, NeedsResolution, StorageError), TopicHead (headMemoryId), TopicStatus (LogTopic, Missing), TopicView (viewCheckpoint, viewHeads, viewName, viewStatus, viewVersion), appendLogChecked, captureSnapshot, describeError, topicViewAt, viewJSON)
@@ -161,7 +161,7 @@ pageJSON :: LogPage -> Value
 pageJSON report =
   object
     [ "topic" .= viewJSON (pageTopic report),
-      "checkpoint" .= let CheckpointId digest = viewCheckpoint (pageTopic report) in Id.render digest,
+      "checkpoint" .= checkpointText (viewCheckpoint (pageTopic report)),
       "version" .= Id.render (pageVersion report),
       "page" .= pageNumber (pageOptions report),
       "limit" .= pageSize (pageOptions report),

@@ -2,8 +2,7 @@
 -- archive payload or review record. Generations follow every causal branch.
 module Akyuu.Sync.Retention (retained, actionPayloads, generationDistances) where
 
-import Akyuu.GC (retains)
-import Akyuu.Graph (Edge (kind, target))
+import Akyuu.Graph (Edge (kind, target), retains)
 import Akyuu.Id (Id)
 import Akyuu.Memory (Memory (memEdges))
 import Akyuu.Sync.Checkpoint (Checkpoint, pendingEvents, pendingObjects)

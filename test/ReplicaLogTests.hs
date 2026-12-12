@@ -6,7 +6,7 @@ import Akyuu.Graph (Edge (Edge), EdgeType (DerivedFrom, Follows))
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memEdges), memoryId, renderMemory)
-import Akyuu.Ops (NewMemory (newEdges), buildMemory)
+import Akyuu.NewMemory (NewMemory (newEdges), buildMemory)
 import Akyuu.Refs (Name, mkName)
 import Akyuu.Sync.Event (mkEvent)
 import Akyuu.Sync.Logs (LogItem (itemId, itemLevel, itemSources), LogLevels (levelsChecks, levelsReads, levelsToken), LogRead (logEntries, logFailures, logFrontier), appendLog, levelsAt, logAt, orderEntries, predecessors, readLevels, readLog, resolution, summarise, todo, unfold)

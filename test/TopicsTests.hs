@@ -6,13 +6,14 @@ import Akyuu.Error (AkyuuError (BadInput))
 import Akyuu.Graph (Edge (Edge, kind), EdgeType (Follows, Supersedes))
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memEdges), memoryId, renderMemory)
-import Akyuu.Ops (NewMemory (NewMemory, newAboutRefs), buildMemory, withEnv)
+import Akyuu.NewMemory (NewMemory (NewMemory, newAboutRefs), buildMemory)
+import Akyuu.Ops (withEnv)
 import Akyuu.Refs (Name, mkName)
 import Akyuu.Sync.Event (mkEvent)
 import Akyuu.Sync.Repository (importState, loadSnapshot, openRepository, snapshotState)
 import Akyuu.Sync.State (RefKind (LogKind))
 import Akyuu.Sync.State qualified as State
-import Akyuu.Sync.Topics (LocalReplica, TopicContext (TopicContext), TopicError (ExistingTopic, InvalidInput, InvalidSelection, NeedsResolution, StaleTopic), TopicHead (headEvent, headKind, headMemory, headMemoryId, headReplica, headTime), TopicStatus (Conflicted, LogTopic, Missing, Resolved, TypeConflicted), TopicView (viewCheckpoint, viewHeads, viewName, viewStatus, viewVersion), conflicts, contextTopics, createTopic, initialiseLocal, openLocal, readTopic, replaceTopic, resolveLogGuarded, resolveTopic, selectTopic)
+import Akyuu.Sync.Topics (LocalReplica, TopicContext (TopicContext), TopicError (ExistingTopic, InvalidInput, InvalidSelection, NeedsResolution, StaleTopic), TopicHead (headEvent, headKind, headMemory, headMemoryId, headReplica, headTime), TopicStatus (Conflicted, LogTopic, Missing, Resolved, TypeConflicted), TopicView (viewCheckpoint, viewHeads, viewName, viewStatus, viewVersion), conflicts, contextTopics, createTopic, initialiseLocal, openLocal, readTopic, replaceTopic, resolveLogGuarded, resolveTopicGuarded, selectTopicGuarded)
 import Akyuu.Sync.Types (Action (AppendLog, RegisterReplica, SetTopic), Nonce (Nonce), ReplicaId (ReplicaId), Resource (RegistryResource), mkIdentifier)
 import Data.ByteString qualified as BS
 import Data.Map.Strict qualified as Map
@@ -109,7 +110,7 @@ topicsTests =
         viewStatus changed @?= Resolved,
       testCase "resolution consumes every conflict head and supersedes their memories" $ withLocal $ \root local -> do
         forked <- forkTopic False root local
-        resolved <- resolveTopic local topicName (viewVersion forked) (newTopic "merged") >>= right
+        resolved <- resolveTopicGuarded (const (pure (Right []))) local topicName (viewVersion forked) (newTopic "merged") >>= right
         viewStatus resolved @?= Resolved
         entry <- onlyHead resolved
         assertBool "merge lost supersession evidence" (all (\old -> Edge Supersedes (headMemoryId old) `Set.member` memEdges (headMemory entry)) (viewHeads forked)),
@@ -118,19 +119,19 @@ topicsTests =
         chosen <- case viewHeads forked of
           entry : _ -> pure entry
           _ -> assertFailure "Expected a conflict."
-        resolved <- selectTopic local topicName (viewVersion forked) (headMemoryId chosen) >>= right
+        resolved <- selectTopicGuarded (const (pure (Right []))) local topicName (viewVersion forked) (headMemoryId chosen) >>= right
         entry <- onlyHead resolved
         headMemory entry @?= headMemory chosen
         headMemoryId entry @?= headMemoryId chosen
         assertBool "selection reused the old version" (viewVersion resolved /= viewVersion forked),
       testCase "selection rejects a memory outside the current heads" $ withLocal $ \root local -> do
         forked <- forkTopic False root local
-        selectTopic local topicName (viewVersion forked) (Id.hashBytes "not a head") >>= (@?= Left (InvalidSelection (Id.hashBytes "not a head"))),
+        selectTopicGuarded (const (pure (Right []))) local topicName (viewVersion forked) (Id.hashBytes "not a head") >>= (@?= Left (InvalidSelection (Id.hashBytes "not a head"))),
       testCase "concurrent topic and log declarations require explicit resolution" $ withLocal $ \root local -> do
         forked <- forkTopic True root local
         viewStatus forked @?= TypeConflicted
         replaceTopic local topicName (viewVersion forked) (newTopic "overwrite") >>= (@?= Left (NeedsResolution forked))
-        resolved <- resolveTopic local topicName (viewVersion forked) (newTopic "chosen topic") >>= right
+        resolved <- resolveTopicGuarded (const (pure (Right []))) local topicName (viewVersion forked) (newTopic "chosen topic") >>= right
         viewStatus resolved @?= Resolved,
       testCase "a type conflict can resolve to the log and keep its history" $ withLocal $ \root local -> do
         forked <- forkTopic True root local

@@ -17,8 +17,6 @@ module Akyuu.Ops
 
     -- * New memories
     NewMemory (..),
-    checkField,
-    buildMemory,
 
     -- * Operations
     addMemory,
@@ -50,13 +48,13 @@ module Akyuu.Ops
     evalSearch,
     searchTuning,
     neighboursOf,
-    aboutRefLinks,
     refLinksOf,
     parseDuration,
     dryRunGC,
     runGC,
     reindexCache,
     checkStore,
+    checkStoreWith,
     reviewPair,
     appendEpisode,
     readLog,
@@ -112,7 +110,7 @@ import Akyuu.Config qualified as Config
 import Akyuu.Embed qualified as Embed
 import Akyuu.Episode (Walk)
 import Akyuu.Episode qualified as Episode
-import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadConfig, BadField, BadIdSpec, BadInput, BadName, CacheFailed, GCFailed, LogInterrupted, NoRoot, NoSuchPrefix, Pruned, RefFailed, RootMissing, StoreFailed), describe, fromSupersede)
+import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadConfig, BadIdSpec, BadInput, BadName, CacheFailed, GCFailed, LogInterrupted, NoRoot, NoSuchPrefix, Pruned, RefFailed, RootMissing, StoreFailed), cache, describe, fromBuild, fromSupersede, gc, refs, store)
 import Akyuu.Fs (tryAs, tryWith)
 import Akyuu.GC (Policy, RunReport)
 import Akyuu.GC qualified as GC
@@ -122,8 +120,9 @@ import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Init qualified as Init
 import Akyuu.Levels qualified as Levels
-import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memEdges, memKind), MemoryError (InvalidField), MemoryParseError, mkMemory, validField, withAboutRefs)
+import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memEdges, memKind), MemoryParseError)
 import Akyuu.Mutation (withMutation)
+import Akyuu.NewMemory (NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), buildMemory, checkField)
 import Akyuu.Query (Neighbour, RefLink, SearchOptions, SearchResult)
 import Akyuu.Query qualified as Query
 import Akyuu.Refs (Expected, Name, Ref (current), RefError, Refs, openRefs)
@@ -146,6 +145,7 @@ import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), except, runExceptT, throwE, withExceptT)
 import Data.Bifunctor (bimap, first)
 import Data.Char (isDigit, isHexDigit)
+import Data.Containers.ListUtils (nubOrd)
 import Data.Either (partitionEithers)
 import Data.List (sort, sortOn)
 import Data.Map.Strict qualified as Map
@@ -154,7 +154,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
+import Data.Time (NominalDiffTime, addUTCTime, getCurrentTime)
 import Database.SQLite.Simple (SQLError)
 import System.Directory (doesDirectoryExist, doesFileExist, doesPathExist)
 import System.FilePath ((</>))
@@ -205,64 +205,13 @@ withEnv root act = do
 
 -- New memories ---------------------------------------------------------
 
--- | What a person or an agent gives for a new memory. The time of creation
--- is not here: 'buildMemory' gets it.
-data NewMemory = NewMemory
-  { newKind :: Text,
-    newAgent :: Text,
-    newEdges :: Set Edge,
-    newBody :: Text,
-    -- | The refs that the memory is about (@about-ref@ headers). Each one
-    -- must exist when the memory is written.
-    newAboutRefs :: Set Name
-  }
-  deriving (Eq, Show)
-
--- | Check a value for the @kind@ or @agent@ header. The first argument is
--- the name of the header, for the error.
---
--- The value must not be empty, must have one line, and must have no white
--- space at either end. 'Akyuu.Memory.renderMemory' needs this, and does not
--- check it. A line feed in a kind would write a second header line.
-checkField :: Text -> Text -> Either AkyuuError Text
-checkField header v
-  | validField v = Right v
-  | otherwise = Left (BadField header v)
-
--- | Make a memory, created at this time. This function is pure.
---
--- The time is cut to whole seconds, because 'Akyuu.Memory.renderMemory'
--- keeps whole seconds only. The memory then equals what the store reads
--- back.
---
--- The body must have some text that is not white space. Every writer builds
--- its memory here, so every writer refuses a blank body. A blank memory
--- that replaced a topic would erase it with no warning.
-buildMemory :: UTCTime -> NewMemory -> Either AkyuuError Memory
-buildMemory t n
-  | T.null (T.strip (newBody n)) = Left (BadInput "The body is empty. A memory needs some text. To forget a topic, say what should replace it.")
-  | otherwise =
-      withAboutRefs (newAboutRefs n) <$> first (\(InvalidField h v) -> BadField h v) (mkMemory (newKind n) t (newAgent n) (newEdges n) (newBody n))
-
 -- | 'buildMemory' at the time now.
 buildNow :: NewMemory -> ExceptT AkyuuError IO Memory
 buildNow n = do
   t <- liftIO getCurrentTime
-  except (buildMemory t n)
+  except (first fromBuild (buildMemory t n))
 
 -- Operations -----------------------------------------------------------
-
-store :: IO (Either StoreError a) -> ExceptT AkyuuError IO a
-store = withExceptT StoreFailed . ExceptT
-
-refs :: IO (Either RefError a) -> ExceptT AkyuuError IO a
-refs = withExceptT RefFailed . ExceptT
-
-cache :: IO (Either Cache.CacheError a) -> ExceptT AkyuuError IO a
-cache = withExceptT CacheFailed . ExceptT
-
-gc :: IO (Either GC.GCError a) -> ExceptT AkyuuError IO a
-gc = withExceptT GCFailed . ExceptT
 
 -- | Add a new memory to the store, and return its 'Id'. No ref changes.
 --
@@ -377,11 +326,16 @@ amendMemory env n expected agent es = runExceptT $ do
         NewMemory
           { newKind = memKind m,
             newAgent = fromMaybe (memAgent m) agent,
-            newEdges = Set.filter (\(Edge t _) -> t /= Supersedes) (memEdges m),
+            newEdges = withoutSupersedes (memEdges m),
             newBody = body,
             newAboutRefs = memAboutRefs m
           }
   ExceptT (supersedeUnchecked env n (Just cur) new)
+
+-- | The edges of an old memory that a memory which replaces it keeps: all
+-- but the @supersedes@ edges. The write adds a new one to the old memory.
+withoutSupersedes :: Set Edge -> Set Edge
+withoutSupersedes = Set.filter (\(Edge t _) -> t /= Supersedes)
 
 -- | Check that each ref of the about-ref links of a new memory exists. A
 -- link to a ref that does not exist resolves to nothing, so a typo would be
@@ -954,14 +908,21 @@ verifyStore env = runExceptT $ do
 -- 'Akyuu.GC.snapshot', which adds the objects that the cache lacks. The
 -- bodies come from the store. An object that cannot be read is left out of
 -- the bodies, so no text check sees it: 'verifyStore' reports it. The roots
--- are the refs and pins, with the default number of generations.
+-- are the refs and pins, with the default number of generations of
+-- @akyuu gc@ ('checkStoreWith' takes another number).
 -- The about-ref links come from the same reads, and the refs from their
 -- current values.
 checkStore :: Env -> CheckOptions -> IO (Either AkyuuError [Finding])
-checkStore env o = runExceptT $ do
+checkStore env = checkStoreWith env (GC.keepGenerations GC.defaultPolicy)
+
+-- | 'checkStore' with the roots of @akyuu gc --keep-generations N@: each ref
+-- keeps its current value and this many older values. Then @check@ and @gc@
+-- agree on what nothing keeps.
+checkStoreWith :: Env -> Int -> CheckOptions -> IO (Either AkyuuError [Finding])
+checkStoreWith env generations o = runExceptT $ do
   let s = envStore env
   g <- gc (GC.graphSnapshot (envCache env) s)
-  roots <- gc (GC.readRoots GC.defaultPolicy (envRefs env) s)
+  roots <- gc (GC.readRoots GC.defaultPolicy {GC.keepGenerations = generations} (envRefs env) s)
   judged <- either (const []) (map fst) <$> liftIO (Review.listReviews s)
   ms <- liftIO (traverse (\i -> fmap ((,) i) . either (const Nothing) Just <$> Store.get s i) (Set.toAscList (Graph.heads g)))
   values <- ExceptT (listRefValues env)
@@ -1016,7 +977,7 @@ compareMemories env a b = runExceptT $ do
 -- empty.
 reviewPair :: Env -> Id -> Id -> Text -> Text -> IO (Either AkyuuError ())
 reviewPair env a b agent note = runExceptT $ do
-  _ <- either throwE pure (checkField "agent" agent)
+  _ <- either (throwE . fromBuild) pure (checkField "agent" agent)
   unless (a /= b) (throwE (BadInput "A memory cannot be different from itself. Give two ids."))
   forM_ [a, b] $ \i -> do
     there <- store (Store.exists (envStore env) i)
@@ -1112,14 +1073,6 @@ describeTierError e = case e of
   BadTierName n l -> "The manifest has a bad tier name on line " <> T.pack (show n) <> ": '" <> l <> "'."
   BadLogRefs n l -> "The manifest log line " <> T.pack (show n) <> " must name exactly one ref: '" <> l <> "'."
   BadTierRef n r _ -> "The manifest has a bad ref name on line " <> T.pack (show n) <> ": '" <> r <> "'."
-
-nubOrd :: (Ord a) => [a] -> [a]
-nubOrd = go Set.empty
-  where
-    go _ [] = []
-    go seen (x : xs)
-      | x `Set.member` seen = go seen xs
-      | otherwise = x : go (Set.insert x seen) xs
 
 -- Episodes -------------------------------------------------------------
 
@@ -1469,12 +1422,11 @@ rewriteTopic env manifestRef agent topic change = runExceptT $ do
             Left (BadInput ("'" <> Refs.nameText topic <> "' is a log. A log keeps its chain of episodes. Use note to add to it."))
         | otherwise = do
             Revision body about <- change i old
-            buildMemory
-              now
+            first fromBuild . buildMemory now $
               NewMemory
                 { newKind = memKind old,
                   newAgent = agent,
-                  newEdges = Set.filter (\(Edge t _) -> t /= Supersedes) (memEdges old),
+                  newEdges = withoutSupersedes (memEdges old),
                   newBody = body,
                   newAboutRefs = fromMaybe (memAboutRefs old) about
                 }

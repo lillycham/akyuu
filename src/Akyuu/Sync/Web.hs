@@ -7,7 +7,7 @@ import Akyuu.Id qualified as Id
 import Akyuu.Levels qualified as Levels
 import Akyuu.Memory (Memory (memBody, memCreated))
 import Akyuu.Refs (nameText)
-import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId))
+import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId), checkpointText)
 import Akyuu.Sync.Context (ContextOptions (logOptions), configuredWith, reportJSON)
 import Akyuu.Sync.Logs (LogPageOptions (LogPageOptions, pageNumber, pageSize, recentWhole), pageJSON, pageUnchecked)
 import Akyuu.Sync.Repository (RepositoryError (UnacceptedObject), readMemory, snapshotId)
@@ -43,9 +43,9 @@ readView local options = readViewChecked local options Nothing
 readViewChecked :: LocalReplica -> ContextOptions -> Maybe Text -> Maybe Text -> Int -> IO (Either TopicError Value)
 readViewChecked local options expected query limit = runExceptT $ do
   snapshot <- ExceptT (captureSnapshot local)
-  let CheckpointId checkpoint = snapshotId snapshot
+  let checkpoint = checkpointText (snapshotId snapshot)
   case expected of
-    Just previous | previous /= Id.render checkpoint -> throwE ConfigurationChanged
+    Just previous | previous /= checkpoint -> throwE ConfigurationChanged
     _ -> pure ()
   -- The browser binds every page to one checkpoint (above), which is stricter
   -- than the log version rule, so it reads pages without that rule.
@@ -59,7 +59,7 @@ readViewChecked local options expected query limit = runExceptT $ do
       pageOf name = maybe (pageUnchecked snapshot name (logOptions options)) pure (Map.lookup name pages)
   context <- ExceptT (configuredWith viewOf pageOf snapshot options)
   search <- traverse (\text -> ExceptT (searchViews (snapshotId snapshot) topics [] text limit)) query
-  pure (object ["checkpoint" .= Id.render checkpoint, "topics" .= map viewJSON topics, "logs" .= logs, "context" .= reportJSON context, "search" .= fmap searchJSON search])
+  pure (object ["checkpoint" .= checkpoint, "topics" .= map viewJSON topics, "logs" .= logs, "context" .= reportJSON context, "search" .= fmap searchJSON search])
 
 staticPage :: LocalReplica -> ContextOptions -> IO (Either TopicError ByteString)
 staticPage local options = fmap (dataPage page) <$> readView local options Nothing 20

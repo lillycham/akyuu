@@ -36,14 +36,14 @@ replicaInterfaceTests =
           @?= Right (CallReplica (TopicCreate topicName ((newTopic "hello") {Ops.newAgent = "configured"}))),
       testCase "replica read parser and replicated MCP selection" $ do
         case parseCli ["replica", "read", "me/topic", "--json"] of
-          Success cli -> cliCommand cli @?= Replica (ReplicaRead topicName True)
+          Success cli -> cliCommand cli @?= Replica True (ReplicaRead topicName)
           _ -> assertFailure "Replica read parse failed."
         case parseCli ["mcp", "--tool-set", "replicated"] of
           Success cli -> cliCommand cli @?= Mcp Nothing Nothing Replicated
           _ -> assertFailure "Replicated MCP parse failed.",
       testCase "CLI returns conflicts as all heads, with no winner field" $ withLocal $ \root local -> do
         _ <- forkTopic False root local
-        output <- runReplicaCommand root (ReplicaRead topicName True) >>= right
+        output <- runReplicaCommand root True (ReplicaRead topicName) >>= right
         value <- right (eitherDecodeStrict' (outBytes output))
         at ["status"] value @?= Just (String "conflict")
         arrayLength (at ["heads"] value) @?= 2
@@ -51,8 +51,8 @@ replicaInterfaceTests =
       testCase "CLI JSON stale error includes current heads and exits unsuccessfully" $ withLocal $ \root local -> do
         original <- createTopic local topicName (newTopic "first") >>= right
         let memoryArgs body = MemoryArgs "fact" "test-author" [] [] (BodyText body)
-        _ <- runReplicaCommand root (ReplicaReplace topicName (viewVersion original) (memoryArgs "second") True) >>= right
-        stale <- runReplicaCommand root (ReplicaReplace topicName (viewVersion original) (memoryArgs "third") True) >>= right
+        _ <- runReplicaCommand root True (ReplicaReplace topicName (viewVersion original) (memoryArgs "second")) >>= right
+        stale <- runReplicaCommand root True (ReplicaReplace topicName (viewVersion original) (memoryArgs "third")) >>= right
         outOk stale @?= False
         value <- right (eitherDecodeStrict' (outBytes stale))
         at ["error"] value @?= Just (String "stale-version")

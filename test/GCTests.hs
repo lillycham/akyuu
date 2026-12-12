@@ -3,8 +3,8 @@
 module GCTests (gcTests) where
 
 import Akyuu.Cache (Cache, cachedIds, closeCache, openCache)
-import Akyuu.GC (GCError (CorruptTombstone, GCLocked, GCRefs), Observed (Observed), Policy (Policy, gracePeriod, keepGenerations, trashTTL), Reason (HeldByPin, HeldByRef, HeldByTemp, IsYoung, RetainedBy), Roots (Roots, rootPins, rootRefs, rootTemps), RunReport (planned, swept), SweepReport (SweepReport, deleted, trashed), Tombstone (Tombstone), TombstoneParseError (BadTombstone, TombstoneNotUtf8), Why (Why, whyIsNode, whyLive, whyPath, whyReasons), allRoots, collect, defaultPolicy, dryRun, explain, explainAll, listPins, listTombstones, listTrash, lookupTombstone, parseTombstone, pin, pinPath, plan, readRoots, recheck, renderTombstone, retains, snapshot, sweep, sweepAndSync, tombstonePath, unpin, withGCLock)
-import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph, nodes, reachable, singleton, successors)
+import Akyuu.GC (GCError (CorruptTombstone, GCLocked, GCRefs), Observed (Observed), Policy (Policy, gracePeriod, keepGenerations, trashTTL), Reason (HeldByPin, HeldByRef, HeldByTemp, IsYoung, RetainedBy), Roots (Roots, rootPins, rootRefs, rootTemps), RunReport (planned, swept), SweepReport (SweepReport, deleted, trashed), Tombstone (Tombstone), TombstoneParseError (BadTombstone, TombstoneNotUtf8), Why (Why, whyIsNode, whyLive, whyPath, whyReasons), allRoots, collect, defaultPolicy, dryRun, explain, explainAll, listPins, listTombstones, listTrash, lookupTombstone, parseTombstone, pin, pinPath, plan, readRoots, recheck, renderTombstone, snapshot, sweep, sweepAndSync, tombstonePath, unpin, withGCLock)
+import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph, nodes, reachable, retains, singleton, successors)
 import Akyuu.Id (Id)
 import Akyuu.Memory (Memory)
 import Akyuu.Refs (Expected (Unchecked), RefError (CorruptRef), Refs, mkName, openRefs, refPath, setRef)

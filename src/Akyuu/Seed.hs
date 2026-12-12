@@ -26,12 +26,13 @@ module Akyuu.Seed
 where
 
 import Akyuu.Cache qualified as Cache
-import Akyuu.Error (AkyuuError (BadInput, BadName, CacheFailed, GCFailed, RefFailed, StoreFailed), fromSupersede)
+import Akyuu.Error (AkyuuError (BadInput, BadName, CacheFailed, GCFailed, RefFailed, StoreFailed), fromBuild, fromSupersede)
 import Akyuu.GC (Policy (trashTTL), defaultPolicy)
 import Akyuu.GC qualified as GC
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes))
 import Akyuu.Id (Id, hashBytes, render)
-import Akyuu.Ops (Env (envCache, envRefs, envStore), NewMemory (NewMemory), buildMemory, withEnv)
+import Akyuu.NewMemory (NewMemory (NewMemory), buildMemory)
+import Akyuu.Ops (Env (envCache, envRefs, envStore), withEnv)
 import Akyuu.Refs (Expected (MustBeAbsent), Name, mkName)
 import Akyuu.Refs qualified as Refs
 import Akyuu.Store qualified as Store
@@ -165,9 +166,9 @@ fill now env = do
       base = addUTCTime (-30 * nominalDay) now
       day d = addUTCTime (d * nominalDay) base
       mins m = addUTCTime (negate (m * 60)) now
-      memAt t kind agent es body = except (buildMemory t (NewMemory kind agent (Set.fromList es) body Set.empty))
+      memAt t kind agent es body = except (first fromBuild (buildMemory t (NewMemory kind agent (Set.fromList es) body Set.empty)))
       -- A memory with about-ref links to refs.
-      linkedAt t kind agent ns body = except (buildMemory t (NewMemory kind agent Set.empty body (Set.fromList ns)))
+      linkedAt t kind agent ns body = except (first fromBuild (buildMemory t (NewMemory kind agent Set.empty body (Set.fromList ns))))
       -- An old memory: its created time and its file time are in the past.
       old t kind agent es body = do
         m <- memAt t kind agent es body

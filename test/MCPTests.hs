@@ -4,6 +4,7 @@ module MCPTests (mcpTests) where
 
 import Akyuu.Amend (Edit (Replace))
 import Akyuu.Check (CheckOptions (hubDegree, nearThreshold), FindingKind (Fork), Severity (Problem), defaultCheckOptions)
+import Akyuu.Disabled qualified as Disabled
 import Akyuu.Error (AkyuuError (BadField, BadId, StoreFailed), describe)
 import Akyuu.GC (Policy (gracePeriod), defaultPolicy)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, Supersedes))
@@ -14,15 +15,17 @@ import Akyuu.MCP qualified as MCP
 import Akyuu.Ops (NewMemory (newAboutRefs), SearchMode (TextOnly), runGC)
 import Akyuu.Query (SearchOptions (SearchOptions), defaultSearchOptions)
 import Akyuu.Refs (Expected (MustBe, MustBeAbsent), Name, mkName)
-import Akyuu.Render (shortIds)
+import Akyuu.Render (shortId)
 import Akyuu.Store (StoreError (NotFound))
 import Akyuu.Tier (Place (Place))
+import Control.Monad (forM_)
 import Data.Aeson (Value (Array, Bool, Null, Number, Object, String), object, (.=))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Lazy qualified as BL
 import Data.Functor.Identity (runIdentity)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -110,6 +113,10 @@ req i m p = object ["jsonrpc" .= ("2.0" :: Text), "id" .= i, "method" .= m, "par
 -- A tools/call request with id 1.
 callReq :: Text -> Value -> Value
 callReq n as = req (Number 1) "tools/call" (object ["name" .= n, "arguments" .= as])
+
+-- The short form of an id that a tool printed whole.
+shortOf :: Text -> Text
+shortOf t = either (error . show) shortId (parse t)
 
 -- Follow a path of keys into a value.
 at :: [Text] -> Value -> Maybe Value
@@ -361,12 +368,12 @@ runToolCases =
           ToolResult byId False <- runTool defaultMcpConfig env =<< either (assertFailure . show) pure (parseToolCall "get" (args [("id", String i)]))
           byId @?= g
           ToolResult s False <- runTool defaultMcpConfig env (CallSearch defaultSearchOptions "haskell")
-          T.isPrefixOf (shortIds i) s @?= True,
+          T.isPrefixOf (shortOf i) s @?= True,
       testCase "search text has the same brackets as the CLI" $
         withOpsEnv $ \_ env -> do
           ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "see [x] and Haskell"))
           ToolResult s False <- runTool defaultMcpConfig env (CallSearch defaultSearchOptions "haskell")
-          s @?= shortIds i <> "  see \\[x\\] and [Haskell]",
+          s @?= shortOf i <> "  see \\[x\\] and [Haskell]",
       testCase "a failed operation is a tool error with the CLI text" $
         withOpsEnv $ \_ env -> do
           r <- runTool defaultMcpConfig env (CallGet (Right (nid 7)))
@@ -400,7 +407,7 @@ runToolCases =
           ToolResult s False <- runTool defaultMcpConfig env (CallSearch defaultSearchOptions "tea")
           assertBool "held by" ("  held by claude/tea" `elem` T.lines s)
           ToolResult l False <- runTool defaultMcpConfig env CallRefList
-          l @?= "claude/tea  " <> shortIds i <> "  Lilly likes tea",
+          l @?= "claude/tea  " <> shortOf i <> "  Lilly likes tea",
       testCase "a prefix of 8 digits names the memory, and a shared prefix is an error" $
         withOpsEnv $ \_ env -> do
           ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "one"))
@@ -426,9 +433,51 @@ runToolCases =
         clientAgent (ini "Claude Desktop") @?= Just "claude-desktop"
         clientAgent (ini "") @?= Nothing
         clientAgent "{not json" @?= Nothing,
-      testCase "shortIds cuts whole ids and leaves the rest" $ do
-        let full = "sha256-" <> T.replicate 64 "a"
-        shortIds ("x " <> full <> " y sha256-abc") @?= "x sha256-" <> T.replicate 12 "a" <> " y sha256-abc",
+      testCase "shortId cuts an id to 12 hex digits" $
+        shortId (nid 1) @?= T.take 19 (render (nid 1)),
+      testCase "lists cut memory ids, and keep a hash in a body whole" $
+        withOpsEnv $ \_ env -> do
+          let external = "sha256-" <> T.replicate 64 "e"
+              body = "zstd " <> external
+          ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty body))
+          n <- right (mkName "claude/zstd")
+          _ <- runTool defaultMcpConfig env (CallRefSet n MustBeAbsent (either (error . show) id (parse i)))
+          ToolResult s False <- runTool defaultMcpConfig env (CallSearchMode TextOnly defaultSearchOptions "zstd")
+          take 1 (T.lines s) @?= [shortOf i <> "  [zstd] " <> external]
+          ToolResult l False <- runTool defaultMcpConfig env CallRefList
+          l @?= "claude/zstd  " <> shortOf i <> "  " <> body
+          logRef <- right (mkName "claude/downloads")
+          ToolResult e False <- runTool defaultMcpConfig env (CallAppend logRef (newMem "episode" "claude" Set.empty body))
+          ToolResult lg False <- runTool defaultMcpConfig env (CallLog logRef Nothing False Nothing Plain)
+          assertBool "the log line starts with a short id" (shortOf e `T.isPrefixOf` lg)
+          assertBool "the log line keeps the hash whole" (external `T.isInfixOf` lg)
+          assertBool "no whole memory id in a list" (not (any (`T.isInfixOf` (s <> l <> lg)) [i, e])),
+      testCase "a turned-off store answers a tool call before it reads an id prefix" $
+        withOpsEnv $ \root env -> do
+          ToolResult i False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "one"))
+          ToolResult _ False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "two"))
+          Disabled.setDisabled root True
+          probes <- newIORef (0 :: Int)
+          let cfg = defaultMcpConfig {MCP.mcpRoot = Just root}
+              expand l = modifyIORef' probes (+ 1) >> expandCall (resolvePrefix env) l
+              ask v = MCP.answerLine cfg expand (runTool cfg env) (BL.toStrict (A.encode v))
+              off = Just (String (T.pack Disabled.disabledMessage), Bool True)
+          -- A prefix of an id that exists, one that no id has, and one that
+          -- is too short to look up: each gives only the message.
+          forM_ [T.take 15 i, "sha256-00000000", "sha256-"] $ \p -> do
+            r <- ask (callReq "get" (object ["id" .= p]))
+            toolOut r @?= off
+          readIORef probes >>= (@?= 0)
+          -- Other messages get their normal answers.
+          listed <- ask (req (Number 2) "tools/list" (object []))
+          assertBool "tools/list answers" (isJust (listed >>= at ["result", "tools"]))
+          noAnswer <- ask (object ["jsonrpc" .= ("2.0" :: Text), "method" .= ("notifications/initialized" :: Text)])
+          noAnswer @?= Nothing
+          -- Turned on again, the prefix is expanded as before.
+          Disabled.setDisabled root False
+          r <- ask (callReq "get" (object ["id" .= T.take 15 i]))
+          fmap snd (toolOut r) @?= Just (Bool False)
+          readIORef probes >>= (@?= 1),
       testCase "amend changes one passage, keeps the edges and moves the ref" $
         withOpsEnv $ \_ env -> do
           ToolResult t False <- runTool defaultMcpConfig env (CallAdd (newMem "fact" "claude" Set.empty "target"))

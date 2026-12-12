@@ -11,6 +11,15 @@
 module Akyuu.Error
   ( AkyuuError (..),
     fromSupersede,
+    fromBuild,
+
+    -- * Lifting the errors of one module
+    store,
+    refs,
+    cache,
+    gc,
+
+    -- * Text
     describe,
     describeName,
     describeParse,
@@ -21,10 +30,12 @@ import Akyuu.Cache (CacheError (CacheIO, CacheLocked, CacheSQL, CacheStore, Corr
 import Akyuu.GC (GCError (CorruptTombstone, GCCache, GCIO, GCLocked, GCRefs, GCStore), Tombstone (prunedAt), TombstoneParseError (BadTombstone, TombstoneNotUtf8))
 import Akyuu.Id (Id, IdParseError (BadHex, BadLength, BadPrefix), render)
 import Akyuu.Memory (MemoryParseError (BadEncoding, BadHeaderValue, BadLink, BadRefName, DuplicateHeader, MalformedHeader, MissingBlankLine, MissingHeader, NotCanonical, UnknownHeader), timeFormat)
+import Akyuu.NewMemory (BuildError (BadHeader, BlankBody), describeBuildError)
 import Akyuu.Refs (Name, NameError (BadSegment, EmptyName), RefError (CorruptRef, Locked, NameConflict, NoSuchRef, RefIO, Stale), RefParseError (BadRefLine, EmptyRef, NotUtf8), nameText)
 import Akyuu.Store (StoreError (BadMemory, Corrupt, NotFound, StoreIO, StoreLocked))
 import Akyuu.Supersede (SupersedeError (SupersedeRef, SupersedeStore))
 import Control.Exception (IOException, displayException)
+import Control.Monad.Trans.Except (ExceptT (ExceptT), withExceptT)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -49,7 +60,7 @@ data AkyuuError
   | -- | The text is not a valid 'Id'.
     BadId Text IdParseError
   | -- | A header field of a new memory is not valid. The fields are the
-    -- name of the header and the value. See 'Akyuu.Ops.checkField'.
+    -- name of the header and the value. See 'Akyuu.NewMemory.checkField'.
     BadField Text Text
   | -- | The input of a command is not usable, for example a body that is not
     -- UTF-8. The text says why.
@@ -82,6 +93,27 @@ fromSupersede :: SupersedeError -> AkyuuError
 fromSupersede (SupersedeRef e) = RefFailed e
 fromSupersede (SupersedeStore e) = StoreFailed e
 
+-- | Turn a 'BuildError' into an 'AkyuuError', with the same text.
+fromBuild :: BuildError -> AkyuuError
+fromBuild BlankBody = BadInput (describeBuildError BlankBody)
+fromBuild (BadHeader h v) = BadField h v
+
+-- | Run a store action in 'ExceptT', with its error as an 'AkyuuError'.
+store :: IO (Either StoreError a) -> ExceptT AkyuuError IO a
+store = withExceptT StoreFailed . ExceptT
+
+-- | Run a refs action in 'ExceptT', with its error as an 'AkyuuError'.
+refs :: IO (Either RefError a) -> ExceptT AkyuuError IO a
+refs = withExceptT RefFailed . ExceptT
+
+-- | Run a cache action in 'ExceptT', with its error as an 'AkyuuError'.
+cache :: IO (Either CacheError a) -> ExceptT AkyuuError IO a
+cache = withExceptT CacheFailed . ExceptT
+
+-- | Run a GC action in 'ExceptT', with its error as an 'AkyuuError'.
+gc :: IO (Either GCError a) -> ExceptT AkyuuError IO a
+gc = withExceptT GCFailed . ExceptT
+
 -- | The text of an error, for a person. It has no line feed at the end.
 describe :: AkyuuError -> Text
 describe err = case err of
@@ -92,12 +124,7 @@ describe err = case err of
   GCFailed e -> describeGC e
   BadName t e -> describeName t e
   BadId t e -> describeId t e
-  BadField name v ->
-    "The "
-      <> name
-      <> " "
-      <> quote v
-      <> " is not valid. It must be one line of text, not empty, with no space at either end."
+  BadField name v -> describeBuildError (BadHeader name v)
   BadInput t -> t
   BadConfig t -> t
   NoRoot -> "No store is given. Use --root DIR, set AKYUU_ROOT, or set root in the config file (see akyuu config)."

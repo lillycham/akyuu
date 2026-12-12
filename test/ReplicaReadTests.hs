@@ -218,7 +218,7 @@ searchTests =
         selected <- case filter ((== "remote branch") . memBody . headMemory) (viewHeads forked) of
           entry : _ -> pure entry
           _ -> assertFailure "No remote branch."
-        void (Topics.selectTopic local topicName (viewVersion forked) (headMemoryId selected) >>= right)
+        void (Topics.selectTopicGuarded (const (pure (Right []))) local topicName (viewVersion forked) (headMemoryId selected) >>= right)
         Search.SearchReport _ _ old _ <- Search.searchTopics local "local" 10 >>= right
         Search.SearchReport _ _ current _ <- Search.searchTopics local "remote" 10 >>= right
         old @?= []

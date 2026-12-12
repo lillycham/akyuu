@@ -54,7 +54,10 @@ data Inputs = Inputs
 gathers the inputs (graph from `GC.snapshot`, bodies from the cache with a
 fallback to the store for objects the cache lacks, as `readGraphData` does) and
 calls `check`. The CLI, the MCP server and the web layer render the same values,
-like Query.
+like Query. The roots keep the default number of ref generations of `akyuu gc`;
+`Akyuu.Ops.checkStoreWith` takes another number, and `akyuu check
+--keep-generations N` uses it, so `check` and `gc --keep-generations N` agree on
+what nothing keeps.
 
 Pure function and plain data means: unit tests for each detector on a small
 `Graph`, and a property test that `check` is deterministic and sorted.

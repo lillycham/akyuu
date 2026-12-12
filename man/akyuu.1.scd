@@ -497,7 +497,7 @@ be *\**, and *~* is the home directory).
 *pin* _id_, *unpin* _id_, *pins*
 	Pin a memory so that *gc* keeps it, remove a pin, list the pins.
 
-*check* [*--kind* _kind_] [*--severity* _level_] [*--strict*] [*--json*] [*--near-threshold* _x_] [*--hub-degree* _n_] [*--min-words* _n_] [*--long-log* _n_]
+*check* [*--kind* _kind_] [*--severity* _level_] [*--strict*] [*--json*] [*--near-threshold* _x_] [*--hub-degree* _n_] [*--min-words* _n_] [*--long-log* _n_] [*--keep-generations* _n_]
 	Print the memories that need attention: stale links (an *about* or
 	*refines* edge to a memory that is superseded), about-ref links to a ref
 	that does not exist, forks (two memories that supersede the same one), duplicates
@@ -506,7 +506,9 @@ be *\**, and *~* is the home directory).
 	lines name the same path, hubs (more than _n_ links, 5), long logs (more than
 	_n_ episodes, 30), and memories that nothing keeps. A finding has a
 	_level_: *info*, *suggestion* or *problem*. *--strict* exits 1 if a
-	problem is shown. *check* changes nothing.
+	problem is shown. A ref keeps its current memory and its last _n_
+	generations (5), as with *gc --keep-generations*, so give the same _n_
+	to both. *check* changes nothing.
 
 *review* _id_ _id_ *--agent* _name_ [*--note* _text_], *unreview* _id_ _id_, *reviews*
 	Record that two memories differ and are both true, so that *check* leaves

@@ -13,7 +13,7 @@ import Akyuu.MCP qualified as MCP
 import Akyuu.Memory (Memory (memBody, memEdges))
 import Akyuu.Ops (Env (envStore), NewMemory, addMemory, appendEpisode, dryRunGC, readLog, readLogSince, setRefTo, supersedeMemory)
 import Akyuu.Refs (Expected (MustBeAbsent), mkName)
-import Akyuu.Render (shortIds)
+import Akyuu.Render (shortId)
 import Akyuu.Store (StoreError (Corrupt, NotFound), objectPath)
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
@@ -153,7 +153,7 @@ episodeTests =
                  assertBool "CLI identifies the failed episode" (render failed `T.isInfixOf` cliText)
                  mcp <- MCP.runTool MCP.defaultMcpConfig env (MCP.CallLog n Nothing full Nothing Plain)
                  MCP.resultIsError mcp @?= True
-                 let failedText = (if full then id else shortIds) (render failed)
+                 let failedText = (if full then render else shortId) failed
                  assertBool "MCP identifies the failed episode" (failedText `T.isInfixOf` MCP.resultText mcp)
                  if null prefix
                    then pure ()

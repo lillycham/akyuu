@@ -2,7 +2,8 @@
 
 module CacheTests (cacheTests) where
 
-import Akyuu.Cache (Cache, CacheError (CacheSQL), Hit (hitId, hitSnippet), Summary (Summary, sumFirstLine, sumId), SyncReport (SyncReport, added, removed), cachePath, cachedIds, closeCache, firstLine, forget, ftsQuery, index, indexedBody, loadAboutRefs, loadGraph, openCache, reindex, search, snippetClose, snippetOpen, summaries, sync)
+import Akyuu.Cache (Cache, CacheError (CacheSQL), Hit (hitId, hitSnippet), Summary (Summary, sumFirstLine, sumId), SyncReport (SyncReport, added, removed), cachePath, cachedIds, closeCache, firstLine, forget, index, indexedBody, loadAboutRefs, loadGraph, openCache, reindex, search, snippetClose, snippetOpen, summaries, sync)
+import Akyuu.Fts (ftsQuery)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, dangling, nodes)
 import Akyuu.Id (Id)
 import Akyuu.Memory (Memory (memAgent, memBody, memCreated, memKind), memoryGraph, memoryId, withAboutRefs)

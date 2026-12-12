@@ -41,6 +41,7 @@ module Akyuu.MCP
     supportedVersions,
     handleMessage,
     handleLine,
+    answerLine,
     maxRequestLine,
     -- The reader of serve uses it; the tests call it on its own.
     firstLine,
@@ -54,30 +55,32 @@ module Akyuu.MCP
 where
 
 import Akyuu.Amend qualified as Amend
-import Akyuu.Check (CheckOptions (hubDegree, longLog, minWords, nearThreshold), FindingKind, Severity, defaultCheckOptions, filterFindings, kindName, severityName)
+import Akyuu.Check (CheckOptions (hubDegree, longLog, minWords, nearThreshold), FindingKind, Severity, defaultCheckOptions, kindName, severityName)
 import Akyuu.Disabled qualified as Disabled
-import Akyuu.Episode (Walk (walkEnd), WalkEnd (Interrupted))
-import Akyuu.Error (AkyuuError (BadId, BadInput, BadName), describe)
+import Akyuu.Error (AkyuuError (BadId, BadInput, BadName), describe, fromBuild)
+import Akyuu.Frontend (checkFindings, contextLines, contextOf, defaultLogLimit, neighbourText, readLogWithin, searchLines, sourceShow, walkInterrupted)
 import Akyuu.Fuzzy qualified as Fuzzy
+import Akyuu.GC (Policy (keepGenerations), defaultPolicy)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes))
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Levels (LogView (Plain, Resolution, Todo), defaultKeep, defaultSize)
 import Akyuu.Memory (Memory (memBody))
-import Akyuu.Ops (Env, IdSpec (Full, Prefix), NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), SearchMode (Fused, MeaningOnly, TextOnly), TopicView (tvAbout, tvId, tvMemory, tvMentionedBy, tvName), addMemory, addToTopic, addUnderRef, amendMemory, appendEpisode, checkField, checkStore, compareMemories, contextFor, firstLines, getMemory, listRefValues, neighboursOf, noteEpisode, parseDuration, parseIdSpec, readLevels, readLog, readLogSince, readRef, recallQuery, recallTopic, refLinksOf, relatedTopics, rememberTopic, replaceTopic, resolveId, reviewPair, reviseTopic, searchMemoriesMode, setRefTo, sourcePointers, summariseLog, supersedeMemory, unfoldMemory)
+import Akyuu.NewMemory (NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), checkField)
+import Akyuu.Ops (Env, IdSpec (Full, Prefix), SearchMode (Fused, MeaningOnly, TextOnly), TopicView (tvAbout, tvId, tvMemory, tvMentionedBy, tvName), addMemory, addToTopic, addUnderRef, amendMemory, appendEpisode, compareMemories, firstLines, getMemory, listRefValues, noteEpisode, parseDuration, parseIdSpec, readLevels, readRef, recallQuery, recallTopic, relatedTopics, rememberTopic, replaceTopic, resolveId, reviewPair, reviseTopic, setRefTo, summariseLog, supersedeMemory, unfoldMemory)
 import Akyuu.Query (SearchOptions (SearchOptions, searchFollow, searchHops, searchLimit), defaultSearchOptions)
 import Akyuu.Refs (Expected (MustBe, MustBeAbsent), Name, Ref (current), mkName, nameText)
 import Akyuu.Related qualified as Related
-import Akyuu.Render (compareLines, edgeName, episodeLines, findingLines, heldBy, idLine, logLines, memoryText, neighbourLines, refLines, refLinkLines, refListLinesWith, searchLinesWith, shortIds, sourceShowLines, tierLinesWithin, tierPage, viewLines)
+import Akyuu.Render (compareLines, edgeName, episodeLines, findingLines, idLine, logLines, memoryText, refLines, refListLinesWith, shortId, viewLines)
 import Akyuu.Source qualified as Source
+import Akyuu.Sync.Api (ReplicaCall (ConfiguredContext, LogAppend, LogLevels, LogRead, LogResolution, LogSummarise, LogTodo, LogUnfold, ResourceRead, ResourceWrite, TopicConflicts, TopicContext, TopicCreate, TopicRead, TopicReplace, TopicResolve, TopicResolveLog, TopicSearch))
+import Akyuu.Sync.Api qualified as Api
 import Akyuu.Sync.Context qualified as ReplicaContext
 import Akyuu.Sync.Logs qualified as ReplicaLogs
-import Akyuu.Sync.Resources qualified as ReplicaResources
-import Akyuu.Sync.Search qualified as ReplicaSearch
 import Akyuu.Sync.State (Version, parseVersion)
 import Akyuu.Sync.Topics qualified as Topics
 import Akyuu.Sync.Types (Action (ClearPin, ClearReview, SetPin, SetReview), Resource (PinResource, ReviewResource), ReviewValue (ReviewValue))
-import Akyuu.Tier (Place (Place), defaultPolicyRef, defaultTiersRef)
+import Akyuu.Tier (Place (Place), defaultPolicyRef, defaultTier, defaultTiersRef)
 import Akyuu.Topic qualified as Topic
 import Control.Exception (SomeAsyncException, SomeException, displayException, fromException, tryJust)
 import Control.Monad (forM_, unless)
@@ -182,27 +185,6 @@ data ReplaceArgs = ReplaceArgs
     -- | New links. 'Nothing' keeps the links of the old memory.
     repAbout :: Maybe (Set.Set Name)
   }
-  deriving (Eq, Show)
-
-data ReplicaCall
-  = TopicRead Name
-  | TopicCreate Name NewMemory
-  | TopicReplace Name Version NewMemory
-  | TopicResolve Name Version (Either Id NewMemory)
-  | TopicResolveLog Name Version NewMemory
-  | TopicConflicts
-  | TopicContext [Name]
-  | ConfiguredContext (Maybe Text) (Maybe Text) [Name] ReplicaLogs.LogPageOptions
-  | TopicSearch Text Int
-  | LogRead Name Int
-  | LogAppend Name Version NewMemory
-  | LogLevels Name
-  | LogSummarise Name Id Int [Id] NewMemory
-  | LogResolution Name Int
-  | LogTodo Name Int Int
-  | LogUnfold Id
-  | ResourceRead Resource
-  | ResourceWrite Version Action
   deriving (Eq, Show)
 
 -- | The result of a tool: text, and whether it is an error.
@@ -346,7 +328,7 @@ toolList =
       "Read the episodes of a log, newest first: one line each with the id, the time, the agent, the kind and the first line. With full, the bodies too. A last line more: ID says that the log goes on. Use get with an id to read one episode. With todo, the oldest stretches that need a summary (record one with summarise). With resolution, the recent episodes whole and the older ones as their summaries (read the sources of one with unfold)."
       ( objectSchema
           [ ("ref", refSchema),
-            ("limit", object ["type" .= ("integer" :: Text), "minimum" .= (1 :: Int), "default" .= (20 :: Int), "description" .= ("The most episodes to return." :: Text)]),
+            ("limit", object ["type" .= ("integer" :: Text), "minimum" .= (1 :: Int), "default" .= defaultLogLimit, "description" .= ("The most episodes to return." :: Text)]),
             ("full", object ["type" .= ("boolean" :: Text), "default" .= False]),
             ("since", stringSchema "Only the episodes of the last length of time, for example 1d or 7d. With since, the default limit is 200."),
             ("todo", object ["type" .= ("boolean" :: Text), "default" .= False, "description" .= ("List the oldest stretches that need a summary, each with its level and the ids to give to summarise." :: Text)]),
@@ -561,6 +543,10 @@ asList _ _ = Nothing
 check :: Either AkyuuError a -> Either CallError a
 check = first (BadArguments . describe)
 
+-- | Check a value for the @kind@ or @agent@ header ('checkField').
+fieldArg :: Text -> Text -> Either CallError Text
+fieldArg header = check . first fromBuild . checkField header
+
 parseId :: Text -> Either CallError Id
 parseId t = check (first (BadId t) (Id.parse t))
 
@@ -592,8 +578,8 @@ aboutRefsArg args = do
 
 memoryArg :: Args -> [(Text, EdgeType)] -> Either CallError NewMemory
 memoryArg args kinds = do
-  k <- required args "kind" asText "a string" >>= check . checkField "kind"
-  a <- required args "agent" asText "a string" >>= check . checkField "agent"
+  k <- required args "kind" asText "a string" >>= fieldArg "kind"
+  a <- required args "agent" asText "a string" >>= fieldArg "agent"
   b <- required args "body" asText "a string"
   es <- edgesArg args kinds
   rs <- aboutRefsArg args
@@ -796,7 +782,7 @@ parseArgs n args = case n of
   "pin_set" -> CallReplica <$> (ResourceWrite <$> versionArg args <*> (SetPin <$> idArg args "id"))
   "pin_clear" -> CallReplica <$> (ResourceWrite <$> versionArg args <*> (ClearPin <$> idArg args "id"))
   "review_state" -> CallReplica . ResourceRead <$> (ReviewResource <$> idArg args "a" <*> idArg args "b")
-  "review_set" -> CallReplica <$> (ResourceWrite <$> versionArg args <*> (SetReview <$> idArg args "a" <*> idArg args "b" <*> (ReviewValue <$> (required args "agent" asText "a string" >>= check . checkField "agent") <*> required args "reason" asText "a string")))
+  "review_set" -> CallReplica <$> (ResourceWrite <$> versionArg args <*> (SetReview <$> idArg args "a" <*> idArg args "b" <*> (ReviewValue <$> (required args "agent" asText "a string" >>= fieldArg "agent") <*> required args "reason" asText "a string")))
   "review_clear" -> CallReplica <$> (ResourceWrite <$> versionArg args <*> (ClearReview <$> idArg args "a" <*> idArg args "b"))
   "log_read" -> CallReplica <$> (LogRead <$> refArg args <*> countArg "limit" 100 0)
   "log_append" -> CallReplica <$> (LogAppend <$> refArg args <*> versionArg args <*> memoryArg args plainEdges)
@@ -837,9 +823,9 @@ parseArgs n args = case n of
     tier <- optional' args "tier" asText "a string"
     cwd <- optional' args "cwd" asText "a string"
     refs <- maybe [] id <$> optional' args "refs" (asList asText) "a list of refs" >>= traverse parseName
-    page <- fromMaybe 1 <$> optional' args "log_page" asInt "a whole number"
-    limit <- fromMaybe 20 <$> optional' args "log_limit" asInt "a whole number"
-    keep <- fromMaybe 10 <$> optional' args "log_keep" asInt "a whole number"
+    page <- fromMaybe (ReplicaLogs.pageNumber ReplicaLogs.defaultPageOptions) <$> optional' args "log_page" asInt "a whole number"
+    limit <- fromMaybe (ReplicaLogs.pageSize ReplicaLogs.defaultPageOptions) <$> optional' args "log_limit" asInt "a whole number"
+    keep <- fromMaybe (ReplicaLogs.recentWhole ReplicaLogs.defaultPageOptions) <$> optional' args "log_keep" asInt "a whole number"
     checkpoint <- optional' args "log_version" asText "a complete log version" >>= traverse parseId
     let pages = ReplicaLogs.LogPageOptions page limit keep checkpoint
     first (BadArguments . Topics.describeError) (ReplicaLogs.validatePageOptions pages)
@@ -877,7 +863,7 @@ parseArgs n args = case n of
   "amend" -> do
     r <- refArg args
     e <- idArg args "expected"
-    ag <- optional' args "agent" asText "a string" >>= traverse (check . checkField "agent")
+    ag <- optional' args "agent" asText "a string" >>= traverse (fieldArg "agent")
     rs <- maybe [] id <$> optional' args "replace" (asList asObject) "a list of objects with from and to"
     reps <- traverse (\o -> Amend.Replace <$> required o "from" asText "a string" <*> required o "to" asText "a string") rs
     app <- optional' args "append" asText "a string"
@@ -887,7 +873,7 @@ parseArgs n args = case n of
   "review" -> do
     a <- idArg args "a"
     b <- idArg args "b"
-    ag <- required args "agent" asText "a string" >>= check . checkField "agent"
+    ag <- required args "agent" asText "a string" >>= fieldArg "agent"
     note <- maybe "" id <$> optional' args "note" asText "a string"
     pure (CallReview a b ag note)
   "ref_get" -> CallRefGet <$> refArg args <*> (maybe False id <$> optional' args "history" asBool "true or false")
@@ -926,8 +912,8 @@ parseArgs n args = case n of
     r <- refArg args
     level <- optional' args "level" asInt "a whole number" >>= atLeast "level" 1 . maybe 1 id
     ss <- required args "sources" (asList asText) "a list of id strings" >>= traverse parseId
-    k <- maybe "summary" id <$> optional' args "kind" asText "a string" >>= check . checkField "kind"
-    a <- required args "agent" asText "a string" >>= check . checkField "agent"
+    k <- maybe "summary" id <$> optional' args "kind" asText "a string" >>= fieldArg "kind"
+    a <- required args "agent" asText "a string" >>= fieldArg "agent"
     b <- required args "body" asText "a string"
     pure (CallSummarise r level ss NewMemory {newKind = k, newAgent = a, newEdges = Set.empty, newBody = b, newAboutRefs = Set.empty})
   "unfold" -> CallUnfold <$> idArg args "id"
@@ -946,8 +932,8 @@ parseArgs n args = case n of
     (\ns -> CallContext t c ns b p) <$> traverse parseName rs
   "note" -> do
     c <- optional' args "cwd" asText "a string"
-    k <- maybe "note" id <$> optional' args "kind" asText "a string" >>= check . checkField "kind"
-    ag <- optional' args "agent" asText "a string" >>= traverse (check . checkField "agent")
+    k <- maybe "note" id <$> optional' args "kind" asText "a string" >>= fieldArg "kind"
+    ag <- optional' args "agent" asText "a string" >>= traverse (fieldArg "agent")
     b <- required args "body" asText "a string"
     es <- edgesArg args [("about", About), ("derived_from", DerivedFrom), ("refines", Refines)]
     rs <- aboutRefsArg args
@@ -1005,7 +991,7 @@ parseTopicArgs n args = case n of
       _ -> Left (BadArguments "Give exactly one of the arguments 'query' and 'topic'.")
   "remember" -> do
     t <- topicArg
-    k <- maybe "fact" id <$> optional' args "kind" asText "a string" >>= check . checkField "kind"
+    k <- maybe "fact" id <$> optional' args "kind" asText "a string" >>= fieldArg "kind"
     x <- required args "text" asText "a string"
     a <- aboutTopics
     pure (CallRemember RememberArgs {remTopic = t, remKind = k, remText = x, remAbout = fromMaybe Set.empty a})
@@ -1024,7 +1010,7 @@ parseTopicArgs n args = case n of
     pure (CallReplace ReplaceArgs {repTopic = t, repVersion = v, repText = x, repAbout = a})
   "note" -> do
     c <- optional' args "cwd" asText "a string"
-    k <- maybe "note" id <$> optional' args "kind" asText "a string" >>= check . checkField "kind"
+    k <- maybe "note" id <$> optional' args "kind" asText "a string" >>= fieldArg "kind"
     x <- required args "text" asText "a string"
     ts <- fromMaybe Set.empty <$> aboutTopicsKey "topics"
     pure (CallNote c Nothing NewMemory {newKind = k, newAgent = "", newEdges = Set.empty, newBody = x, newAboutRefs = ts})
@@ -1125,10 +1111,7 @@ runTool cfg env c = either failed id <$> go
       CallSupersede n old m -> fmap (\i -> okText (Id.render i) False) <$> supersedeMemory env n (Just old) m
       CallSearchMode md o q -> searchWithMode md o q
       CallSearch o q -> searchWithMode Fused o q
-      CallNeighbours i -> runExceptT $ do
-        ns <- ExceptT (neighboursOf env i)
-        ls <- ExceptT (refLinksOf env i)
-        pure (shorten (lines' "This memory has no edges or links." (neighbourLines ns <> refLinkLines ls)))
+      CallNeighbours i -> fmap (lines' "This memory has no edges or links.") <$> neighbourText shortId env i
       CallCompare a b -> fmap (\r -> okText (T.intercalate "\n" (compareLines r)) False) <$> compareMemories env a b
       CallReview a b ag n -> fmap (const (okText ("reviewed " <> Id.render a <> " " <> Id.render b) False)) <$> reviewPair env a b ag n
       CallAmend n e a es -> fmap (\i -> okText (Id.render i) False) <$> amendMemory env n (Just e) a es
@@ -1137,8 +1120,8 @@ runTool cfg env c = either failed id <$> go
       CallAppend n m -> fmap (\i -> okText (Id.render i) False) <$> appendEpisode env n m
       CallLog n lim full since Plain ->
         fmap
-          (\w -> (if full then id else shorten) (okText (T.intercalate "\n" (logLines full w)) (case walkEnd w of Interrupted _ _ -> True; _ -> False)))
-          <$> maybe (readLog env n (maybe 20 id lim)) (readLogSince env n (maybe 200 id lim)) since
+          (\w -> okText (T.intercalate "\n" (logLines (if full then Id.render else shortId) full w)) (walkInterrupted w))
+          <$> readLogWithin env n lim since
       CallLog n _ full _ view -> do
         levels <- readLevels env n
         pure $
@@ -1147,21 +1130,18 @@ runTool cfg env c = either failed id <$> go
             Right xs -> Right (okText (T.intercalate "\n" xs) False)
       CallSummarise n level ss m -> fmap (\i -> okText (Id.render i) False) <$> summariseLog env n level ss m
       CallUnfold i -> fmap (\ms -> okText (T.intercalate "\n" (concatMap (episodeLines True) ms)) False) <$> unfoldMemory env i
-      CallSourceShow i before after -> runExceptT $ do
-        ps <- ExceptT (sourcePointers env i)
-        let roots = fromMaybe [] (mcpSource cfg)
-        shown <- lift (mapM (\(pid, p) -> (,) (pid, p) <$> Source.showPointer roots (Source.Window before after) p) ps)
-        pure (okText (T.intercalate "\n" (concatMap sourceShowLines shown)) (any (either (const True) (const False) . snd) shown))
+      CallSourceShow i before after ->
+        fmap (\(ls, allShown) -> okText (T.intercalate "\n" ls) (not allShown)) <$> sourceShow env (fromMaybe [] (mcpSource cfg)) i before after
       CallRefList -> do
         r <- listRefValues env
         case r of
           Left e -> pure (Left e)
           Right rs -> do
             firsts <- firstLines env (map snd rs)
-            pure (Right (shorten (lines' "There are no refs." (refListLinesWith firsts rs))))
+            pure (Right (lines' "There are no refs." (refListLinesWith shortId firsts rs)))
       CallContext tier cwd refs budget page -> case mkName (mcpTiersRef cfg) of
         Left e -> pure (Left (BadName (mcpTiersRef cfg) e))
-        Right manifest -> fmap (\r -> okText (T.intercalate "\n" (case (budget, page) of (Nothing, Nothing) -> tierLinesWithin Nothing r; _ -> tierPage (fromMaybe 9500 budget) (fromMaybe 1 page) r)) False) <$> contextFor env manifest (maybe "always" id tier) (placeOf cwd) refs
+        Right manifest -> fmap (\r -> okText (T.intercalate "\n" (contextLines budget page r)) False) <$> contextOf env manifest tier (placeOf cwd) refs
       CallNote cwd ag m -> case (mkName (mcpTiersRef cfg), placeOf cwd) of
         (Left e, _) -> pure (Left (BadName (mcpTiersRef cfg) e))
         (_, Nothing) -> pure (Left (BadInput "The server does not know its directory. Give cwd."))
@@ -1186,14 +1166,10 @@ runTool cfg env c = either failed id <$> go
         fmap (\(i, m) -> okText (Topic.renderRevised n i (Topic.changedLines es (memBody m))) False) <$> reviseTopic env mf author n es
       CallReplace a -> withManifest $ \mf ->
         fmap (\(i, _) -> okText (Topic.renderReplaced (repTopic a) i) False) <$> replaceTopic env mf author (repTopic a) (repVersion a) (repText a) (repAbout a)
-      CallCheck o ks s -> do
-        r <- checkStore env o
-        refs <- listRefValues env
-        pure ((\fs rs -> shorten (okText (T.intercalate "\n" (findingLines rs (filterFindings ks s fs))) False)) <$> r <*> refs)
-    searchWithMode md o q = do
-      r <- searchMemoriesMode env md o q
-      held <- either (const Map.empty) heldBy <$> listRefValues env
-      pure (fmap (shorten . lines' "No matches." . searchLinesWith held) r)
+      CallCheck o ks s ->
+        fmap (\(fs, rs) -> okText (T.intercalate "\n" (findingLines shortId rs fs)) False) <$> checkFindings env (keepGenerations defaultPolicy) o ks s
+    -- Ids in a list are cut to 12 digits: a prefix names the memory again.
+    searchWithMode md o q = fmap (lines' "No matches.") <$> searchLines shortId env md o q
     -- The default author of a write: the name that the server was given.
     author = if T.null (mcpAgent cfg) then "agent" else mcpAgent cfg
     -- The topics that go with a topic, unless the setting is off. The topics
@@ -1209,8 +1185,6 @@ runTool cfg env c = either failed id <$> go
     -- home directory of the server, or else where the server runs.
     placeOf (Just d) = Just (Place (maybe "" (\(Place h _) -> h) (mcpPlace cfg)) d)
     placeOf Nothing = mcpPlace cfg
-    -- Ids in a list are cut to 12 digits: a prefix names the memory again.
-    shorten r = r {resultText = shortIds (resultText r)}
 
 -- Protocol -------------------------------------------------------------
 
@@ -1273,57 +1247,17 @@ defaultMcpConfig = McpConfig defaultPolicyRef defaultTiersRef "agent" Nothing Or
 
 runReplicaTool :: McpConfig -> Topics.LocalReplica -> ToolCall -> IO ToolResult
 runReplicaTool cfg local call = case call of
-  CallReplica operation -> case operation of
-    TopicRead name -> viewResult <$> Topics.readTopic local name
-    TopicCreate name new -> viewResult <$> Topics.createTopic local name new
-    TopicReplace name expected new -> viewResult <$> Topics.replaceTopic local name expected new
-    TopicResolve name expected (Left selected) -> case settings Nothing Nothing [] of
-      Left err -> pure (failure err)
-      Right options -> viewResult <$> Topics.selectTopicGuarded (ReplicaContext.resolutionGuard options name) local name expected selected
-    TopicResolve name expected (Right new) -> case settings Nothing Nothing [] of
-      Left err -> pure (failure err)
-      Right options -> viewResult <$> Topics.resolveTopicGuarded (ReplicaContext.resolutionGuard options name) local name expected new
-    TopicResolveLog name expected new -> case settings Nothing Nothing [] of
-      Left err -> pure (failure err)
-      Right options -> viewResult <$> Topics.resolveLogGuarded (ReplicaContext.resolutionGuard options name) local name expected new
-    TopicConflicts -> contextResult <$> Topics.conflicts local
-    TopicContext names -> contextResult <$> Topics.contextTopics local names
-    ConfiguredContext tier cwd refs pages -> case settings tier cwd refs of
-      Left err -> pure (failure err)
-      Right options -> either failure (structured False . ReplicaContext.reportJSON) <$> ReplicaContext.configuredContext local options {ReplicaContext.logOptions = pages}
-    TopicSearch text limit -> either failure (structured False . ReplicaSearch.searchJSON) <$> ReplicaSearch.searchTopics local text limit
-    LogRead name limit -> either failure (structured False . ReplicaLogs.logJSON) <$> ReplicaLogs.readLog local name limit
-    LogAppend name expected new -> viewResult <$> ReplicaLogs.appendLog local name expected new
-    LogLevels name -> either failure (structured False . ReplicaLogs.levelsJSON) <$> ReplicaLogs.readLevels local name
-    LogSummarise name expected level ids new -> viewResult <$> ReplicaLogs.summarise local name expected level ids new
-    LogResolution name keep -> do
-      result <- runExceptT $ do
-        levels <- ExceptT (ReplicaLogs.readLevels local name)
-        items <- ExceptT (pure (first Topics.InvalidInput (ReplicaLogs.resolution keep levels)))
-        pure (object ["version" .= Id.render (ReplicaLogs.levelsToken levels), "view" .= ReplicaLogs.itemsJSON items])
-      pure (either failure (structured False) result)
-    LogTodo name size keep -> do
-      result <- runExceptT $ do
-        levels <- ExceptT (ReplicaLogs.readLevels local name)
-        runs <- ExceptT (pure (first Topics.InvalidInput (ReplicaLogs.todo size keep levels)))
-        pure (object ["version" .= Id.render (ReplicaLogs.levelsToken levels), "runs" .= [object ["level" .= level, "sources" .= map Id.render ids] | (level, ids) <- runs]])
-      pure (either failure (structured False) result)
-    LogUnfold digest -> either failure (structured False . ReplicaLogs.entriesJSON) <$> ReplicaLogs.unfold local digest
-    ResourceRead resource -> either failure (structured False) <$> ReplicaResources.readResource local resource
-    ResourceWrite expected action -> either failure (structured False) <$> ReplicaResources.writeResource local expected action
+  CallReplica operation -> either failure (structured False . fst) <$> Api.run (pure settings) local operation
   _ -> pure (ToolResult "This tool is unavailable in the replicated tool set." True)
   where
     structured failed payload = StructuredToolResult (decodeUtf8 (BL.toStrict (A.encode payload))) failed payload
     failure err = structured True (Topics.errorJSON err)
-    viewResult = either failure (structured False . Topics.viewJSON)
-    contextResult = either failure (structured False . Topics.contextJSON)
-    settings tier cwd refs = do
+    -- The configured context of the server: its refs, the default tier, and
+    -- where it runs.
+    settings = do
       policy <- first (const (Topics.InvalidInput "Invalid configured policy ref.")) (mkName (mcpPolicyRef cfg))
       manifest <- first (const (Topics.InvalidInput "Invalid configured tier ref.")) (mkName (mcpTiersRef cfg))
-      let place = case mcpPlace cfg of
-            Just (Place home directory) -> Just (Place home (fromMaybe directory cwd))
-            Nothing -> fmap (Place "") cwd
-      pure (ReplicaContext.ContextOptions policy manifest (fromMaybe "always" tier) place refs ReplicaLogs.defaultPageOptions)
+      pure (ReplicaContext.ContextOptions policy manifest defaultTier (mcpPlace cfg) [] ReplicaLogs.defaultPageOptions)
 
 -- | The result of @initialize@.
 initializeResult :: McpConfig -> Maybe Text -> Value
@@ -1531,19 +1465,48 @@ serveUsing cfg expand run = do
       forM_ (clientAgent line) $ \name ->
         modifyIORef' cfgRef (\c -> if T.null (mcpAgent c) then c {mcpAgent = name} else c)
       now <- readIORef cfgRef
-      expanded <- expand line
-      answer <- case expanded of
-        Left v -> pure (Just v)
-        Right l -> handleLine now (safeRun now) l
-      mapM_ reply answer
+      answerLine now expand (run now) line >>= mapM_ reply
 
     -- One protocol message on stdout, as one line.
     reply v = BL.hPut stdout (A.encode v <> "\n") >> hFlush stdout
-    safeRun now tc = do
-      off <- Disabled.isDisabled (mcpRoot now)
-      if off then pure (ToolResult (T.pack Disabled.disabledMessage) True) else safeRun' now tc
-    safeRun' now tc = do
-      r <- tryJust notAsync (run now tc)
+
+-- | The answer to one line of input, as 'serve' gives it: the ids of a
+-- @tools/call@ are expanded with the second argument, and then the line is
+-- answered ('handleLine') with the third.
+--
+-- When akyuu is turned off ("Akyuu.Disabled"), a @tools/call@ request gives
+-- the text of 'Disabled.disabledMessage' and nothing more. Its ids are not
+-- expanded and its arguments are not checked: an expansion reads the store,
+-- and its errors would say which ids exist. Other messages (@initialize@,
+-- @tools/list@, notifications, a line that is not JSON) get their normal
+-- answers. A tool that throws an exception (a bug) gives an error result, and
+-- the text goes to stderr.
+answerLine :: McpConfig -> (BS.ByteString -> IO (Either Value BS.ByteString)) -> (ToolCall -> IO ToolResult) -> BS.ByteString -> IO (Maybe Value)
+answerLine cfg expand run line = do
+  off <- Disabled.isDisabled (mcpRoot cfg)
+  if off
+    then maybe (handleLine cfg (const (pure disabled)) line) (pure . Just) (disabledCall line)
+    else do
+      expanded <- expand line
+      case expanded of
+        Left v -> pure (Just v)
+        Right l -> handleLine cfg safeRun l
+  where
+    disabled = ToolResult (T.pack Disabled.disabledMessage) True
+    -- The answer to a tools/call request while akyuu is off.
+    disabledCall l = case A.decodeStrict l of
+      Just (Object o)
+        | KM.lookup "jsonrpc" o == Just (String "2.0"),
+          Just (String "tools/call") <- KM.lookup "method" o,
+          Just i <- KM.lookup "id" o,
+          validRequestId i ->
+            Just (response i (toolResultValue disabled))
+      _ -> Nothing
+    validRequestId (String _) = True
+    validRequestId (Number _) = True
+    validRequestId _ = False
+    safeRun tc = do
+      r <- tryJust notAsync (run tc)
       case r of
         Right x -> pure x
         Left e -> do
@@ -1553,4 +1516,7 @@ serveUsing cfg expand run = do
     notAsync e = case fromException e :: Maybe SomeAsyncException of
       Just _ -> Nothing
       Nothing -> Just e
-    logLine t = BS.hPut stderr (encodeUtf8 t) >> hPutStrLn stderr "" >> hFlush stderr
+
+-- | One line of the log, on stderr.
+logLine :: Text -> IO ()
+logLine t = BS.hPut stderr (encodeUtf8 t) >> hPutStrLn stderr "" >> hFlush stderr

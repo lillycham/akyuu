@@ -37,12 +37,12 @@ module Akyuu.CLI
 where
 
 import Akyuu.Amend qualified as Amend
-import Akyuu.Check (CheckOptions (CheckOptions, hubDegree, longLog, minWords, nearThreshold), Finding (findingSeverity), FindingKind, Severity (Problem), defaultCheckOptions, filterFindings, kindName, severityName)
+import Akyuu.Check (CheckOptions (CheckOptions, hubDegree, longLog, minWords, nearThreshold), Finding (findingSeverity), FindingKind, Severity (Problem), defaultCheckOptions, kindName, severityName)
 import Akyuu.Config qualified as Config
 import Akyuu.Disabled qualified as Disabled
 import Akyuu.Embed qualified as Embed
-import Akyuu.Episode (Walk (walkEnd), WalkEnd (Interrupted))
-import Akyuu.Error (AkyuuError (BadConfig, BadInput, BadName), describe)
+import Akyuu.Error (AkyuuError (BadConfig, BadInput, BadName), describe, fromBuild)
+import Akyuu.Frontend (checkFindings, contextLines, contextOf, neighbourText, readLogWithin, searchLines, sourceShow, walkInterrupted)
 import Akyuu.Fs (tryWith)
 import Akyuu.GC (Policy (Policy, gracePeriod, keepGenerations, trashTTL), defaultPolicy)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes))
@@ -50,30 +50,30 @@ import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Levels (LogView (Plain, Resolution, Todo), defaultKeep, defaultSize)
 import Akyuu.MCP qualified as MCP
-import Akyuu.Memory (Memory (memBody), renderMemory)
-import Akyuu.Ops (Env (envStore), IdSpec, NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), SearchMode (Fused, MeaningOnly, TextOnly), addMemory, addUnderRef, amendMemory, appendEpisode, checkField, checkStore, compareMemories, contextFor, dryRunGC, embedMissing, evalSearch, getMemory, initStore, listPinned, listRefValues, listReviewed, neighboursOf, noteEpisode, parseDuration, parseIdSpec, pinMemory, pruneEmbeddings, readLevels, readLog, readLogSince, readRef, refLinksOf, reindexCache, resolveId, resolvePolicyRef, resolveRoot, resolveTiersRef, reviewPair, runGC, searchMemoriesMode, setRefTo, sourcePointers, statusOf, summariseLog, supersedeMemory, unfoldMemory, unpinMemory, unreviewPair, verifyOk, verifyStore, withEnv)
+import Akyuu.Memory (renderMemory)
+import Akyuu.NewMemory (NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), checkField)
+import Akyuu.Ops (Env (envStore), IdSpec, SearchMode (Fused, MeaningOnly, TextOnly), addMemory, addUnderRef, amendMemory, appendEpisode, compareMemories, dryRunGC, embedMissing, evalSearch, getMemory, initStore, listPinned, listRefValues, listReviewed, noteEpisode, parseDuration, parseIdSpec, pinMemory, pruneEmbeddings, readLevels, readRef, reindexCache, resolveId, resolvePolicyRef, resolveRoot, resolveTiersRef, reviewPair, runGC, setRefTo, sourcePointers, statusOf, summariseLog, supersedeMemory, unfoldMemory, unpinMemory, unreviewPair, verifyOk, verifyStore, withEnv)
 import Akyuu.Ops qualified as Ops
 import Akyuu.Query (SearchOptions (SearchOptions, searchFollow, searchHops, searchLimit), defaultSearchOptions)
 import Akyuu.Refs (Expected (MustBe, MustBeAbsent, Unchecked), Name, Ref (current), mkName, nameText)
 import Akyuu.Related qualified as Related
-import Akyuu.Render (compareJSON, compareLines, configLines, edgeName, embedLines, episodeLines, evalLines, findingJSON, findingLines, hashVerdictOk, hashVerdictText, heldBy, idLine, logLines, neighbourLines, pinLines, pinListLines, planLines, refLines, refLinkLines, refListLines, reviewLines, runLines, searchLinesWith, sourceShowLines, sourceVerifyLine, statusLines, syncLines, tierLinesWithin, tierPage, unpinLines, verifyLines, viewLines)
+import Akyuu.Render (compareJSON, compareLines, configLines, edgeName, embedLines, episodeLines, evalLines, findingJSON, findingLines, hashVerdictOk, hashVerdictText, idLine, logLines, pinLines, pinListLines, planLines, refLines, refListLines, reviewLines, runLines, sourceVerifyLine, statusLines, syncLines, unpinLines, verifyLines, viewLines)
 import Akyuu.SearchEval (defaultEvalSetRef)
 import Akyuu.Seed qualified as Seed
 import Akyuu.Source qualified as Source
 import Akyuu.Store qualified as Store
-import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId), checkpointEvents, checkpointObjects)
+import Akyuu.Sync.Api qualified as Api
+import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId), checkpointEvents, checkpointObjects, checkpointText)
 import Akyuu.Sync.Context qualified as ReplicaContext
 import Akyuu.Sync.Logs qualified as ReplicaLogs
 import Akyuu.Sync.Migration qualified as ReplicaMigration
 import Akyuu.Sync.Repository qualified as ReplicaRepository
-import Akyuu.Sync.Resources qualified as ReplicaResources
 import Akyuu.Sync.Run qualified as ReplicaSync
-import Akyuu.Sync.Search qualified as ReplicaSearch
 import Akyuu.Sync.State (Version, parseVersion)
 import Akyuu.Sync.Topics qualified as Topics
 import Akyuu.Sync.Types (Action (ClearPin, ClearReview, SetPin, SetReview), Resource (PinResource, ReviewResource), ReviewValue (ReviewValue))
 import Akyuu.Sync.Web qualified as ReplicaWeb
-import Akyuu.Tier (Place (Place))
+import Akyuu.Tier (Place (Place), defaultTier)
 import Akyuu.Web.Page qualified as Page
 import Akyuu.Web.Read qualified as Read
 import Akyuu.Web.Server qualified as Server
@@ -85,7 +85,6 @@ import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
-import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -166,42 +165,52 @@ data ReplicaResolution i = SelectHead i | MergeHeads (MemoryArgs i) | KeepLog (M
 data ReplicaContextArgs = ReplicaContextArgs (Maybe Name) (Maybe Name) Text (Maybe Text) [Name] ReplicaLogs.LogPageOptions
   deriving (Eq, Show)
 
+-- | One command of @akyuu replica@. Whether it prints JSON is not here: see
+-- 'Replica'.
 data ReplicaCommand i
-  = ReplicaInit Text Bool
-  | ReplicaRead Name Bool
-  | ReplicaCreate Name (MemoryArgs i) Bool
-  | ReplicaReplace Name Version (MemoryArgs i) Bool
-  | ReplicaResolve Name Version (ReplicaResolution i) Bool
-  | ReplicaConflicts Bool
-  | ReplicaContext [Name] Bool
-  | ReplicaConfiguredContext ReplicaContextArgs Bool
-  | ReplicaSearch Text Int Bool
-  | ReplicaLog Name Int Bool
-  | ReplicaAppend Name Version (MemoryArgs i) Bool
-  | ReplicaLevels Name Bool
-  | ReplicaSummarise Name i Int [i] (MemoryArgs i) Bool
-  | ReplicaResolution Name Int Bool
-  | ReplicaTodo Name Int Int Bool
-  | ReplicaUnfold i Bool
-  | ReplicaArchive Bool
-  | ReplicaVerify Bool
-  | ReplicaGC Int (Maybe i) Bool Bool
-  | ReplicaPinState i Bool
-  | ReplicaPin i Version Bool Bool
-  | ReplicaReviewState i i Bool
-  | ReplicaReview i i Version Text Text Bool
-  | ReplicaUnreview i i Version Bool
-  | ReplicaSyncConfigure Text Text Bool
-  | ReplicaSync Bool Bool
-  | ReplicaSyncStatus Bool
-  | ReplicaJoin Text Text Text Bool
-  | ReplicaMigrate FilePath FilePath (Maybe i) Bool Bool
+  = ReplicaInit Text
+  | ReplicaRead Name
+  | ReplicaCreate Name (MemoryArgs i)
+  | ReplicaReplace Name Version (MemoryArgs i)
+  | ReplicaResolve Name Version (ReplicaResolution i)
+  | ReplicaConflicts
+  | ReplicaContext [Name]
+  | ReplicaConfiguredContext ReplicaContextArgs
+  | ReplicaSearch Text Int
+  | ReplicaLog Name Int
+  | ReplicaAppend Name Version (MemoryArgs i)
+  | ReplicaLevels Name
+  | ReplicaSummarise Name i Int [i] (MemoryArgs i)
+  | ReplicaResolution Name Int
+  | ReplicaTodo Name Int Int
+  | ReplicaUnfold i
+  | ReplicaArchive
+  | ReplicaVerify
+  | -- | The generations to keep, the checkpoint of the dry run, and 'True'
+    -- for @--dry-run@.
+    ReplicaGC Int (Maybe i) Bool
+  | ReplicaPinState i
+  | -- | 'True' to pin, 'False' to clear the pin.
+    ReplicaPin i Version Bool
+  | ReplicaReviewState i i
+  | ReplicaReview i i Version Text Text
+  | ReplicaUnreview i i Version
+  | ReplicaSyncConfigure Text Text
+  | -- | 'True' for @--dry-run@.
+    ReplicaSync Bool
+  | ReplicaSyncStatus
+  | ReplicaJoin Text Text Text
+  | -- | The source, the classification file, the version of the dry run,
+    -- and 'True' for @--dry-run@.
+    ReplicaMigrate FilePath FilePath (Maybe i) Bool
   | ReplicaServe Int ReplicaContextArgs
   | ReplicaViz ReplicaContextArgs
   deriving (Eq, Show, Functor, Foldable, Traversable)
 
 data Command i
-  = Replica (ReplicaCommand i)
+  = -- | A replica command, and 'True' for @--json@: print structured JSON,
+    -- also for an operation that fails. @serve@ and @viz@ have no @--json@.
+    Replica Bool (ReplicaCommand i)
   | Add (MemoryArgs i)
   | -- | Add a memory and make a new ref for it (@add --ref@).
     AddRef Name (MemoryArgs i)
@@ -317,6 +326,11 @@ data SourceArgs = SourceArgs
 via :: (Text -> Either AkyuuError a) -> ReadM a
 via f = eitherReader (first (T.unpack . describe) . f . T.pack)
 
+-- | A value for the @kind@ or @agent@ header ('checkField'), or another
+-- header like them. The argument names the header.
+fieldReader :: Text -> ReadM Text
+fieldReader header = via (first fromBuild . checkField header)
+
 -- | An id as a person types it: whole, or the start of one. See
 -- 'parseIdSpec'.
 idReader :: ReadM IdSpec
@@ -357,7 +371,7 @@ memoryArgs =
     <*> many (option nameReader (long "about-ref" <> metavar "NAME" <> help "The new memory is about the ref NAME, whatever memory it names. Repeat for more."))
     <*> body
   where
-    field n h = option (via (checkField n)) (long (T.unpack n) <> metavar "TEXT" <> help h)
+    field n h = option (fieldReader n) (long (T.unpack n) <> metavar "TEXT" <> help h)
     edgeOpt k h = many ((,) k <$> option idReader (long (T.unpack (edgeName k)) <> metavar "ID" <> help h))
     edges =
       (\a b c d -> a <> b <> c <> d)
@@ -375,7 +389,7 @@ commandParser =
       <> cmd "supersede" supersedeP "Replace the memory of a ref with a new one, and print the new id."
       <> cmd "amend" amendP "Change some text of the memory of a ref: replace one passage, or add text at the end. Prints the new id."
       <> cmd "ref" refP "Read, set or list refs."
-      <> cmd "replica" (Replica <$> replicaP) "Use experimental checkpoint replicas, snapshot copies and manual Git sync."
+      <> cmd "replica" ((\(c, j) -> Replica j c) <$> replicaP) "Use experimental checkpoint replicas, snapshot copies and manual Git sync."
       <> cmd "pin" (Pin <$> argument idReader (metavar "ID")) "Pin a memory, so that GC keeps it."
       <> cmd "unpin" (Unpin <$> argument idReader (metavar "ID")) "Remove the pin of a memory."
       <> cmd "pins" (pure Pins) "Print the id of each pinned memory."
@@ -411,52 +425,53 @@ commandParser =
     cmd n p d = command n (info p (progDesc d))
     replicaP =
       hsubparser $
-        cmd "init" (ReplicaInit <$> option (via (checkField "label")) (long "label" <> metavar "TEXT" <> help "A label for this replica.") <*> jsonFlag) "Initialise an empty local checkpoint replica."
-          <> cmd "read" (ReplicaRead <$> topicName <*> jsonFlag) "Read all current heads and their opaque version."
-          <> cmd "create" (ReplicaCreate <$> topicName <*> memoryArgs <*> jsonFlag) "Create a topic that does not exist."
-          <> cmd "replace" (ReplicaReplace <$> topicName <*> topicVersion <*> memoryArgs <*> jsonFlag) "Replace a resolved topic with a version check."
-          <> cmd "resolve" (ReplicaResolve <$> topicName <*> topicVersion <*> ((SelectHead <$> option idReader (long "select" <> metavar "ID" <> help "Select one current head by its complete memory ID.")) <|> ((\asLog -> if asLog then KeepLog else MergeHeads) <$> switch (long "as-log" <> help "Resolve a topic and log type conflict to the log. The new episode follows every log head.") <*> memoryArgs)) <*> jsonFlag) "Resolve current heads with a selected or merged memory."
-          <> cmd "conflicts" (ReplicaConflicts <$> jsonFlag) "List unresolved topic conflicts."
-          <> cmd "context" (ReplicaContext <$> some (option nameReader (long "ref" <> metavar "NAME" <> help "Read this topic. Repeat for more.")) <*> jsonFlag) "Read explicit topics from one checkpoint."
-          <> cmd "configured-context" (ReplicaConfiguredContext <$> replicaContextArgs <*> jsonFlag) "Read configured policy, tiers and directory context."
-          <> cmd "search" (ReplicaSearch <$> (T.unwords <$> some (strArgument (metavar "WORDS..."))) <*> option (atLeast 1) (long "limit" <> value 10 <> metavar "N" <> help "At most 100 topic results.") <*> jsonFlag) "Search current topic heads by words."
-          <> cmd "log" (ReplicaLog <$> topicName <*> option (atLeast 0) (long "limit" <> value 100 <> metavar "N" <> help "At most N distinct episodes. An incomplete read includes its frontier.") <*> jsonFlag) "Read every log branch in reverse topological order."
-          <> cmd "append" (ReplicaAppend <$> topicName <*> topicVersion <*> memoryArgs <*> jsonFlag) "Append an episode that follows every observed log head."
-          <> cmd "log-levels" (ReplicaLevels <$> topicName <*> jsonFlag) "Read complete log levels and their summary source version."
-          <> cmd "summarise" (ReplicaSummarise <$> topicName <*> option idReader (long "expected" <> metavar "VERSION" <> help "The source version from replica log-levels.") <*> option (atLeast 1) (long "level" <> metavar "N" <> help "The summary level, starting at 1.") <*> some (option idReader (long "source" <> metavar "ID" <> help "An exact source ID from the lower level. Repeat for more.")) <*> memoryArgs <*> jsonFlag) "Record a summary with exact sources and a source version check."
-          <> cmd "log-resolution" (ReplicaResolution <$> topicName <*> keepEpisodes <*> jsonFlag) "Read a deterministic summary cover with raw fallback."
-          <> cmd "log-todo" (ReplicaTodo <$> topicName <*> option (atLeast 2) (long "size" <> value 8 <> metavar "N" <> help "Sources per suggested summary.") <*> keepEpisodes <*> jsonFlag) "List uncovered source batches for summaries."
-          <> cmd "unfold" (ReplicaUnfold <$> argument idReader (metavar "ID") <*> jsonFlag) "Read the exact direct sources of an accepted summary."
-          <> cmd "archive" (ReplicaArchive <$> jsonFlag) "Save a complete durable local archive. This does not acknowledge remote publication."
-          <> cmd "verify" (ReplicaVerify <$> jsonFlag) "Read and check every accepted event and payload. Other commands check only what they read or add."
-          <> cmd "sync-config" (ReplicaSyncConfigure <$> remoteURL <*> syncBranch <*> jsonFlag) "Configure one sync target. This command does not contact the remote."
-          <> cmd "sync" (ReplicaSync <$> switch (long "dry-run" <> help "Fetch and report changes without import, acknowledgement or push.") <*> jsonFlag) "Exchange accepted memory data through the configured Git branch."
-          <> cmd "sync-status" (ReplicaSyncStatus <$> jsonFlag) "Report local progress and pending counts without a remote call."
-          <> cmd "join" (ReplicaJoin <$> remoteURL <*> syncBranch <*> strOption (long "label" <> metavar "TEXT" <> help "A label for the new local replica.") <*> jsonFlag) "Join a verified archive into an empty directory. Resume an interrupted join."
-          <> cmd "migrate" (ReplicaMigrate <$> strOption (long "source" <> metavar "DIR" <> help "The legacy source store. It is not converted in place.") <*> strOption (long "classification" <> metavar "FILE" <> help "A JSON object that maps every ref to topic or log.") <*> optional (option idReader (long "expected" <> metavar "VERSION" <> help "The source version from a migration dry run.")) <*> switch (long "dry-run" <> help "Validate and report the source without a destination write.") <*> jsonFlag) "Copy an explicitly classified legacy snapshot to a separate replica."
-          <> cmd "gc" (ReplicaGC <$> option (atLeast 1) (long "keep-generations" <> value 5 <> metavar "N" <> help "Retain this many generations along every causal branch, from 1 to 1000.") <*> optional (option idReader (long "expected" <> metavar "CHECKPOINT" <> help "The checkpoint from a dry run. Required for collection.")) <*> switch (long "dry-run" <> help "Report the plan without a change.") <*> jsonFlag) "Evict unused local copies after a complete durable archive."
-          <> cmd "pin-state" (ReplicaPinState <$> fullMemory <*> jsonFlag) "Read pin state and its resource version."
-          <> cmd "pin" (ReplicaPin <$> fullMemory <*> topicVersion <*> pure True <*> jsonFlag) "Pin an accepted memory with a resource version check."
-          <> cmd "unpin" (ReplicaPin <$> fullMemory <*> topicVersion <*> pure False <*> jsonFlag) "Clear observed pin heads. A concurrent unseen pin survives."
-          <> cmd "review-state" (ReplicaReviewState <$> fullMemory <*> fullMemory <*> jsonFlag) "Read every surviving review reason and its resource version."
-          <> cmd "review" (ReplicaReview <$> fullMemory <*> fullMemory <*> topicVersion <*> strOption (long "agent" <> metavar "TEXT" <> help "The review author.") <*> strOption (long "reason" <> metavar "TEXT" <> help "Why these memories are distinct.") <*> jsonFlag) "Review a pair with a resource version check."
-          <> cmd "unreview" (ReplicaUnreview <$> fullMemory <*> fullMemory <*> topicVersion <*> jsonFlag) "Clear observed reviews. A concurrent unseen review survives."
-          <> cmd "serve" (ReplicaServe <$> option portReader (long "port" <> value 0 <> metavar "PORT" <> help "Loopback port; 0 chooses a free port.") <*> replicaContextArgs) "Serve the read-only replica topic browser."
-          <> cmd "viz" (ReplicaViz <$> replicaContextArgs) "Export one read-only topic snapshot as HTML."
+        cmd "init" (withJson (ReplicaInit <$> option (fieldReader "label") (long "label" <> metavar "TEXT" <> help "A label for this replica."))) "Initialise an empty local checkpoint replica."
+          <> cmd "read" (withJson (ReplicaRead <$> topicName)) "Read all current heads and their opaque version."
+          <> cmd "create" (withJson (ReplicaCreate <$> topicName <*> memoryArgs)) "Create a topic that does not exist."
+          <> cmd "replace" (withJson (ReplicaReplace <$> topicName <*> topicVersion <*> memoryArgs)) "Replace a resolved topic with a version check."
+          <> cmd "resolve" (withJson (ReplicaResolve <$> topicName <*> topicVersion <*> ((SelectHead <$> option idReader (long "select" <> metavar "ID" <> help "Select one current head by its complete memory ID.")) <|> ((\asLog -> if asLog then KeepLog else MergeHeads) <$> switch (long "as-log" <> help "Resolve a topic and log type conflict to the log. The new episode follows every log head.") <*> memoryArgs)))) "Resolve current heads with a selected or merged memory."
+          <> cmd "conflicts" (withJson (pure ReplicaConflicts)) "List unresolved topic conflicts."
+          <> cmd "context" (withJson (ReplicaContext <$> some (option nameReader (long "ref" <> metavar "NAME" <> help "Read this topic. Repeat for more.")))) "Read explicit topics from one checkpoint."
+          <> cmd "configured-context" (withJson (ReplicaConfiguredContext <$> replicaContextArgs)) "Read configured policy, tiers and directory context."
+          <> cmd "search" (withJson (ReplicaSearch <$> (T.unwords <$> some (strArgument (metavar "WORDS..."))) <*> option (atLeast 1) (long "limit" <> value 10 <> metavar "N" <> help "At most 100 topic results."))) "Search current topic heads by words."
+          <> cmd "log" (withJson (ReplicaLog <$> topicName <*> option (atLeast 0) (long "limit" <> value 100 <> metavar "N" <> help "At most N distinct episodes. An incomplete read includes its frontier."))) "Read every log branch in reverse topological order."
+          <> cmd "append" (withJson (ReplicaAppend <$> topicName <*> topicVersion <*> memoryArgs)) "Append an episode that follows every observed log head."
+          <> cmd "log-levels" (withJson (ReplicaLevels <$> topicName)) "Read complete log levels and their summary source version."
+          <> cmd "summarise" (withJson (ReplicaSummarise <$> topicName <*> option idReader (long "expected" <> metavar "VERSION" <> help "The source version from replica log-levels.") <*> option (atLeast 1) (long "level" <> metavar "N" <> help "The summary level, starting at 1.") <*> some (option idReader (long "source" <> metavar "ID" <> help "An exact source ID from the lower level. Repeat for more.")) <*> memoryArgs)) "Record a summary with exact sources and a source version check."
+          <> cmd "log-resolution" (withJson (ReplicaResolution <$> topicName <*> keepEpisodes)) "Read a deterministic summary cover with raw fallback."
+          <> cmd "log-todo" (withJson (ReplicaTodo <$> topicName <*> option (atLeast 2) (long "size" <> value 8 <> metavar "N" <> help "Sources per suggested summary.") <*> keepEpisodes)) "List uncovered source batches for summaries."
+          <> cmd "unfold" (withJson (ReplicaUnfold <$> argument idReader (metavar "ID"))) "Read the exact direct sources of an accepted summary."
+          <> cmd "archive" (withJson (pure ReplicaArchive)) "Save a complete durable local archive. This does not acknowledge remote publication."
+          <> cmd "verify" (withJson (pure ReplicaVerify)) "Read and check every accepted event and payload. Other commands check only what they read or add."
+          <> cmd "sync-config" (withJson (ReplicaSyncConfigure <$> remoteURL <*> syncBranch)) "Configure one sync target. This command does not contact the remote."
+          <> cmd "sync" (withJson (ReplicaSync <$> switch (long "dry-run" <> help "Fetch and report changes without import, acknowledgement or push."))) "Exchange accepted memory data through the configured Git branch."
+          <> cmd "sync-status" (withJson (pure ReplicaSyncStatus)) "Report local progress and pending counts without a remote call."
+          <> cmd "join" (withJson (ReplicaJoin <$> remoteURL <*> syncBranch <*> strOption (long "label" <> metavar "TEXT" <> help "A label for the new local replica."))) "Join a verified archive into an empty directory. Resume an interrupted join."
+          <> cmd "migrate" (withJson (ReplicaMigrate <$> strOption (long "source" <> metavar "DIR" <> help "The legacy source store. It is not converted in place.") <*> strOption (long "classification" <> metavar "FILE" <> help "A JSON object that maps every ref to topic or log.") <*> optional (option idReader (long "expected" <> metavar "VERSION" <> help "The source version from a migration dry run.")) <*> switch (long "dry-run" <> help "Validate and report the source without a destination write."))) "Copy an explicitly classified legacy snapshot to a separate replica."
+          <> cmd "gc" (withJson (ReplicaGC <$> option (atLeast 1) (long "keep-generations" <> value 5 <> metavar "N" <> help "Retain this many generations along every causal branch, from 1 to 1000.") <*> optional (option idReader (long "expected" <> metavar "CHECKPOINT" <> help "The checkpoint from a dry run. Required for collection.")) <*> switch (long "dry-run" <> help "Report the plan without a change."))) "Evict unused local copies after a complete durable archive."
+          <> cmd "pin-state" (withJson (ReplicaPinState <$> fullMemory)) "Read pin state and its resource version."
+          <> cmd "pin" (withJson (ReplicaPin <$> fullMemory <*> topicVersion <*> pure True)) "Pin an accepted memory with a resource version check."
+          <> cmd "unpin" (withJson (ReplicaPin <$> fullMemory <*> topicVersion <*> pure False)) "Clear observed pin heads. A concurrent unseen pin survives."
+          <> cmd "review-state" (withJson (ReplicaReviewState <$> fullMemory <*> fullMemory)) "Read every surviving review reason and its resource version."
+          <> cmd "review" (withJson (ReplicaReview <$> fullMemory <*> fullMemory <*> topicVersion <*> strOption (long "agent" <> metavar "TEXT" <> help "The review author.") <*> strOption (long "reason" <> metavar "TEXT" <> help "Why these memories are distinct."))) "Review a pair with a resource version check."
+          <> cmd "unreview" (withJson (ReplicaUnreview <$> fullMemory <*> fullMemory <*> topicVersion)) "Clear observed reviews. A concurrent unseen review survives."
+          <> cmd "serve" ((,False) <$> (ReplicaServe <$> option portReader (long "port" <> value 0 <> metavar "PORT" <> help "Loopback port; 0 chooses a free port.") <*> replicaContextArgs)) "Serve the read-only replica topic browser."
+          <> cmd "viz" ((,False) <$> (ReplicaViz <$> replicaContextArgs)) "Export one read-only topic snapshot as HTML."
     replicaContextArgs =
       ReplicaContextArgs
         <$> optional (option nameReader (long "policy-ref" <> metavar "NAME" <> help "The configured policy ref."))
         <*> optional (option nameReader (long "tiers-ref" <> metavar "NAME" <> help "The configured tier manifest ref."))
-        <*> strOption (long "tier" <> value "always" <> metavar "TIER" <> help "The configured context tier.")
+        <*> strOption (long "tier" <> value defaultTier <> metavar "TIER" <> help "The configured context tier.")
         <*> optional (strOption (long "cwd" <> metavar "DIR" <> help "The session directory."))
         <*> many (option nameReader (long "ref" <> metavar "NAME" <> help "An extra context ref."))
         <*> ( ReplicaLogs.LogPageOptions
-                <$> option (atLeast 1) (long "log-page" <> value 1 <> metavar "N" <> help "The page of each resolved log; default 1.")
-                <*> option (atLeast 1) (long "log-limit" <> value 20 <> metavar "N" <> help "Entries per log page, from 1 to 100.")
-                <*> option (atLeast 0) (long "log-keep" <> value 10 <> metavar "N" <> help "Recent episodes to retain whole; default 10.")
+                <$> option (atLeast 1) (long "log-page" <> value (ReplicaLogs.pageNumber ReplicaLogs.defaultPageOptions) <> metavar "N" <> help "The page of each resolved log; default 1.")
+                <*> option (atLeast 1) (long "log-limit" <> value (ReplicaLogs.pageSize ReplicaLogs.defaultPageOptions) <> metavar "N" <> help "Entries per log page, from 1 to 100.")
+                <*> option (atLeast 0) (long "log-keep" <> value (ReplicaLogs.recentWhole ReplicaLogs.defaultPageOptions) <> metavar "N" <> help "Recent episodes to retain whole; default 10.")
                 <*> optional (option (eitherReader (first (const "Give a complete log version.") . Id.parse . T.pack)) (long "log-version" <> metavar "ID" <> help "The log version from the first log page. Required after page 1."))
             )
     jsonFlag = switch (long "json" <> help "Print structured JSON, including operation errors.")
+    withJson p = (,) <$> p <*> jsonFlag
     keepEpisodes = option (atLeast 0) (long "keep" <> value 10 <> metavar "N" <> help "Recent episodes to retain whole.")
     fullMemory = argument idReader (metavar "ID")
     remoteURL = strOption (long "remote" <> metavar "URL" <> help "A local Git path or remote URL. Do not embed credentials.")
@@ -482,7 +497,7 @@ commandParser =
       amendArgs
         <$> argument nameReader (metavar "NAME")
         <*> optional (option idReader (long "expect" <> metavar "ID" <> help "Fail if the ref does not point to ID now."))
-        <*> optional (option (via (checkField "agent")) (long "agent" <> metavar "TEXT" <> help "The agent of the new memory. The default is the agent of the old one."))
+        <*> optional (option (fieldReader "agent") (long "agent" <> metavar "TEXT" <> help "The agent of the new memory. The default is the agent of the old one."))
         <*> optional
           ( (,)
               <$> strOption (long "from" <> metavar "TEXT" <> help "Text to replace. It must occur once.")
@@ -509,7 +524,7 @@ commandParser =
           <*> optional (strOption (long "from" <> metavar "ID" <> help "The id of the first record, if you know it."))
           <*> optional (strOption (long "to" <> metavar "ID" <> help "The id of the last record, if you know it."))
           <*> optional (strOption (long "hint" <> metavar "PATH" <> help "A path below the root, for a person to read. It is not used to find the file."))
-          <*> optional (option (via (checkField "agent")) (long "agent" <> metavar "TEXT" <> help "The agent that writes the memory. The default is $AKYUU_AGENT, then agent."))
+          <*> optional (option (fieldReader "agent") (long "agent" <> metavar "TEXT" <> help "The agent that writes the memory. The default is $AKYUU_AGENT, then agent."))
           <*> switch (long "hash" <> help "Store the hash of the records from --from to --to, so that source verify can tell if they changed. It needs both ids, the session on this machine, and engi on the PATH.")
     sourceShowP =
       let Source.Window defBefore defAfter = Source.defaultWindow
@@ -580,8 +595,8 @@ commandParser =
         <$> argument nameReader (metavar "REF")
         <*> option (atLeast 1) (long "level" <> metavar "N" <> value 1 <> showDefault <> help "The level of the summary. Level 1 covers episodes, level 2 covers level-1 summaries.")
         <*> some (option idReader (long "source" <> metavar "ID" <> help "A memory that the summary covers. Repeat for each one: the oldest that no summary covers."))
-        <*> option (via (checkField "kind")) (long "kind" <> metavar "TEXT" <> value "summary" <> showDefault <> help "The kind of the summary.")
-        <*> option (via (checkField "agent")) (long "agent" <> metavar "TEXT" <> help "The agent that writes the summary.")
+        <*> option (fieldReader "kind") (long "kind" <> metavar "TEXT" <> value "summary" <> showDefault <> help "The kind of the summary.")
+        <*> option (fieldReader "agent") (long "agent" <> metavar "TEXT" <> help "The agent that writes the summary.")
         <*> bodySource
     unfoldP = Unfold <$> argument idReader (metavar "ID")
     contextP =
@@ -595,8 +610,8 @@ commandParser =
     noteP =
       Note
         <$> optional (strOption (long "cwd" <> metavar "DIR" <> help "The directory whose log gets the note. The default is the current directory."))
-        <*> option (via (checkField "kind")) (long "kind" <> metavar "TEXT" <> value "note" <> showDefault <> help "The kind of the note.")
-        <*> optional (option (via (checkField "agent")) (long "agent" <> metavar "TEXT" <> help "The agent that writes the note. The default is $AKYUU_AGENT, then agent."))
+        <*> option (fieldReader "kind") (long "kind" <> metavar "TEXT" <> value "note" <> showDefault <> help "The kind of the note.")
+        <*> optional (option (fieldReader "agent") (long "agent" <> metavar "TEXT" <> help "The agent that writes the note. The default is $AKYUU_AGENT, then agent."))
         <*> optional (option nameReader (long "manifest" <> metavar "NAME" <> help "The ref of the manifest. The default is $AKYUU_TIERS_REF, then policy/tiers."))
         <*> many (option nameReader (long "about-ref" <> metavar "NAME" <> help "The note is about the ref NAME. Repeat for more."))
         <*> (T.unwords <$> some (strArgument (metavar "TEXT...")))
@@ -604,7 +619,7 @@ commandParser =
       Review
         <$> argument idReader (metavar "ID_A")
         <*> argument idReader (metavar "ID_B")
-        <*> option (via (checkField "agent")) (long "agent" <> metavar "NAME" <> help "The name of the agent that judged the pair.")
+        <*> option (fieldReader "agent") (long "agent" <> metavar "NAME" <> help "The name of the agent that judged the pair.")
         <*> strOption (long "note" <> metavar "TEXT" <> value "" <> help "A short reason.")
     compareP =
       Compare
@@ -633,13 +648,15 @@ commandParser =
         <*> optional (option severityReader (long "severity" <> metavar "LEVEL" <> help "Show only this level or a higher one: info, suggestion or problem."))
         <*> switch (long "strict" <> help "Exit with code 1 if a problem is shown.")
         <*> switch (long "json" <> help "Print the findings as JSON.")
+        <*> keepGenerationsP
     gcP =
       GC
         <$> switch (long "dry-run" <> help "Only print what a run would collect. Write nothing.")
         <*> policyP
+    keepGenerationsP = option (atLeast 0) (long "keep-generations" <> metavar "N" <> value (keepGenerations defaultPolicy) <> showDefault <> help "How many older values of each ref to keep, as well as the current one.")
     policyP =
       Policy
-        <$> option (atLeast 0) (long "keep-generations" <> metavar "N" <> value (keepGenerations defaultPolicy) <> showDefault <> help "How many older values of each ref to keep, as well as the current one.")
+        <$> keepGenerationsP
         <*> option (via parseDuration) (long "grace" <> metavar "DURATION" <> value (gracePeriod defaultPolicy) <> showDefaultWith showDuration <> help "Keep a memory that is younger than this. For example 30m, 1h or 7d.")
         <*> option (via parseDuration) (long "trash-ttl" <> metavar "DURATION" <> value (trashTTL defaultPolicy) <> showDefaultWith showDuration <> help "Delete a trash file that is older than this.")
     showDuration d = case [show (s `div` k) <> u | (k, u) <- [(86400, "d"), (3600, "h"), (60, "m")], s > 0, s `mod` k == 0] of
@@ -757,7 +774,7 @@ withNewline bs
 -- stdout until stdin ends, and then prints nothing more.
 runCommand :: Env -> Command Id -> IO (Either AkyuuError Output)
 runCommand env c = runExceptT $ case c of
-  Replica _ -> throwE (BadInput "Replica commands must run against a checkpoint repository.")
+  Replica _ _ -> throwE (BadInput "Replica commands must run against a checkpoint repository.")
   Add a -> do
     n <- newMemory a
     i <- ExceptT (addMemory env n)
@@ -794,8 +811,8 @@ runCommand env c = runExceptT $ case c of
     i <- ExceptT (appendEpisode env n nm)
     pure (ok [Id.render i])
   Log n lim full since Plain -> do
-    w <- ExceptT (maybe (readLog env n (maybe 20 id lim)) (readLogSince env n (maybe 200 id lim)) since)
-    pure $ (ok (logLines full w)) {outOk = case walkEnd w of Interrupted _ _ -> False; _ -> True}
+    w <- ExceptT (readLogWithin env n lim since)
+    pure $ (ok (logLines Id.render full w)) {outOk = not (walkInterrupted w)}
   Log n _ full _ view -> do
     levels <- ExceptT (readLevels env n)
     either (throwE . BadInput) (pure . ok) (viewLines full view levels)
@@ -816,15 +833,12 @@ runCommand env c = runExceptT $ case c of
           h <- ExceptT (first BadInput <$> Source.hashPointer Source.engiStrip (Config.sValue (Config.cfgSourceRoots cfg)) p0)
           either (throwE . BadInput) pure (Source.withSha256 h p0)
         else pure p0
-    let who = fromMaybe (Config.sValue (Config.cfgAgent cfg)) (saAgent a)
-    i <- ExceptT (addMemory env NewMemory {newKind = Source.sourceKind, newAgent = who, newEdges = Set.empty, newBody = Source.renderPointer p, newAboutRefs = Set.empty})
+    i <- ExceptT (addMemory env NewMemory {newKind = Source.sourceKind, newAgent = agentOr cfg (saAgent a), newEdges = Set.empty, newBody = Source.renderPointer p, newAboutRefs = Set.empty})
     pure (ok [Id.render i])
   SourceShow i before after -> do
     cfg <- config
-    ps <- ExceptT (sourcePointers env i)
-    let roots = Config.sValue (Config.cfgSourceRoots cfg)
-    shown <- liftIO (mapM (\(pid, p) -> (,) (pid, p) <$> Source.showPointer roots (Source.Window before after) p) ps)
-    pure ((ok (concatMap sourceShowLines shown)) {outOk = all (either (const False) (const True) . snd) shown})
+    (ls, allShown) <- ExceptT (sourceShow env (Config.sValue (Config.cfgSourceRoots cfg)) i before after)
+    pure ((ok ls) {outOk = allShown})
   SourceHook format -> do
     payload <- liftIO BS.getContents
     pure (ok (maybe [] T.lines (Source.sessionHook format payload)))
@@ -855,16 +869,13 @@ runCommand env c = runExceptT $ case c of
       else do
         manifest <- liftIO (resolveTiersRef given)
         place <- liftIO (placeFor cwd)
-        r <- ExceptT (either (pure . Left) (\mr -> contextFor env mr (maybe "always" id tier) (Just place) extra) manifest)
-        pure . ok $ case (budget, page) of
-          (Nothing, Nothing) -> tierLinesWithin Nothing r
-          _ -> tierPage (fromMaybe 9500 budget) (fromMaybe 1 page) r
+        r <- ExceptT (either (pure . Left) (\mr -> contextOf env mr tier (Just place) extra) manifest)
+        pure (ok (contextLines budget page r))
   Note cwd kind agent given about text -> do
     mr <- ExceptT (liftIO (resolveTiersRef given))
     place <- liftIO (placeFor cwd)
     cfg <- config
-    let who = fromMaybe (Config.sValue (Config.cfgAgent cfg)) agent
-    (n, i) <- ExceptT (noteEpisode env mr place NewMemory {newKind = kind, newAgent = who, newEdges = Set.empty, newBody = text, newAboutRefs = Set.fromList about})
+    (n, i) <- ExceptT (noteEpisode env mr place NewMemory {newKind = kind, newAgent = agentOr cfg agent, newEdges = Set.empty, newBody = text, newAboutRefs = Set.fromList about})
     pure (ok ["noted in " <> nameText n <> " " <> Id.render i])
   Disable -> do
     liftIO (Disabled.setDisabled (Store.storeRoot (envStore env)) True)
@@ -890,14 +901,8 @@ runCommand env c = runExceptT $ case c of
   SearchEvalCmd given k -> do
     set <- except (maybe (first (BadName defaultEvalSetRef) (mkName defaultEvalSetRef)) Right given)
     ok . evalLines k <$> ExceptT (evalSearch env set k)
-  Search mode o q -> do
-    r <- ExceptT (searchMemoriesMode env mode o q)
-    held <- either (const Map.empty) heldBy <$> liftIO (listRefValues env)
-    pure (ok (searchLinesWith held r))
-  Neighbours i -> do
-    ns <- ExceptT (neighboursOf env i)
-    ls <- ExceptT (refLinksOf env i)
-    pure (ok (neighbourLines ns <> refLinkLines ls))
+  Search mode o q -> ok <$> ExceptT (searchLines Id.render env mode o q)
+  Neighbours i -> ok <$> ExceptT (neighbourText Id.render env i)
   Compare a b j -> do
     r <- ExceptT (compareMemories env a b)
     pure (if j then Output (BL.toStrict (encode (compareJSON r)) <> "\n") True False else ok (compareLines r))
@@ -908,11 +913,10 @@ runCommand env c = runExceptT $ case c of
     r <- ExceptT (verifyStore env)
     pure (Output (encodeUtf8 (T.unlines (verifyLines r))) (verifyOk r) False)
   CheckStore a -> do
-    fs <- filterFindings (caKinds a) (caSeverity a) <$> ExceptT (checkStore env (caOptions a))
-    refs <- ExceptT (listRefValues env)
+    (fs, refs) <- ExceptT (checkFindings env (caKeepGenerations a) (caOptions a) (caKinds a) (caSeverity a))
     let out
           | caJson a = BL.toStrict (encode (toJSON (map findingJSON fs))) <> "\n"
-          | otherwise = encodeUtf8 (T.unlines (findingLines refs fs))
+          | otherwise = encodeUtf8 (T.unlines (findingLines Id.render refs fs))
     pure (Output out (not (caStrict a && any ((== Problem) . findingSeverity) fs)) False)
   Mcp givenPolicy givenTiers toolSet -> do
     policy <- liftIO (resolvePolicyRef givenPolicy)
@@ -921,9 +925,7 @@ runCommand env c = runExceptT $ case c of
     -- Empty: the server takes the name of the client (MCP.clientAgent),
     -- unless the environment or the config file names an agent.
     cfg <- config
-    let agent = case Config.cfgAgent cfg of
-          Config.Sourced _ Config.Default -> ""
-          s -> Config.sValue s
+    let agent = configuredAgent cfg
     let related
           | Config.sValue (Config.cfgRelated cfg) = Just (Related.Config (Config.sValue (Config.cfgParallel cfg)))
           | otherwise = Nothing
@@ -955,154 +957,105 @@ runCommand env c = runExceptT $ case c of
     expected MustBeNew = MustBeAbsent
     expected (MustBeAt i) = MustBe i
 
--- | The program: parse the arguments, find the store, run the command.
-runReplicaCommand :: FilePath -> ReplicaCommand Id -> IO (Either AkyuuError Output)
-runReplicaCommand root (ReplicaSyncConfigure remote branch json) = syncOutput json $ fmap (fmap (const (object ["configured" .= True]))) (ReplicaSync.configure root remote branch)
-runReplicaCommand root (ReplicaSync preview json) = syncOutput json (ReplicaSync.runSync root preview)
-runReplicaCommand root (ReplicaSyncStatus json) = syncOutput json (ReplicaSync.status root)
-runReplicaCommand root (ReplicaJoin remote branch label json) = syncOutput json (ReplicaSync.joinReplica root remote branch label)
-runReplicaCommand root (ReplicaMigrate source classifications expected preview json) = syncOutput json $ do
-  bytes <- tryWith ReplicaSync.SyncIO (BS.readFile classifications)
-  case bytes of
-    Left err -> pure (Left err)
-    Right contents -> case eitherDecodeStrict' contents of
-      Left _ -> pure (Left (ReplicaSync.SyncInvalid "The classification file must map ref names to topic or log."))
-      Right kinds -> do
-        result <- ReplicaMigration.planMigration source kinds
-        case result of
-          Left err -> pure (Left err)
-          Right plan | preview -> pure (Right (ReplicaMigration.migrationJSON plan))
-          Right plan -> case expected of
-            Nothing -> pure (Left (ReplicaSync.SyncInvalid "Give --expected from replica migrate --dry-run before a copy."))
-            Just token -> ReplicaMigration.copyMigration root plan token
-runReplicaCommand root (ReplicaServe port options) = replicaWebAction root options $ \local settings -> do
-  ExceptT (tryWith Topics.TopicIO (ReplicaWeb.serve local settings port (\actual -> putStrLn ("http://127.0.0.1:" <> show actual <> "/") >> hFlush stdout)))
-  pure (Output BS.empty True False)
-runReplicaCommand root (ReplicaViz options) = replicaWebAction root options $ \local settings -> do
-  bytes <- ExceptT (ReplicaWeb.staticPage local settings)
-  pure (Output bytes True False)
-runReplicaCommand root operation = do
-  result <- runExceptT $ case operation of
-    ReplicaInit label _ -> do
-      _ <- ExceptT (Topics.initialiseLocal root label)
-      pure (object ["status" .= ("ready" :: Text)], "Local checkpoint replica initialised.")
-    _ -> do
-      local <- ExceptT (Topics.openLocal root)
-      case operation of
-        ReplicaRead name _ -> view <$> ExceptT (Topics.readTopic local name)
-        ReplicaCreate name args _ -> new args >>= ExceptT . Topics.createTopic local name >>= pure . view
-        ReplicaReplace name expected args _ -> new args >>= ExceptT . Topics.replaceTopic local name expected >>= pure . view
-        ReplicaResolve name expected (SelectHead choice) _ -> do
-          settings <- replicaSettings defaultReplicaContext
-          view <$> ExceptT (Topics.selectTopicGuarded (ReplicaContext.resolutionGuard settings name) local name expected choice)
-        ReplicaResolve name expected (MergeHeads args) _ -> do
-          settings <- replicaSettings defaultReplicaContext
-          content <- new args
-          view <$> ExceptT (Topics.resolveTopicGuarded (ReplicaContext.resolutionGuard settings name) local name expected content)
-        ReplicaResolve name expected (KeepLog args) _ -> do
-          settings <- replicaSettings defaultReplicaContext
-          content <- new args
-          view <$> ExceptT (Topics.resolveLogGuarded (ReplicaContext.resolutionGuard settings name) local name expected content)
-        ReplicaConflicts _ -> context <$> ExceptT (Topics.conflicts local)
-        ReplicaContext names _ -> context <$> ExceptT (Topics.contextTopics local names)
-        ReplicaConfiguredContext args _ -> do
-          settings <- replicaSettings args
-          report <- ExceptT (ReplicaContext.configuredContext local settings)
-          pure (ReplicaContext.reportJSON report, ReplicaContext.renderReport report)
-        ReplicaSearch text limit _ -> do
-          report <- ExceptT (ReplicaSearch.searchTopics local text limit)
-          pure (ReplicaSearch.searchJSON report, ReplicaSearch.renderSearch report)
-        ReplicaLog name limit _ -> do
-          report <- ExceptT (ReplicaLogs.readLog local name limit)
-          pure (ReplicaLogs.logJSON report, ReplicaLogs.renderLog report)
-        ReplicaAppend name expected args _ -> new args >>= ExceptT . ReplicaLogs.appendLog local name expected >>= pure . view
-        ReplicaLevels name _ -> do
-          report <- ExceptT (ReplicaLogs.readLevels local name)
-          pure (ReplicaLogs.levelsJSON report, Id.render (ReplicaLogs.levelsToken report))
-        ReplicaSummarise name expected level sources args _ -> new args >>= ExceptT . ReplicaLogs.summarise local name expected level sources >>= pure . view
-        ReplicaResolution name keep _ -> do
-          levels <- ExceptT (ReplicaLogs.readLevels local name)
-          items <- either (throwE . Topics.InvalidInput) pure (ReplicaLogs.resolution keep levels)
-          pure (object ["version" .= Id.render (ReplicaLogs.levelsToken levels), "view" .= ReplicaLogs.itemsJSON items], T.unlines (map (memBody . ReplicaLogs.itemMemory) items))
-        ReplicaTodo name size keep _ -> do
-          levels <- ExceptT (ReplicaLogs.readLevels local name)
-          runs <- either (throwE . Topics.InvalidInput) pure (ReplicaLogs.todo size keep levels)
-          let payload = object ["version" .= Id.render (ReplicaLogs.levelsToken levels), "runs" .= [object ["level" .= level, "sources" .= map Id.render sources] | (level, sources) <- runs]]
-          pure (payload, decodeUtf8 (BL.toStrict (encode payload)))
-        ReplicaUnfold digest _ -> do
-          entries <- ExceptT (ReplicaLogs.unfold local digest)
-          pure (ReplicaLogs.entriesJSON entries, T.unlines (map (memBody . snd) entries))
-        ReplicaArchive _ -> do
-          repo <- repository
-          snapshot <- ExceptT (Topics.captureSnapshot local)
-          CheckpointId digest <- store (ReplicaRepository.archiveSnapshot repo snapshot)
-          pure (object ["archived_checkpoint" .= Id.render digest], "Local archive saved: " <> Id.render digest)
-        ReplicaVerify _ -> do
-          repo <- repository
-          snapshot <- store (ReplicaRepository.verifyRepository repo)
-          let CheckpointId digest = ReplicaRepository.snapshotId snapshot
-              checkpoint = ReplicaRepository.snapshotCheckpoint snapshot
-              eventCount = Set.size (checkpointEvents checkpoint)
-              payloadCount = Set.size (checkpointObjects checkpoint)
-          pure
-            ( object ["checkpoint" .= Id.render digest, "events" .= eventCount, "payloads" .= payloadCount],
-              "Replica verified: " <> T.pack (show eventCount) <> " events, " <> T.pack (show payloadCount) <> " payloads, checkpoint " <> Id.render digest <> "."
-            )
-        ReplicaGC depth expected dry _ -> do
-          repo <- repository
-          report <-
-            if dry
-              then store (ReplicaRepository.planCollection repo depth)
-              else case expected of
-                Nothing -> throwE (Topics.InvalidInput "Give --expected from replica gc --dry-run before collection.")
-                Just digest -> store (ReplicaRepository.collect repo (CheckpointId digest) depth)
-          let CheckpointId checkpoint = ReplicaRepository.collectionCheckpoint report
-              ids = map Id.render . Set.toAscList
-              payload = object ["checkpoint" .= Id.render checkpoint, "retained" .= ids (ReplicaRepository.collectionRetained report), "candidates" .= ids (ReplicaRepository.collectionCandidates report), "evicted" .= ids (ReplicaRepository.collectionEvicted report)]
-          pure (payload, decodeUtf8 (BL.toStrict (encode payload)))
-        ReplicaPinState digest _ -> resource (ReplicaResources.readResource local (PinResource digest))
-        ReplicaPin digest expected pin _ -> resource (ReplicaResources.writeResource local expected (if pin then SetPin digest else ClearPin digest))
-        ReplicaReviewState a b _ -> resource (ReplicaResources.readResource local (ReviewResource a b))
-        ReplicaReview a b expected author reason _ -> resource (ReplicaResources.writeResource local expected (SetReview a b (ReviewValue author reason)))
-        ReplicaUnreview a b expected _ -> resource (ReplicaResources.writeResource local expected (ClearReview a b))
-  pure $ case result of
-    Right (payload, text) -> Right (output True payload text)
-    Left err | json -> Right (output False (Topics.errorJSON err) (Topics.describeError err))
-    Left err -> Left (BadInput (Topics.describeError err <> details err))
+-- | Run one replica command on the checkpoint repository at the root.
+-- 'True' prints JSON, also for an operation that fails; @serve@ and @viz@
+-- ignore it. The commands that the MCP server shares go through
+-- 'Api.run', so both front ends give the same JSON.
+runReplicaCommand :: FilePath -> Bool -> ReplicaCommand Id -> IO (Either AkyuuError Output)
+runReplicaCommand root json operation = case operation of
+  ReplicaSyncConfigure remote branch -> syncOutput json $ fmap (fmap (const (object ["configured" .= True]))) (ReplicaSync.configure root remote branch)
+  ReplicaSync preview -> syncOutput json (ReplicaSync.runSync root preview)
+  ReplicaSyncStatus -> syncOutput json (ReplicaSync.status root)
+  ReplicaJoin remote branch label -> syncOutput json (ReplicaSync.joinReplica root remote branch label)
+  ReplicaMigrate source classifications expected preview -> syncOutput json $ do
+    bytes <- tryWith ReplicaSync.SyncIO (BS.readFile classifications)
+    case bytes of
+      Left err -> pure (Left err)
+      Right contents -> case eitherDecodeStrict' contents of
+        Left _ -> pure (Left (ReplicaSync.SyncInvalid "The classification file must map ref names to topic or log."))
+        Right kinds -> do
+          result <- ReplicaMigration.planMigration source kinds
+          case result of
+            Left err -> pure (Left err)
+            Right plan | preview -> pure (Right (ReplicaMigration.migrationJSON plan))
+            Right plan -> case expected of
+              Nothing -> pure (Left (ReplicaSync.SyncInvalid "Give --expected from replica migrate --dry-run before a copy."))
+              Just token -> ReplicaMigration.copyMigration root plan token
+  ReplicaServe port options -> replicaWebAction root options $ \local settings -> do
+    ExceptT (tryWith Topics.TopicIO (ReplicaWeb.serve local settings port (\actual -> putStrLn ("http://127.0.0.1:" <> show actual <> "/") >> hFlush stdout)))
+    pure (Output BS.empty True False)
+  ReplicaViz options -> replicaWebAction root options $ \local settings -> do
+    bytes <- ExceptT (ReplicaWeb.staticPage local settings)
+    pure (Output bytes True False)
+  ReplicaInit label -> topic $ do
+    _ <- ExceptT (Topics.initialiseLocal root label)
+    pure (object ["status" .= ("ready" :: Text)], "Local checkpoint replica initialised.")
+  ReplicaArchive -> withLocal $ \local -> do
+    repo <- repository
+    snapshot <- ExceptT (Topics.captureSnapshot local)
+    digest <- store (ReplicaRepository.archiveSnapshot repo snapshot)
+    pure (object ["archived_checkpoint" .= checkpointText digest], "Local archive saved: " <> checkpointText digest)
+  ReplicaVerify -> withLocal $ \_ -> do
+    repo <- repository
+    snapshot <- store (ReplicaRepository.verifyRepository repo)
+    let digest = checkpointText (ReplicaRepository.snapshotId snapshot)
+        checkpoint = ReplicaRepository.snapshotCheckpoint snapshot
+        eventCount = Set.size (checkpointEvents checkpoint)
+        payloadCount = Set.size (checkpointObjects checkpoint)
+    pure
+      ( object ["checkpoint" .= digest, "events" .= eventCount, "payloads" .= payloadCount],
+        "Replica verified: " <> T.pack (show eventCount) <> " events, " <> T.pack (show payloadCount) <> " payloads, checkpoint " <> digest <> "."
+      )
+  ReplicaGC depth expected dry -> withLocal $ \_ -> do
+    repo <- repository
+    report <-
+      if dry
+        then store (ReplicaRepository.planCollection repo depth)
+        else case expected of
+          Nothing -> throwE (Topics.InvalidInput "Give --expected from replica gc --dry-run before collection.")
+          Just digest -> store (ReplicaRepository.collect repo (CheckpointId digest) depth)
+    let ids = map Id.render . Set.toAscList
+        payload = object ["checkpoint" .= checkpointText (ReplicaRepository.collectionCheckpoint report), "retained" .= ids (ReplicaRepository.collectionRetained report), "candidates" .= ids (ReplicaRepository.collectionCandidates report), "evicted" .= ids (ReplicaRepository.collectionEvicted report)]
+    pure (payload, decodeUtf8 (BL.toStrict (encode payload)))
+  ReplicaRead name -> call (pure (Api.TopicRead name))
+  ReplicaCreate name args -> call (Api.TopicCreate name <$> new args)
+  ReplicaReplace name expected args -> call (Api.TopicReplace name expected <$> new args)
+  ReplicaResolve name expected (SelectHead choice) -> call (pure (Api.TopicResolve name expected (Left choice)))
+  ReplicaResolve name expected (MergeHeads args) -> call (Api.TopicResolve name expected . Right <$> new args)
+  ReplicaResolve name expected (KeepLog args) -> call (Api.TopicResolveLog name expected <$> new args)
+  ReplicaConflicts -> call (pure Api.TopicConflicts)
+  ReplicaContext names -> call (pure (Api.TopicContext names))
+  ReplicaConfiguredContext args@(ReplicaContextArgs _ _ _ _ extras pages) -> callWith args (pure (Api.ConfiguredContext Nothing Nothing extras pages))
+  ReplicaSearch text limit -> call (pure (Api.TopicSearch text limit))
+  ReplicaLog name limit -> call (pure (Api.LogRead name limit))
+  ReplicaAppend name expected args -> call (Api.LogAppend name expected <$> new args)
+  ReplicaLevels name -> call (pure (Api.LogLevels name))
+  ReplicaSummarise name expected level sources args -> call (Api.LogSummarise name expected level sources <$> new args)
+  ReplicaResolution name keep -> call (pure (Api.LogResolution name keep))
+  ReplicaTodo name size keep -> call (pure (Api.LogTodo name size keep))
+  ReplicaUnfold digest -> call (pure (Api.LogUnfold digest))
+  ReplicaPinState digest -> call (pure (Api.ResourceRead (PinResource digest)))
+  ReplicaPin digest expected pin -> call (pure (Api.ResourceWrite expected (if pin then SetPin digest else ClearPin digest)))
+  ReplicaReviewState a b -> call (pure (Api.ResourceRead (ReviewResource a b)))
+  ReplicaReview a b expected author reason -> call (pure (Api.ResourceWrite expected (SetReview a b (ReviewValue author reason))))
+  ReplicaUnreview a b expected -> call (pure (Api.ResourceWrite expected (ClearReview a b)))
   where
-    json = case operation of
-      ReplicaInit _ flag -> flag
-      ReplicaRead _ flag -> flag
-      ReplicaCreate _ _ flag -> flag
-      ReplicaReplace _ _ _ flag -> flag
-      ReplicaResolve _ _ _ flag -> flag
-      ReplicaConflicts flag -> flag
-      ReplicaContext _ flag -> flag
-      ReplicaConfiguredContext _ flag -> flag
-      ReplicaSearch _ _ flag -> flag
-      ReplicaLog _ _ flag -> flag
-      ReplicaAppend _ _ _ flag -> flag
-      ReplicaLevels _ flag -> flag
-      ReplicaSummarise _ _ _ _ _ flag -> flag
-      ReplicaResolution _ _ flag -> flag
-      ReplicaTodo _ _ _ flag -> flag
-      ReplicaUnfold _ flag -> flag
-      ReplicaArchive flag -> flag
-      ReplicaVerify flag -> flag
-      ReplicaGC _ _ _ flag -> flag
-      ReplicaPinState _ flag -> flag
-      ReplicaPin _ _ _ flag -> flag
-      ReplicaReviewState _ _ flag -> flag
-      ReplicaReview _ _ _ _ _ flag -> flag
-      ReplicaUnreview _ _ _ flag -> flag
+    topic action = do
+      result <- runExceptT action
+      pure $ case result of
+        Right (payload, text) -> Right (output True payload text)
+        Left err | json -> Right (output False (Topics.errorJSON err) (Topics.describeError err))
+        Left err -> Left (BadInput (Topics.describeError err <> details err))
+    withLocal action = topic (ExceptT (Topics.openLocal root) >>= action)
+    -- A shared operation. Only a resolution and the configured context read
+    -- the settings.
+    call = callWith defaultReplicaContext
+    callWith args make = withLocal $ \local -> do
+      request <- make
+      ExceptT (Api.run (runExceptT (replicaSettings args)) local request)
     store = ExceptT . fmap (first Topics.StorageError)
     repository = store (ReplicaRepository.openRepository root)
-    resource action = do
-      payload <- ExceptT action
-      pure (payload, decodeUtf8 (BL.toStrict (encode payload)))
     new args = ExceptT (first (Topics.InvalidInput . describe) <$> runExceptT (newMemory args))
-    view report = (Topics.viewJSON report, Topics.renderView report)
-    context report@(Topics.TopicContext _ views) = (Topics.contextJSON report, T.concat (map Topics.renderView views))
     output success payload text = Output (if json then BL.toStrict (encode payload) <> "\n" else encodeUtf8 (withTextNewline text)) success False
     withTextNewline text = if T.isSuffixOf "\n" text then text else text <> "\n"
     details err = case err of
@@ -1112,7 +1065,7 @@ runReplicaCommand root operation = do
       _ -> ""
 
 defaultReplicaContext :: ReplicaContextArgs
-defaultReplicaContext = ReplicaContextArgs Nothing Nothing "always" Nothing [] ReplicaLogs.defaultPageOptions
+defaultReplicaContext = ReplicaContextArgs Nothing Nothing defaultTier Nothing [] ReplicaLogs.defaultPageOptions
 
 syncOutput :: Bool -> IO (Either ReplicaSync.SyncError Value) -> IO (Either AkyuuError Output)
 syncOutput json action = do
@@ -1175,19 +1128,15 @@ main = do
         Left e -> failWith 2 e
         Right root -> do
           r <- case cliCommand cli of
-            Replica operation -> case traverse fullId operation of
+            Replica json operation -> case traverse fullId operation of
               Left err -> pure (Left err)
-              Right resolved -> runReplicaCommand root resolved
+              Right resolved -> runReplicaCommand root json resolved
             Mcp givenPolicy givenTiers MCP.Replicated -> runExceptT $ do
               policy <- ExceptT (resolvePolicyRef givenPolicy)
               tiers <- ExceptT (resolveTiersRef givenTiers)
               local <- ExceptT (first (BadInput . Topics.describeError) <$> Topics.openLocal root)
               place <- liftIO (placeFor Nothing)
-              let configured = case rc of
-                    Right cfg -> case Config.cfgAgent cfg of
-                      Config.Sourced _ Config.Default -> ""
-                      setting -> Config.sValue setting
-                    Left _ -> ""
+              let configured = either (const "") configuredAgent rc
               liftIO (MCP.serveReplica (MCP.defaultMcpConfig {MCP.mcpAgent = configured, MCP.mcpPolicyRef = nameText policy, MCP.mcpTiersRef = nameText tiers, MCP.mcpPlace = Just place, MCP.mcpToolSet = MCP.Replicated, MCP.mcpRoot = Just root}) local)
               pure (Output BS.empty True False)
             -- seed makes the store, so it runs before withEnv.
@@ -1234,7 +1183,10 @@ data CheckArgs = CheckArgs
     -- | Show only this severity or a more serious one.
     caSeverity :: Maybe Severity,
     caStrict :: Bool,
-    caJson :: Bool
+    caJson :: Bool,
+    -- | The roots keep this many older values of each ref, as with
+    -- @akyuu gc --keep-generations@.
+    caKeepGenerations :: Int
   }
   deriving (Eq, Show)
 
@@ -1255,6 +1207,18 @@ unitDouble :: ReadM Double
 unitDouble = do
   x <- auto
   if x >= 0 && x <= 1 then pure x else readerError "the number must be from 0 to 1"
+
+-- | The agent that the environment or the config file names, or empty when
+-- the setting is the default: then the MCP server takes the name of the
+-- client ('MCP.clientAgent').
+configuredAgent :: Config.Config -> Text
+configuredAgent cfg = case Config.cfgAgent cfg of
+  Config.Sourced _ Config.Default -> ""
+  s -> Config.sValue s
+
+-- | The agent that was given, or else the agent of the config.
+agentOr :: Config.Config -> Maybe Text -> Text
+agentOr cfg = fromMaybe (Config.sValue (Config.cfgAgent cfg))
 
 -- | Where the command runs: the home directory, and the directory that was
 -- given or else the current one.

@@ -14,12 +14,10 @@
 -- The GC views use 'webPolicy', the policy of @akyuu gc@, and no temporary
 -- roots.
 module Akyuu.Web.Read
-  ( webPolicy,
-    readGraphData,
+  ( readGraphData,
     readStats,
     readGraph,
     readMemory,
-    readRefEntries,
     readRefs,
     readPages,
     readSearch,
@@ -35,7 +33,7 @@ where
 import Akyuu.Cache (Summary (Summary, sumId))
 import Akyuu.Cache qualified as Cache
 import Akyuu.Check (defaultCheckOptions)
-import Akyuu.Error (AkyuuError (BadInput, CacheFailed, GCFailed, RefFailed, StoreFailed), describe)
+import Akyuu.Error (AkyuuError (BadInput, RefFailed, StoreFailed), cache, describe, gc, refs, store)
 import Akyuu.GC (Observed (Observed), Policy (keepGenerations), defaultPolicy)
 import Akyuu.GC qualified as GC
 import Akyuu.Graph (EdgeType (Supersedes), Graph)
@@ -46,7 +44,7 @@ import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memKin
 import Akyuu.Ops (Env (envCache, envRefs, envStore), IdSpec, checkStore, getMemory, listRefValues, meaningFor, missing, readRef, resolveId, resolveTiersRef, searchTuning, verifyStore)
 import Akyuu.Query (SearchOptions)
 import Akyuu.Query qualified as Query
-import Akyuu.Refs (Name, RefError, nameText)
+import Akyuu.Refs (Name, nameText)
 import Akyuu.Refs qualified as Refs
 import Akyuu.Render (findingJSON)
 import Akyuu.Store (StoreError (NotFound))
@@ -56,7 +54,7 @@ import Akyuu.Web.Model (GraphData (GraphData, gdAboutRefs, gdCached, gdGraph, gd
 import Control.Exception (IOException, displayException, try, tryJust)
 import Control.Monad (forM, guard)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT, throwE, withExceptT)
+import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT, throwE)
 import Data.Aeson (Value, object, (.=))
 import Data.Aeson.Key qualified as K
 import Data.Bifunctor (first)
@@ -76,18 +74,6 @@ import System.IO.Error (isDoesNotExistError)
 -- | The policy of the GC views: 'defaultPolicy', as @akyuu gc@ uses.
 webPolicy :: Policy
 webPolicy = defaultPolicy
-
-store :: IO (Either StoreError a) -> ExceptT AkyuuError IO a
-store = withExceptT StoreFailed . ExceptT
-
-cache :: IO (Either Cache.CacheError a) -> ExceptT AkyuuError IO a
-cache = withExceptT CacheFailed . ExceptT
-
-gc :: IO (Either GC.GCError a) -> ExceptT AkyuuError IO a
-gc = withExceptT GCFailed . ExceptT
-
-refs :: IO (Either RefError a) -> ExceptT AkyuuError IO a
-refs = withExceptT RefFailed . ExceptT
 
 -- | Run an action on a path that may not exist. A missing path gives the
 -- default value.

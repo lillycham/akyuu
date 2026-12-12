@@ -12,6 +12,7 @@ module Akyuu.Graph
     EdgeType (..),
     Edge (..),
     Graph,
+    retains,
 
     -- * Construction
     singleton,
@@ -63,6 +64,22 @@ data Edge = Edge
     target :: Id
   }
   deriving (Eq, Ord, Show)
+
+-- | Does an edge of this kind keep its target alive?
+--
+-- If a live memory has an edge of this kind, and the result is 'True', then
+-- the target of the edge is live too. The garbage collector ("Akyuu.GC") and
+-- the replica retention ("Akyuu.Sync.Retention") use it.
+--
+-- Only 'Supersedes' does not retain. The function names each kind, with no
+-- catch-all case, so a new kind of edge gives a warning here and someone must
+-- decide.
+retains :: EdgeType -> Bool
+retains Supersedes = False
+retains About = True
+retains DerivedFrom = True
+retains Refines = True
+retains Follows = True
 
 -- | The relation graph.
 --

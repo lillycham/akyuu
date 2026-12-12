@@ -3,6 +3,7 @@
 module Akyuu.Sync.Checkpoint
   ( Checkpoint,
     CheckpointId (..),
+    checkpointText,
     checkpointStore,
     checkpointEvents,
     checkpointObjects,
@@ -34,6 +35,10 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 
 newtype CheckpointId = CheckpointId Id deriving (Eq, Ord, Show)
+
+-- | The id of a checkpoint as text: the id of its manifest.
+checkpointText :: CheckpointId -> Text
+checkpointText (CheckpointId digest) = Id.render digest
 
 -- | A validated manifest. The fields are positional and the getters below are
 -- plain functions, so no record update can change one. The last two fields

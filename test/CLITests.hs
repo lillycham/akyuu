@@ -2,11 +2,11 @@
 
 module CLITests (cliTests) where
 
-import Akyuu.CLI (BodySource (BodyFile, BodyStdin, BodyText), Check (MustBeAt, MustBeNew, NoCheck), CheckArgs (CheckArgs, caJson, caKinds, caOptions, caSeverity, caStrict), Cli (Cli, cliCommand, cliProfile), Command (Add, AddRef, Append, CheckStore, Compare, Context, GC, Get, Log, Mcp, Neighbours, Note, Pin, Pins, RefGet, RefList, RefSet, Reindex, Review, Reviews, Search, Serve, Summarise, Supersede, Unfold, Unpin, Unreview, Verify, Viz), GetTarget (ById, ByRef), MemoryArgs (MemoryArgs), Output (outBytes, outEndLine, outOk), parseCli, resolveCommand, runCommand, terminalBytes, withNewline)
+import Akyuu.CLI (BodySource (BodyFile, BodyStdin, BodyText), Check (MustBeAt, MustBeNew, NoCheck), CheckArgs (CheckArgs, caJson, caKeepGenerations, caKinds, caOptions, caSeverity, caStrict), Cli (Cli, cliCommand, cliProfile), Command (Add, AddRef, Append, CheckStore, Compare, Context, GC, Get, Log, Mcp, Neighbours, Note, Pin, Pins, RefGet, RefList, RefSet, Reindex, Review, Reviews, Search, Serve, Summarise, Supersede, Unfold, Unpin, Unreview, Verify, Viz), GetTarget (ById, ByRef), MemoryArgs (MemoryArgs), Output (outBytes, outEndLine, outOk), parseCli, resolveCommand, runCommand, terminalBytes, withNewline)
 import Akyuu.Check (FindingKind (Fork), Severity (Problem), defaultCheckOptions)
 import Akyuu.Check qualified as Check
 import Akyuu.Error (AkyuuError (NoSuchPrefix, StoreFailed))
-import Akyuu.GC (Policy (Policy, gracePeriod), defaultPolicy)
+import Akyuu.GC (Policy (Policy, gracePeriod, keepGenerations), defaultPolicy)
 import Akyuu.Graph (EdgeType (About, DerivedFrom, Refines))
 import Akyuu.Id (render)
 import Akyuu.Levels (LogView (Plain, Resolution, Todo), defaultKeep)
@@ -212,7 +212,8 @@ parseCases =
                 caKinds = [Fork],
                 caSeverity = Just Problem,
                 caStrict = True,
-                caJson = True
+                caJson = True,
+                caKeepGenerations = keepGenerations defaultPolicy
               },
       testCase "check refuses a threshold above 1" $ do
         _ <- fails ["check", "--near-threshold", "2"]
@@ -383,6 +384,27 @@ runCases =
           none <- run env ["check", "--strict", "--severity", "problem", "--kind", "hub"]
           outOk none @?= True
           T.lines (decodeUtf8 (outBytes none)) @?= ["No findings."],
+      testCase "check --keep-generations uses the roots of gc --keep-generations" $
+        withOpsEnv $ \_ env -> do
+          let add body = do
+                o <- run env ["add", "--kind", "fact", "--agent", "claude", "--body", body]
+                pure (T.strip (decodeUtf8 (outBytes o)))
+          old <- add "the first value of the ref"
+          new <- add "an unrelated second value"
+          _ <- run env ["ref", "set", "me/x", T.unpack old, "--new"]
+          _ <- run env ["ref", "set", "me/x", T.unpack new, "--expect", T.unpack old]
+          -- The old value is a head that only an older generation of the ref
+          -- keeps: the default keeps it, and no generations do not.
+          kept <- run env ["check", "--kind", "unreferenced"]
+          T.isInfixOf old (decodeUtf8 (outBytes kept)) @?= False
+          none <- run env ["check", "--kind", "unreferenced", "--keep-generations", "0"]
+          T.isInfixOf old (decodeUtf8 (outBytes none)) @?= True
+          T.isInfixOf new (decodeUtf8 (outBytes none)) @?= False
+          one <- run env ["check", "--kind", "unreferenced", "--keep-generations", "1"]
+          T.isInfixOf old (decodeUtf8 (outBytes one)) @?= False,
+      testCase "check refuses a negative --keep-generations" $ do
+        _ <- fails ["check", "--keep-generations", "-1"]
+        pure (),
       testCase "compare shows the sentence that only one memory has, and the drop guard" $
         withOpsEnv $ \_ env -> do
           let add body = do

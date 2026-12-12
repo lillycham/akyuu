@@ -5,7 +5,10 @@
 -- a list of lines with no line feeds. This module is pure.
 --
 -- An 'Id' always starts its line, or follows a fixed word, so a script can
--- cut it out.
+-- cut it out. A list for an agent can show each id cut to 12 hex digits: the
+-- renderers of lists take the function that writes an id ('render' or
+-- 'shortId'), and use it only where an id goes. The text of a memory is never
+-- changed, so a hash in a body stays whole.
 module Akyuu.Render
   ( memoryText,
     idLine,
@@ -21,7 +24,7 @@ module Akyuu.Render
     evalLines,
     heldBy,
     refListLinesWith,
-    shortIds,
+    shortId,
     snippetText,
     neighbourLines,
     refLinkLines,
@@ -37,8 +40,6 @@ module Akyuu.Render
     tierPage,
     logLines,
     episodeLines,
-    todoLines,
-    resolutionLines,
     viewLines,
     verifyLines,
     sourceShowLines,
@@ -46,7 +47,6 @@ module Akyuu.Render
     hashVerdictText,
     hashVerdictOk,
     edgeName,
-    dirName,
   )
 where
 
@@ -111,9 +111,10 @@ refLines withHistory r =
 -- | A search result. One line for each hit: the 'Id', two spaces, and the
 -- snippet on one line. A hit that a ref holds gets @  held by NAME, NAME@
 -- (see 'heldBy'), and a hit that a newer memory replaces gets
--- @  superseded by ID@. Then the context, if there is one.
-searchLinesWith :: Map Id [Name] -> SearchResult -> [Text]
-searchLinesWith held r = concatMap matchLines (matches r) <> contextLines <> map correctionLine (corrections r)
+-- @  superseded by ID@. Then the context, if there is one. The first
+-- argument writes each id.
+searchLinesWith :: (Id -> Text) -> Map Id [Name] -> SearchResult -> [Text]
+searchLinesWith fmt held r = concatMap matchLines (matches r) <> contextLines <> map correctionLine (corrections r)
   where
     correctionLine (PrefixOf w) = "note: no whole word " <> quoted w <> ", so it was searched as the start of a word."
     correctionLine (SpelledAs w ts) = "note: no word " <> quoted w <> ", so it was searched as " <> T.intercalate " or " (map quoted ts) <> "."
@@ -121,12 +122,12 @@ searchLinesWith held r = concatMap matchLines (matches r) <> contextLines <> map
     correctionLine (MeaningUnavailable why) = "note: the search by meaning did not run, so this is a text search only. " <> why
     quoted t = "'" <> t <> "'"
     matchLines m =
-      (render (matchId m) <> "  " <> oneLine (snippetText (matchSnippet m)))
+      (fmt (matchId m) <> "  " <> oneLine (snippetText (matchSnippet m)))
         : ["  held by " <> T.intercalate ", " (map nameText ns) | Just ns <- [Map.lookup (matchId m) held]]
-          <> ["  superseded by " <> render i | i <- Set.toAscList (matchSupersededBy m)]
+          <> ["  superseded by " <> fmt i | i <- Set.toAscList (matchSupersededBy m)]
     contextLines
       | Set.null (context r) = []
-      | otherwise = "context:" : map render (Set.toAscList (context r))
+      | otherwise = "context:" : map fmt (Set.toAscList (context r))
     oneLine = T.unwords . T.words
 
 -- | A snippet as text for a person: each match is in square brackets, for
@@ -147,19 +148,21 @@ snippetText = T.concatMap f
       | otherwise = T.singleton c
 
 -- | The edges of a memory, one on each line: the direction, the kind and
--- the other 'Id', for example @out about sha256-…@.
-neighbourLines :: [Neighbour] -> [Text]
-neighbourLines = map line
+-- the other 'Id', for example @out about sha256-…@. The first argument
+-- writes each id.
+neighbourLines :: (Id -> Text) -> [Neighbour] -> [Text]
+neighbourLines fmt = map line
   where
-    line n = T.unwords [dirName (neighbourDir n), edgeName (neighbourKind n), render (neighbourId n)]
+    line n = T.unwords [dirName (neighbourDir n), edgeName (neighbourKind n), fmt (neighbourId n)]
 
 -- | The about-ref links of a memory, one line each: @out about-ref NAME ID@
 -- (the memory that the ref names now, or @(no such ref)@), or
--- @in about-ref NAME ID@ (the memory with the link).
-refLinkLines :: [RefLink] -> [Text]
-refLinkLines = map line
+-- @in about-ref NAME ID@ (the memory with the link). The first argument
+-- writes each id.
+refLinkLines :: (Id -> Text) -> [RefLink] -> [Text]
+refLinkLines fmt = map line
   where
-    line l = T.unwords [dirName (linkDir l), "about-ref", nameText (linkRef l), maybe "(no such ref)" render (linkId l)]
+    line l = T.unwords [dirName (linkDir l), "about-ref", nameText (linkRef l), maybe "(no such ref)" fmt (linkId l)]
 
 -- | The plan of a dry run: the 'Id' values that a run would move to trash,
 -- then a count.
@@ -389,26 +392,23 @@ heldBy :: [(Name, Id)] -> Map Id [Name]
 heldBy rs = Map.fromListWith (flip (<>)) [(i, [n]) | (n, i) <- rs]
 
 -- | Like 'refListLines', with the first line of each memory at the end of
--- its line. A memory that is not in the map has no such part.
-refListLinesWith :: Map Id Text -> [(Name, Id)] -> [Text]
-refListLinesWith firsts = map line
+-- its line. A memory that is not in the map has no such part. The first
+-- argument writes each id.
+refListLinesWith :: (Id -> Text) -> Map Id Text -> [(Name, Id)] -> [Text]
+refListLinesWith fmt firsts = map line
   where
-    line (n, i) = T.intercalate "  " ([nameText n, render i] <> maybe [] pure (Map.lookup i firsts))
+    line (n, i) = T.intercalate "  " ([nameText n, fmt i] <> maybe [] pure (Map.lookup i firsts))
 
--- | Cut each whole id in a text to its first 12 hex digits. The result is
--- for an agent that reads a list: a prefix of 8 digits or more names the
--- memory again (see the tool descriptions). Text that is not a whole id
--- stays as it is.
-shortIds :: Text -> Text
-shortIds t = case T.breakOn "sha256-" t of
-  (before, rest)
-    | T.null rest -> before
-    | otherwise ->
-        let (pre, afterPre) = T.splitAt 7 rest
-            (digits, tail') = T.span isHex afterPre
-         in before <> pre <> (if T.length digits == 64 then T.take 12 digits else digits) <> shortIds tail'
-  where
-    isHex c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+-- | An id cut to its first 12 hex digits, for an agent that reads a list: a
+-- prefix of 8 digits or more names the memory again (see the tool
+-- descriptions).
+shortId :: Id -> Text
+shortId = T.take (T.length "sha256-" + 12) . render
+
+-- | The text with each whole form of these ids written by the function. Only
+-- these ids change: another hash in the text stays as it is.
+withIds :: (Id -> Text) -> [Id] -> Text -> Text
+withIds fmt is t = foldr (\i -> T.replace (render i) (fmt i)) t is
 
 -- | The answer of @pin@: the word @pinned@ and the 'Id'.
 pinLines :: Id -> [Text]
@@ -426,16 +426,17 @@ pinListLines = map render
 
 -- | The findings of @check@. Each one is a line with the severity, the kind
 -- and the reason, then one line for each memory. A memory that a ref names
--- shows the ref in brackets. An empty list gives one line that says so.
-findingLines :: [(Name, Id)] -> [Finding] -> [Text]
-findingLines _ [] = ["No findings."]
-findingLines refs fs = concatMap one fs
+-- shows the ref in brackets. An empty list gives one line that says so. The
+-- first argument writes each id, also the ids of a finding in its reason.
+findingLines :: (Id -> Text) -> [(Name, Id)] -> [Finding] -> [Text]
+findingLines _ _ [] = ["No findings."]
+findingLines fmt refs fs = concatMap one fs
   where
     names :: Map Id [Text]
     names = Map.fromListWith (flip (<>)) [(i, [nameText n]) | (n, i) <- refs]
-    label i = render i <> maybe "" (\ns -> " (" <> T.intercalate ", " ns <> ")") (Map.lookup i names)
+    label i = fmt i <> maybe "" (\ns -> " (" <> T.intercalate ", " ns <> ")") (Map.lookup i names)
     one f =
-      ("[" <> severityName (findingSeverity f) <> "] " <> kindName (findingKind f) <> ": " <> findingWhy f)
+      ("[" <> severityName (findingSeverity f) <> "] " <> kindName (findingKind f) <> ": " <> withIds fmt (findingIds f <> findingRelated f) (findingWhy f))
         : ["  " <> label i | i <- findingIds f]
           <> ["  read: " <> label i | i <- findingRelated f]
 
@@ -584,20 +585,25 @@ contextBrief a = contextEntry a
 -- | The episodes of a log, newest first. Each one is a line with the id, the
 -- time, the agent, the kind and the first line of the body. With @full@, the
 -- body follows, indented. A last line @more: ID@ says that the log goes on
--- from that episode.
-logLines :: Bool -> Walk -> [Text]
-logLines full (Walk es end) = concatMap (episodeLines full) es <> ending
+-- from that episode. The first argument writes each id; the bodies and the
+-- first lines stay as they are.
+logLines :: (Id -> Text) -> Bool -> Walk -> [Text]
+logLines fmt full (Walk es end) = concatMap (episodeLinesWith fmt full) es <> ending
   where
     ending = case end of
       Complete -> []
-      Limited i -> ["more: " <> render i]
-      Interrupted i e -> ["interrupted: " <> describe (Error.LogInterrupted i e)]
+      Limited i -> ["more: " <> fmt i]
+      Interrupted i e -> ["interrupted: " <> withIds fmt [i] (describe (Error.LogInterrupted i e))]
 
 -- | One memory of a log: a line with its id, time, agent, kind and first line,
 -- and with 'True' its body too, indented by two spaces.
 episodeLines :: Bool -> (Id, Memory) -> [Text]
-episodeLines full (i, m) =
-  T.intercalate "  " [render i, stamp (memCreated m), memAgent m, memKind m, firstLine (memBody m)]
+episodeLines = episodeLinesWith render
+
+-- | 'episodeLines' with the function that writes the id.
+episodeLinesWith :: (Id -> Text) -> Bool -> (Id, Memory) -> [Text]
+episodeLinesWith fmt full (i, m) =
+  T.intercalate "  " [fmt i, stamp (memCreated m), memAgent m, memKind m, firstLine (memBody m)]
     : ["  " <> l | full, l <- T.lines (memBody m)]
   where
     firstLine b = case filter (not . T.null) (map T.strip (T.lines b)) of

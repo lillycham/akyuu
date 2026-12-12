@@ -16,7 +16,7 @@ import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memBody))
 import Akyuu.Refs (Name, nameText)
-import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId))
+import Akyuu.Sync.Checkpoint (CheckpointId, checkpointText)
 import Akyuu.Sync.Logs (LogPage, LogPageOptions (pageToken), pageJSON, pageUnchecked, pagesToken, renderPage, validatePageOptions, validatePageRange)
 import Akyuu.Sync.Repository (Snapshot, snapshotId, snapshotState)
 import Akyuu.Sync.State (version)
@@ -154,7 +154,7 @@ resolutionGuard options target snapshot
 reportJSON :: ContextReport -> Value
 reportJSON report =
   object
-    [ "checkpoint" .= let CheckpointId digest = contextCheckpoint report in Id.render digest,
+    [ "checkpoint" .= checkpointText (contextCheckpoint report),
       "tier" .= contextTier report,
       "ready" .= contextReady report,
       "maintenance_ready" .= maintenanceReady report,
@@ -169,6 +169,6 @@ reportJSON report =
 renderReport :: ContextReport -> Text
 renderReport report =
   T.unlines
-    (["context: " <> contextTier report, "checkpoint: " <> let CheckpointId digest = contextCheckpoint report in Id.render digest, "log version: " <> Id.render (contextLogVersion report), "ready: " <> if contextReady report then "yes" else "no"] <> contextIssues report)
+    (["context: " <> contextTier report, "checkpoint: " <> checkpointText (contextCheckpoint report), "log version: " <> Id.render (contextLogVersion report), "ready: " <> if contextReady report then "yes" else "no"] <> contextIssues report)
     <> T.concat (map renderView (filter ((/= LogTopic) . viewStatus) (contextEntries report)))
     <> T.concat (map renderPage (contextLogs report))

@@ -8,6 +8,7 @@ module Akyuu.Sync.Types
     ReplicaId (..),
     Nonce (..),
     EventId (..),
+    eventText,
     Resource (..),
     ReviewValue (..),
     Action (..),
@@ -17,6 +18,7 @@ module Akyuu.Sync.Types
 where
 
 import Akyuu.Id (Id)
+import Akyuu.Id qualified as Id
 import Akyuu.Refs (Name)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
@@ -50,6 +52,10 @@ newtype Nonce = Nonce Identifier deriving (Eq, Ord, Show)
 
 -- | A distinct type prevents an event ID from being used as a memory ID.
 newtype EventId = EventId Id deriving (Eq, Ord, Show)
+
+-- | The id of an event as text.
+eventText :: EventId -> Text
+eventText (EventId digest) = Id.render digest
 
 data Resource
   = RefResource Name

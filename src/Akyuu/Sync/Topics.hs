@@ -17,8 +17,6 @@ module Akyuu.Sync.Topics
     conflicts,
     createTopic,
     replaceTopic,
-    resolveTopic,
-    selectTopic,
     resolveTopicGuarded,
     selectTopicGuarded,
     resolveLogGuarded,
@@ -33,22 +31,22 @@ module Akyuu.Sync.Topics
   )
 where
 
-import Akyuu.Error (describe, describeParse)
+import Akyuu.Error (describeParse)
 import Akyuu.Fs (atomicWrite, ifMissing, tryWith)
 import Akyuu.Graph (Edge (Edge, kind, target), EdgeType (Follows, Supersedes))
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memEdges, memKind), edgeToHeader, memoryId, renderMemory)
 import Akyuu.Mutation (withMutation)
-import Akyuu.Ops (NewMemory (newAboutRefs, newBody, newEdges), buildMemory)
+import Akyuu.NewMemory (NewMemory (newAboutRefs, newBody, newEdges), buildMemory, describeBuildError)
 import Akyuu.Refs (Name, nameText)
-import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId))
+import Akyuu.Sync.Checkpoint (CheckpointId, checkpointText)
 import Akyuu.Sync.Event (describeEventError, eventAction, eventReplica, eventTime, mkEvent)
 import Akyuu.Sync.Repository (Repository, RepositoryError (ArchiveNotAccepted, CollectionIncomplete, CorruptData, IdentityMismatch, InvalidCheckpoint, InvalidMemory, InvalidPointer, InvalidResidency, InvalidRetentionDepth, InvalidState, MissingCheckpoint, MissingCurrent, MissingLogPredecessor, MissingPayload, MissingRetainedTarget, NotRepository, OversizedData, PublicationUncertain, RepositoryBusy, RepositoryIO, StaleCheckpoint, UnacceptedObject), Snapshot, commitLocal, initialise, loadSnapshot, readMemory, readStoreIdentity, snapshotId, snapshotState)
 import Akyuu.Sync.Repository qualified as Repository
 import Akyuu.Sync.State (RefKind (LogKind, TopicKind), ResourceState (Absent, LogHeads, RefTypeConflict, Registered, TopicHeads), StateError (StaleVersion), Version, events, interpret, resourceHeads, storeId, version, versionText)
 import Akyuu.Sync.State qualified as State
-import Akyuu.Sync.Types (Action (AppendLog, ClearPin, ClearReview, RegisterReplica, ResolveLog, ResolveTopic, SetPin, SetReview, SetTopic), EventId (EventId), Identifier, Nonce (Nonce), ReplicaId (ReplicaId), Resource (RefResource, RegistryResource), ReviewValue (reviewAuthor, reviewReason), StoreId (StoreId), mkIdentifier, parseIdentifier, renderIdentifier, resourceOf)
+import Akyuu.Sync.Types (Action (AppendLog, ClearPin, ClearReview, RegisterReplica, ResolveLog, ResolveTopic, SetPin, SetReview, SetTopic), EventId, Identifier, Nonce (Nonce), ReplicaId (ReplicaId), Resource (RefResource, RegistryResource), ReviewValue (reviewAuthor, reviewReason), StoreId (StoreId), eventText, mkIdentifier, parseIdentifier, renderIdentifier, resourceOf)
 import Control.Exception (IOException, displayException)
 import Control.Monad (join, unless, when)
 import Control.Monad.IO.Class (liftIO)
@@ -241,12 +239,6 @@ createTopic local name new = writeTopic local name (CreateWrite new)
 replaceTopic :: LocalReplica -> Name -> Version -> NewMemory -> IO (Either TopicError TopicView)
 replaceTopic local name expected new = writeTopic local name (ReplaceWrite expected new)
 
-resolveTopic :: LocalReplica -> Name -> Version -> NewMemory -> IO (Either TopicError TopicView)
-resolveTopic local name expected new = writeTopic local name (ResolveWrite expected (Right new))
-
-selectTopic :: LocalReplica -> Name -> Version -> Id -> IO (Either TopicError TopicView)
-selectTopic local name expected selected = writeTopic local name (ResolveWrite expected (Left selected))
-
 type ResolutionGuard = Snapshot -> IO (Either TopicError [(Resource, Version)])
 
 resolveTopicGuarded :: ResolutionGuard -> LocalReplica -> Name -> Version -> NewMemory -> IO (Either TopicError TopicView)
@@ -305,7 +297,7 @@ appendLogChecked local@(LocalReplica repo replica) name expected input checks = 
   traverse_ (\target -> when (interpret state (RefResource target) == Absent) (throwE (InvalidInput ("The linked topic " <> nameText target <> " does not exist.")))) (Set.toList (newAboutRefs input))
   (nonce, now) <- liftIO freshEventData
   let predecessors = Set.fromList [Edge Follows (headMemoryId entry) | entry <- viewHeads view]
-  memory <- either (throwE . InvalidInput . describe) pure (buildMemory now input {newEdges = newEdges input <> predecessors})
+  memory <- either (throwE . InvalidInput . describeBuildError) pure (buildMemory now input {newEdges = newEdges input <> predecessors})
   event <- either (throwE . InvalidInput . describeEventError) pure (mkEvent (storeId state) replica nonce (Map.keysSet (resourceHeads state (RefResource name))) (AppendLog name (memoryId memory)) now)
   result <- liftIO (Repository.commitLocalChecked repo expected event [(memoryId memory, renderMemory memory)] checks)
   case result of
@@ -347,7 +339,7 @@ writeTopicWith guard local@(LocalReplica repo replica) name operation = fmap joi
             | creating = Set.empty
             | asLog = Set.fromList [Edge Follows (headMemoryId entry) | entry <- viewHeads view, headKind entry == LogKind]
             | otherwise = Set.fromList [Edge Supersedes (headMemoryId entry) | entry <- viewHeads view]
-      memory <- either (throwE . InvalidInput . describe) pure (buildMemory now input {newEdges = newEdges input <> replaced})
+      memory <- either (throwE . InvalidInput . describeBuildError) pure (buildMemory now input {newEdges = newEdges input <> replaced})
       pure (memoryId memory, [(memoryId memory, renderMemory memory)])
     Left choice -> do
       unless (choice `elem` map headMemoryId (viewHeads view)) (throwE (InvalidSelection choice))
@@ -436,12 +428,6 @@ renderView view =
 
 statusText :: TopicStatus -> Text
 statusText status = case status of Missing -> "missing"; Resolved -> "resolved"; Conflicted -> "conflict"; TypeConflicted -> "type-conflict"; LogTopic -> "log"
-
-checkpointText :: CheckpointId -> Text
-checkpointText (CheckpointId digest) = Id.render digest
-
-eventText :: EventId -> Text
-eventText (EventId digest) = Id.render digest
 
 replicaText :: ReplicaId -> Text
 replicaText (ReplicaId who) = renderIdentifier who

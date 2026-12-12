@@ -10,7 +10,7 @@ import Akyuu.Sync.Process (deadline, runGit)
 import Akyuu.Sync.Repository (loadSnapshot, openRepository, snapshotCheckpoint, verifyRepository)
 import Akyuu.Sync.Run (SyncError (RemoteRewritten), SyncPoint (AfterFetch, AfterPush, BeforePush, JoinImported, JoinRegistered), configure, joinReplica, joinReplicaWith, runSync, runSyncWith)
 import Akyuu.Sync.State qualified as State
-import Akyuu.Sync.Topics (LocalReplica, TopicError (NeedsResolution), TopicHead (headMemoryId), TopicStatus (Conflicted, Resolved), TopicView (viewHeads, viewStatus, viewVersion), createTopic, initialiseLocal, openLocal, readTopic, replaceTopic, selectTopic)
+import Akyuu.Sync.Topics (LocalReplica, TopicError (NeedsResolution), TopicHead (headMemoryId), TopicStatus (Conflicted, Resolved), TopicView (viewHeads, viewStatus, viewVersion), createTopic, initialiseLocal, openLocal, readTopic, replaceTopic, selectTopicGuarded)
 import Control.Monad (void, when)
 import Data.Aeson (Value (Bool, Object))
 import Data.Aeson.KeyMap qualified as KM
@@ -186,7 +186,7 @@ transportTests =
         length (viewHeads conflict) @?= 2
         replaceTopic localA topicName (viewVersion conflict) (newTopic "overwrite") >>= (@?= Left (NeedsResolution conflict))
         chosen <- case viewHeads conflict of entry : _ -> pure (headMemoryId entry); _ -> assertFailure "No conflict heads."
-        _ <- selectTopic localA topicName (viewVersion conflict) chosen >>= right
+        _ <- selectTopicGuarded (const (pure (Right []))) localA topicName (viewVersion conflict) chosen >>= right
         _ <- runSync a False >>= right
         _ <- runSync b False >>= right
         readTopic localB topicName >>= right >>= (\view -> viewStatus view @?= Resolved)

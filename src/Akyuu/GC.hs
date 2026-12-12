@@ -14,7 +14,7 @@
 -- An edge goes from the memory that holds it (the newer one) to its target
 -- (the older one). Liveness flows the same way, from source to target: if a
 -- memory is live and it has an edge of kind @k@ to a target, the target is
--- live when @'retains' k@ is true. Liveness never flows backwards. A live
+-- live when @'Akyuu.Graph.retains' k@ is true. Liveness never flows backwards. A live
 -- old memory does not keep alive a newer memory that is 'About' it.
 --
 -- 'Supersedes' does not retain. When a new memory replaces an old one, and a
@@ -52,10 +52,7 @@
 -- Functions return @IO (Either GCError a)@. A caller never has to catch an
 -- exception from this module.
 module Akyuu.GC
-  ( -- * Liveness
-    retains,
-
-    -- * Policy
+  ( -- * Policy
     Policy (..),
     defaultPolicy,
     Observed (..),
@@ -65,7 +62,6 @@ module Akyuu.GC
     Roots (..),
     allRoots,
     readRoots,
-    readRefRoots,
 
     -- * Pins
     pinPath,
@@ -84,7 +80,6 @@ module Akyuu.GC
     explainAll,
 
     -- * Inputs from disk
-    storedTimes,
     extendGraph,
     graphSnapshot,
     snapshot,
@@ -121,7 +116,7 @@ where
 import Akyuu.Cache (Cache, CacheError, SyncReport)
 import Akyuu.Cache qualified as Cache
 import Akyuu.Fs (atomicWrite, ifMissing, tryWith)
-import Akyuu.Graph (EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph, nodes, predecessors, reachable, singleton, successors)
+import Akyuu.Graph (EdgeType, Graph, nodes, predecessors, reachable, retains, singleton, successors)
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memEdges), timeFormat)
@@ -167,22 +162,6 @@ import System.FilePath ((</>))
 
 -- Liveness -------------------------------------------------------------
 
--- | Does an edge of this kind keep its target alive?
---
--- If a live memory has an edge of this kind, and the result is 'True', then
--- the target of the edge is live too. See the module header for the
--- direction.
---
--- Only 'Supersedes' does not retain. The function names each kind, with no
--- catch-all case, so a new kind of edge gives a warning here and someone must
--- decide.
-retains :: EdgeType -> Bool
-retains Supersedes = False
-retains About = True
-retains DerivedFrom = True
-retains Refines = True
-retains Follows = True
-
 -- Policy ---------------------------------------------------------------
 
 -- | The settings of GC. They do not change from one run to the next, so a
@@ -216,13 +195,13 @@ defaultPolicy =
 -- | The facts about time that one run needs.
 --
 -- 'plan' is pure, so it cannot read a clock or a file time. The caller reads
--- them once, at the start of the run, and puts them here. 'storedTimes'
+-- them once, at the start of the run, and puts them here. 'snapshot'
 -- gives 'storedAt'.
 data Observed = Observed
   { -- | The time of this run.
     now :: UTCTime,
     -- | When each object came into the store: the modification time of its
-    -- file (see 'storedTimes'). An object that is not in the map counts as
+    -- file (see 'snapshot'). An object that is not in the map counts as
     -- young, so 'plan' does not collect it.
     storedAt :: Map Id UTCTime
   }
@@ -500,8 +479,8 @@ pathTo parents = go []
 
 -- Inputs from disk ------------------------------------------------------
 
--- | When each object came into the store: the modification time of its
--- file.
+-- | When each of these objects came into the store: the modification time
+-- of its file.
 --
 -- GC uses the file time, not the @created@ header of the memory. An agent
 -- writes @created@, and it can be old (an import) or wrong (a bad clock).
@@ -512,14 +491,8 @@ pathTo parents = go []
 -- 'Akyuu.Store.add' of an object that is already there sets its file time to
 -- now. So an agent that adds an old object again gets the grace period too.
 --
--- An object that is gone between 'Akyuu.Store.list' and the read is skipped.
-storedTimes :: Store -> IO (Either GCError (Map Id UTCTime))
-storedTimes s = runExceptT $ do
-  ids <- withExceptT GCStore (ExceptT (Store.list s))
-  ExceptT (timesOf s ids)
-
--- | The file times of these objects. A missing object is left out, so it
--- counts as young.
+-- An object that is gone between 'Akyuu.Store.list' and the read is left
+-- out, so it counts as young.
 timesOf :: (Foldable f) => Store -> f Id -> IO (Either GCError (Map Id UTCTime))
 timesOf s ids = tryIO $ Map.fromList . catMaybes <$> traverse age (toList ids)
   where
@@ -558,7 +531,7 @@ graphSnapshot c s = runExceptT $ do
 -- nothing: not the store, and not the cache.
 --
 -- The steps are: 'Akyuu.Cache.loadGraph', then 'extendGraph' with the
--- objects that the cache does not have yet, then 'storedTimes'. So the graph
+-- objects that the cache does not have yet, then the file times. So the graph
 -- holds every object of the store, also if the cache is out of date. An
 -- object that comes later is not in the graph, so 'plan' cannot collect it.
 --

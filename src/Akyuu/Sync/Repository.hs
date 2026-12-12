@@ -39,8 +39,7 @@ module Akyuu.Sync.Repository
 where
 
 import Akyuu.Fs (AtomicStep (Renamed), atomicWriteWith, hGetBounded, ifMissing, ignoreIO, syncDir, tryWith)
-import Akyuu.GC (retains)
-import Akyuu.Graph (Edge (kind, target), EdgeType (Follows))
+import Akyuu.Graph (Edge (kind, target), EdgeType (Follows), retains)
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memEdges), MemoryParseError, parseMemory)

@@ -12,7 +12,8 @@ import Akyuu.Id (Id, render)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memAboutRefs, memBody, memCreated, memEdges, memKind), parseMemory, renderMemory)
 import Akyuu.Mutation (withMutation)
-import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), VerifyReport (badRefs, checkedObjects, corruptObjects, missingTargets, prunedTargets, trashedTargets), addMemory, addUnderRef, amendMemory, buildMemory, checkField, dryRunGC, getMemory, listRefNames, listRefValues, neighboursOf, parseDuration, parseIdSpec, readRef, refLinksOf, reindexCache, resolveId, resolveRoot, runGC, searchMemories, setRefTo, supersedeMemory, verifyOk, verifyStore, withEnv)
+import Akyuu.NewMemory (BuildError (BadHeader), NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), buildMemory, checkField)
+import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), VerifyReport (badRefs, checkedObjects, corruptObjects, missingTargets, prunedTargets, trashedTargets), addMemory, addUnderRef, amendMemory, dryRunGC, getMemory, listRefNames, listRefValues, neighboursOf, parseDuration, parseIdSpec, readRef, refLinksOf, reindexCache, resolveId, resolveRoot, runGC, searchMemories, setRefTo, supersedeMemory, verifyOk, verifyStore, withEnv)
 import Akyuu.Ops qualified as Ops
 import Akyuu.Query (Match (matchId), Neighbour (Neighbour), RefLink (RefLink), SearchResult (context, matches), defaultSearchOptions)
 import Akyuu.Query qualified as Query
@@ -155,11 +156,11 @@ pureCases =
       testCase "checkField accepts a plain value" $
         checkField "kind" "fact" @?= Right "fact",
       testCase "checkField rejects an empty value" $
-        checkField "kind" "" @?= Left (BadField "kind" ""),
+        checkField "kind" "" @?= Left (BadHeader "kind" ""),
       testCase "checkField rejects a line feed" $
-        checkField "kind" "a\nb: c" @?= Left (BadField "kind" "a\nb: c"),
+        checkField "kind" "a\nb: c" @?= Left (BadHeader "kind" "a\nb: c"),
       testCase "checkField rejects a space at an end" $
-        checkField "agent" " me" @?= Left (BadField "agent" " me"),
+        checkField "agent" " me" @?= Left (BadHeader "agent" " me"),
       testCase "checkField accepts a space inside" $
         checkField "kind" "a b" @?= Right "a b",
       testCase "buildMemory cuts the time to whole seconds" $

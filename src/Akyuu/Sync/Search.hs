@@ -12,17 +12,16 @@ module Akyuu.Sync.Search
   )
 where
 
-import Akyuu.Cache (ftsQuery)
 import Akyuu.Fs (ignoreIO, tryAs)
-import Akyuu.Id qualified as Id
+import Akyuu.Fts (ftsQuery)
 import Akyuu.Memory (Memory (memBody))
 import Akyuu.Refs (Name, nameText)
-import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId))
+import Akyuu.Sync.Checkpoint (CheckpointId, checkpointText)
 import Akyuu.Sync.Repository (Snapshot, snapshotId, snapshotState)
 import Akyuu.Sync.State (ResourceState (LogHeads), interpret)
 import Akyuu.Sync.Topics (LocalReplica, TopicError (InvalidInput), TopicHead (headEvent, headMemory), TopicStatus (LogTopic), TopicView (viewHeads, viewName, viewStatus), captureSnapshot, renderView, topicNames, topicViewAt, viewJSON)
 import Akyuu.Sync.Topics qualified as Topics
-import Akyuu.Sync.Types (EventId (EventId), Resource (RefResource))
+import Akyuu.Sync.Types (EventId, Resource (RefResource), eventText)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (displayException, onException)
 import Control.Monad (unless, when)
@@ -131,13 +130,10 @@ queryIndex rows fts = modifyMVar sharedIndex $ \current -> do
           ignoreIO (close db)
           pure (Nothing, Left err)
 
-eventText :: EventId -> Text
-eventText (EventId digest) = Id.render digest
-
 searchJSON :: SearchReport -> Value
-searchJSON (SearchReport (CheckpointId checkpoint) text hits unreadable) =
+searchJSON (SearchReport checkpoint text hits unreadable) =
   object
-    [ "checkpoint" .= Id.render checkpoint,
+    [ "checkpoint" .= checkpointText checkpoint,
       "query" .= text,
       "hits" .= [object ["topic" .= viewJSON (hitTopic hit), "matched_heads" .= map eventText (Set.toAscList (matchedHeads hit))] | hit <- hits],
       "unreadable" .= [object ["topic" .= nameText name, "message" .= Topics.describeError err] | (name, err) <- unreadable]

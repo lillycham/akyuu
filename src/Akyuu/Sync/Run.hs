@@ -3,9 +3,8 @@
 module Akyuu.Sync.Run (SyncError (..), SyncPoint (..), configure, runSync, runSyncWith, status, joinReplica, joinReplicaWith, describeSyncError) where
 
 import Akyuu.Fs (atomicWrite, ifMissing, ignoreIO, tryWith)
-import Akyuu.Id qualified as Id
 import Akyuu.Mutation (withLockFile)
-import Akyuu.Sync.Checkpoint (CheckpointId (CheckpointId), checkpointEvents, checkpointObjects, pendingEvents, pendingObjects)
+import Akyuu.Sync.Checkpoint (checkpointEvents, checkpointObjects, checkpointText, pendingEvents, pendingObjects)
 import Akyuu.Sync.Event (eventAction)
 import Akyuu.Sync.Git (Bundle (bundlePayloads, bundleState), GitError, Inventory (Inventory, inventoryObjects), ancestor, bundleAt, bundleFor, bundleInventory, describeGitError, fetch, listInventory, prepare, push, readBundle, within, writeBundle)
 import Akyuu.Sync.Process (Deadline, deadline)
@@ -289,9 +288,6 @@ countConflicts state =
         RefTypeConflict _ -> True
         _ -> False
     ]
-
-checkpointText :: CheckpointId -> Text
-checkpointText (CheckpointId digest) = Id.render digest
 
 -- | Fresh join is recoverable and never adopts an unrelated nonempty target.
 -- Only the read/verified remote inventory is acknowledged; local registration

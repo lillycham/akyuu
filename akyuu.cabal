@@ -65,6 +65,8 @@ library
                    , Akyuu.Store
                    , Akyuu.Refs
                    , Akyuu.Cache
+                   , Akyuu.Fts
+                   , Akyuu.NewMemory
                    , Akyuu.Disabled
                    , Akyuu.Amend
                    , Akyuu.Check
@@ -97,11 +99,13 @@ library
                    , Akyuu.Sync.Context
                    , Akyuu.Sync.Search
                    , Akyuu.Sync.Web
+                   , Akyuu.Sync.Api
                    , Akyuu.GC
                    , Akyuu.Query
                    , Akyuu.Error
                    , Akyuu.Ops
                    , Akyuu.Render
+                   , Akyuu.Frontend
                    , Akyuu.MCP
                    , Akyuu.Seed
                    , Akyuu.Source

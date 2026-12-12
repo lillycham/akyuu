@@ -35,8 +35,8 @@ module Akyuu.Check
 where
 
 import Akyuu.Episode (previousChecked)
-import Akyuu.GC (Roots (rootRefs), allRoots, retains)
-import Akyuu.Graph (Dir (In, Out), Edge (Edge), EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph)
+import Akyuu.GC (Roots (rootRefs), allRoots)
+import Akyuu.Graph (Dir (In, Out), Edge (Edge), EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph, retains)
 import Akyuu.Graph qualified as Graph
 import Akyuu.Id (Id, render)
 import Akyuu.Query (resolve)
