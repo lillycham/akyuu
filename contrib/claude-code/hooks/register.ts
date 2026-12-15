@@ -33,7 +33,7 @@ const READS = new Set([
 // for a tool of another server. A server from this plugin and one from the
 // settings have different prefixes, so match the end.
 const akyuuTool = (name: string): string | undefined =>
-  /^mcp__(?:plugin_)?(?:akyuu_)?akyuu__(.+)$/.exec(name)?.[1]
+  /^mcp__(?:plugin_)?(?:akyuu(?:[-_]http)?_)?akyuu__(.+)$/.exec(name)?.[1]
 
 // "memories: 650, refs: 50" in the output of `akyuu status`.
 const counts = (status: string): string | undefined => {

@@ -20,6 +20,8 @@ Then install the plugin inside Claude Code:
 
 If you previously configured the Akyuu MCP server or `SessionStart` hooks manually, remove them—otherwise each session will start two MCP servers and load your context twice.
 
+If you run a shared local Streamable HTTP daemon (`akyuu mcp --http`), install `akyuu-http` instead (see [contrib/claude-code-http](../claude-code-http)). Do not install both `akyuu` and `akyuu-http` at the same time.
+
 The status line and `/akyuu-note` rely on Claude Code's function hooks (an early-access feature). On Claude Code builds without function hooks, the MCP server, startup hooks, and skill continue to work normally.
 
 ## Development
