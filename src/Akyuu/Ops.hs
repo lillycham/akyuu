@@ -11,6 +11,7 @@
 -- another process added is found at once.
 module Akyuu.Ops
   ( -- * The environment
+    Embedding (..),
     Env (..),
     resolveRoot,
     withEnv,
@@ -111,6 +112,8 @@ import Akyuu.Compare (Comparison)
 import Akyuu.Compare qualified as Compare
 import Akyuu.Config qualified as Config
 import Akyuu.Embed qualified as Embed
+import Akyuu.EmbedQueue (EmbedQueue)
+import Akyuu.EmbedQueue qualified as EmbedQueue
 import Akyuu.Episode (Walk)
 import Akyuu.Episode qualified as Episode
 import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadConfig, BadIdSpec, BadInput, BadName, CacheFailed, GCFailed, LogInterrupted, NoRoot, NoSuchPrefix, Pruned, RefFailed, RootMissing, StoreFailed), cache, describe, fromBuild, fromSupersede, gc, pins, refs, snap, store, tombstone)
@@ -146,13 +149,14 @@ import Akyuu.Topic (Entry (Entry))
 import Akyuu.Topic qualified as Topic
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, finally)
-import Control.Monad (filterM, forM, forM_, unless, when)
+import Control.Monad (filterM, forM, forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), except, runExceptT, throwE, withExceptT)
 import Data.Bifunctor (bimap, first)
 import Data.Char (isDigit, isHexDigit)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Either (partitionEithers)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (sort, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
@@ -167,12 +171,21 @@ import System.FilePath ((</>))
 
 -- The environment ------------------------------------------------------
 
+-- | How optional post-write embeddings run for an 'Env'.
+data Embedding
+  = -- | Run 'Akyuu.Embed.embedOptionalWith' synchronously (CLI and tests).
+    Inline
+  | -- | Offload to a bounded background worker (MCP server).
+    Queued EmbedQueue
+
 -- | An open store, with its refs, its cache, and the loaded configuration.
 data Env = Env
   { envStore :: Store,
     envRefs :: Refs,
     envCache :: Cache,
-    envConfig :: Config.Config
+    envConfig :: Config.Config,
+    envEmbedding :: Embedding,
+    envShingles :: IORef (Map.Map Id (Set Text))
   }
 
 -- | Choose the root directory of the store. This function is pure.
@@ -214,7 +227,8 @@ withEnvConfig root cfg act = do
             s <- withExceptT StoreFailed (ExceptT (openStore root))
             rs <- withExceptT RefFailed (ExceptT (openRefs root))
             c <- withExceptT CacheFailed (ExceptT (openCache root))
-            pure (Env s rs c cfg)
+            sh <- liftIO (newIORef Map.empty)
+            pure (Env s rs c cfg Inline sh)
           case opened of
             Left e -> pure (Left e)
             Right env -> act env `finally` closeCache (envCache env)
@@ -487,8 +501,8 @@ parseIdSpec t = case Id.parse t of
 resolveId :: Env -> IdSpec -> IO (Either AkyuuError Id)
 resolveId _ (Full i) = pure (Right i)
 resolveId env (Prefix p) = runExceptT $ do
-  ids <- store (Store.list (envStore env))
-  case sort (filter (T.isPrefixOf p . Id.render) ids) of
+  ids <- store (Store.listPrefix (envStore env) p)
+  case sort ids of
     [] -> throwE (NoSuchPrefix p)
     [i] -> pure i
     is -> throwE (AmbiguousPrefix p (take 5 is))
@@ -521,10 +535,12 @@ searchMemories env = searchMemoriesMode env Fused
 -- Command and persistence failures are best effort; cancellation propagates.
 -- Configuration, all chunks and the write share at most 5 seconds.
 -- @akyuu embed@ fills what this missed.
--- | Embed one new memory, using the config loaded in 'Env'.
+-- | Embed one new memory, using the config loaded in 'Env' (inline or via
+-- the background worker when running under MCP).
 embedNew :: Env -> Id -> Text -> IO ()
-embedNew env i body =
-  Embed.embedOptionalWith (Embed.vectorsPath (Store.storeRoot (envStore env))) (envConfig env) i body
+embedNew env i body = case envEmbedding env of
+  Inline -> Embed.embedOptionalWith (Embed.vectorsPath (Store.storeRoot (envStore env))) (envConfig env) i body
+  Queued q -> void (EmbedQueue.offer q i body)
 
 -- | What a search uses: only the words ('TextOnly'), the words and the
 -- meaning together ('Fused'), or only the meaning ('MeaningOnly'). The last
@@ -556,9 +572,15 @@ linkedFrom env is = do
       values <- Map.fromList <$> ExceptT (listRefValues env)
       pure (Set.fromList (mapMaybe (`Map.lookup` values) (Set.toList names)))
 
--- | Open the table of vectors of this store for an action.
+-- | Open the table of vectors of this store for an action. When a background
+-- embedding queue is active, waits briefly (up to 1 second) for a small
+-- healthy backlog (at most 2 pending jobs) to settle so interactive reads
+-- observe recent writes without stalling behind a large backlog or failing model.
 withVectors :: Env -> (Embed.VectorStore -> IO a) -> IO (Either Text a)
 withVectors env act = do
+  case envEmbedding env of
+    Inline -> pure ()
+    Queued q -> void (EmbedQueue.settleSmall q 2 1000000)
   -- Only expected I/O and SQLite failures become a fallback; cancellation
   -- must still reach the caller. Bracket the open result to close on timeout.
   r <-
@@ -1353,11 +1375,37 @@ rememberTopic env topic agent kind text about = runExceptT $ do
         <> start
         <> " Use add_to to add a line, revise to change a part, or replace to rewrite it."
   i <- ExceptT (addUnderRef env topic NewMemory {newKind = kind, newAgent = agent, newEdges = Set.empty, newBody = text, newAboutRefs = about})
+  let mine = Check.shingles (Check.normalise text)
+  liftIO (cacheShingles (envShingles env) i mine)
   heads <- ExceptT (listRefValues env)
-  texts <- liftIO . fmap catMaybes . forM [(n, hi) | (n, hi) <- heads, n /= topic] $ \(n, hi) -> do
-    r <- getMemory env hi
-    pure (either (const Nothing) (\m -> Just (n, memBody m)) r)
-  pure (i, Topic.closeTopics text texts)
+  memo <- liftIO (readIORef (envShingles env))
+  shingled <- liftIO . fmap catMaybes . forM [(n, hi) | (n, hi) <- heads, n /= topic] $ \(n, hi) ->
+    case Map.lookup hi memo of
+      Just ss -> pure (Just (n, ss))
+      Nothing -> do
+        r <- getMemory env hi
+        case r of
+          Left _ -> pure Nothing
+          Right m -> do
+            let ss = Check.shingles (Check.normalise (memBody m))
+            cacheShingles (envShingles env) hi ss
+            pure (Just (n, ss))
+  -- Prune superseded/deleted heads so long MCP sessions never accumulate stale entries.
+  let liveIds = Set.fromList (i : map snd heads)
+  liftIO (atomicModifyIORef' (envShingles env) (\m -> (Map.restrictKeys m liveIds, ())))
+  pure (i, Topic.closeTopicsByShingles mine shingled)
+
+maxCachedShingles :: Int
+maxCachedShingles = 512
+
+cacheShingles :: IORef (Map.Map Id (Set Text)) -> Id -> Set Text -> IO ()
+cacheShingles ref i ss =
+  atomicModifyIORef' ref $ \m ->
+    let m'
+          | Map.member i m = m
+          | Map.size m >= maxCachedShingles = Map.singleton i ss
+          | otherwise = Map.insert i ss m
+     in (m', ())
 
 -- | Add a line to the end of a topic. The server reads the memory, adds the
 -- text and moves the ref under one hold of the store lock ('supersedeBy'), so

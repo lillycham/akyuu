@@ -3,6 +3,7 @@
 module Akyuu.Sync.Repository
   ( Repository,
     Snapshot,
+    Pack,
     RepositoryError (..),
     WriteTarget (..),
     Boundary (..),
@@ -13,9 +14,12 @@ module Akyuu.Sync.Repository
     openSnapshot,
     readStoreIdentity,
     loadSnapshot,
+    loadSnapshotWithPack,
     verifyRepository,
     commitLocal,
+    commitLocalFrom,
     commitLocalChecked,
+    commitLocalCheckedFrom,
     commitLocalWith,
     importState,
     importStateWith,
@@ -218,7 +222,13 @@ parseIdentity bytes = do
 -- checks the hash of each one that it returns. 'verifyRepository' is the
 -- complete check of the files on disk.
 loadSnapshot :: Repository -> IO (Either RepositoryError Snapshot)
-loadSnapshot repo = fmap (fmap fst) (loadSnapshotReusing UsePack repo Nothing)
+loadSnapshot repo = fmap (fmap fst) (loadSnapshotWithPack repo)
+
+-- | Capture the accepted checkpoint together with the event pack state read
+-- during validation, so a caller preparing a local write can pass both to
+-- 'commitLocalFrom' or 'commitLocalCheckedFrom' without loading twice.
+loadSnapshotWithPack :: Repository -> IO (Either RepositoryError (Snapshot, Pack))
+loadSnapshotWithPack repo = loadSnapshotReusing UsePack repo Nothing
 
 -- | Where a load takes event bytes from. The pack is a derived copy, so the
 -- complete check reads the event files and ignores it.
@@ -352,9 +362,24 @@ parsePointer bytes = do
 commitLocal :: Repository -> Version -> Event -> [(Id, ByteString)] -> IO (Either RepositoryError Snapshot)
 commitLocal = commitLocalWith (const (pure ()))
 
+-- | Like 'commitLocal', reusing a @(Snapshot, Pack)@ that the caller already
+-- loaded on the first attempt. Under the mutation lock, IDENTITY and CURRENT
+-- are still checked against the snapshot, and any concurrent change triggers
+-- a fresh reload.
+commitLocalFrom :: Repository -> (Snapshot, Pack) -> Version -> Event -> [(Id, ByteString)] -> IO (Either RepositoryError Snapshot)
+commitLocalFrom repo preloaded expected event payloads =
+  transactFrom (const (pure ())) repo (Just preloaded) payloads (first InvalidState . State.applyLocal expected event)
+
 -- | Check read dependencies under the target's mutation lock.
 commitLocalChecked :: Repository -> Version -> Event -> [(Id, ByteString)] -> [(Resource, Version)] -> IO (Either RepositoryError Snapshot)
 commitLocalChecked repo expected event payloads checks = transact (const (pure ())) repo payloads $ \state -> do
+  traverse_ (\(resource, token) -> unless (State.version state resource == token) (Left (InvalidState (StaleDependency resource)))) checks
+  first InvalidState (State.applyLocal expected event state)
+
+-- | Like 'commitLocalChecked', reusing a caller-loaded @(Snapshot, Pack)@ on
+-- the first attempt.
+commitLocalCheckedFrom :: Repository -> (Snapshot, Pack) -> Version -> Event -> [(Id, ByteString)] -> [(Resource, Version)] -> IO (Either RepositoryError Snapshot)
+commitLocalCheckedFrom repo preloaded expected event payloads checks = transactFrom (const (pure ())) repo (Just preloaded) payloads $ \state -> do
   traverse_ (\(resource, token) -> unless (State.version state resource == token) (Left (InvalidState (StaleDependency resource)))) checks
   first InvalidState (State.applyLocal expected event state)
 
@@ -377,11 +402,14 @@ importStateWith hook repo incoming payloads = transact hook repo payloads (first
 -- The accepted inventory was checked when it entered. A transaction checks
 -- what it adds: new events, new payloads, and their links into the inventory.
 transact :: FaultHook -> Repository -> [(Id, ByteString)] -> (State -> Either RepositoryError State) -> IO (Either RepositoryError Snapshot)
-transact hook repo@(Repository root store) payloads advance = fmap join $ tryWith RepositoryIO $ retry (3 :: Int) Nothing
+transact hook repo = transactFrom hook repo Nothing
+
+transactFrom :: FaultHook -> Repository -> Maybe (Snapshot, Pack) -> [(Id, ByteString)] -> (State -> Either RepositoryError State) -> IO (Either RepositoryError Snapshot)
+transactFrom hook repo@(Repository root store) preloaded payloads advance = fmap join $ tryWith RepositoryIO $ retry (maybe (3 :: Int) (const 4) preloaded) preloaded Nothing
   where
-    retry 0 _ = pure (Left RepositoryBusy)
-    retry remaining cached = runExceptT $ do
-      (old, pack) <- ExceptT (loadSnapshotReusing UsePack repo cached)
+    retry 0 _ _ = pure (Left RepositoryBusy)
+    retry remaining initial cached = runExceptT $ do
+      (old, pack) <- maybe (ExceptT (loadSnapshotReusing UsePack repo cached)) pure initial
       liftIO (hook (SnapshotValidated (snapshotId old)))
       outcome <- ExceptT $ withMutation root RepositoryBusy RepositoryIO $ \_ -> runExceptT $ do
         identity <- liftIO (boundedRead 256 (root </> "IDENTITY"))
@@ -391,7 +419,7 @@ transact hook repo@(Repository root store) payloads advance = fmap join $ tryWit
         if CheckpointId digest /= snapshotId old
           then pure Nothing
           else Just <$> persist old pack
-      maybe (ExceptT (retry (remaining - 1) (Just old))) pure outcome
+      maybe (ExceptT (retry (remaining - 1) Nothing (Just old))) pure outcome
     persist old pack = do
       state <- either throwE pure (advance (snapshotState old))
       supplied <- Map.fromList <$> traverse verifyPayload payloads

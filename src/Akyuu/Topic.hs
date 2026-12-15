@@ -21,6 +21,7 @@ module Akyuu.Topic
 
     -- * Near topics and names
     closeTopics,
+    closeTopicsByShingles,
     suggestNames,
 
     -- * Showing a topic
@@ -107,10 +108,12 @@ tokenPrefix raw
 -- duplicate needs most of the text to be the same.
 closeTopics :: Text -> [(Name, Text)] -> [Name]
 closeTopics new topics =
-  take 3 (map fst (sortOn (\(n, s) -> (Down s, n)) [(n, s) | (n, t) <- topics, let s = score t, s >= 0.2]))
-  where
-    mine = shingles (normalise new)
-    score t = jaccard mine (shingles (normalise t))
+  closeTopicsByShingles (shingles (normalise new)) [(n, shingles (normalise t)) | (n, t) <- topics]
+
+-- | 'closeTopics' using precomputed shingle sets.
+closeTopicsByShingles :: Set.Set Text -> [(Name, Set.Set Text)] -> [Name]
+closeTopicsByShingles mine topics =
+  take 3 (map fst (sortOn (\(n, s) -> (Down s, n)) [(n, s) | (n, ss) <- topics, let s = jaccard mine ss, s >= 0.2]))
 
 -- | The names that are near a name that does not exist, the nearest first,
 -- at most three. A name is near if it is a few edits away

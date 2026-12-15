@@ -11,7 +11,7 @@ import Akyuu.Refs (mkName)
 import Akyuu.Store (Store, add, objectPath, openStore, trash)
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
-import Control.Exception (bracket)
+import Control.Exception (bracket, bracket_)
 import Control.Monad (forM, forM_)
 import Data.ByteString qualified as BS
 import Data.Either (isRight)
@@ -20,6 +20,7 @@ import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Time (diffUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Database.SQLite.Simple (Error (ErrorBusy), Only (fromOnly), SQLError (sqlError), execute_, query_, withConnection)
 import MemoryTests (genMemory, shrinkMemory)
@@ -450,7 +451,18 @@ syncTests =
           right =<< trash s (nid 5)
           r <- right =<< sync c s
           added r @?= []
-          cachedIds c >>= (@?= Right (Set.fromList ids))
+          cachedIds c >>= (@?= Right (Set.fromList ids)),
+      testCase "skips write transaction when nothing changed even if another writer holds BEGIN IMMEDIATE" $
+        withEnv $ \s c dir -> do
+          _ <- addAll s [mem "already synced"]
+          _ <- right =<< sync c s
+          withConnection (cachePath dir) $ \other ->
+            bracket_ (execute_ other "BEGIN IMMEDIATE") (execute_ other "ROLLBACK") $ do
+              t0 <- getCurrentTime
+              r <- sync c s
+              t1 <- getCurrentTime
+              r @?= Right (SyncReport [] [])
+              assertBool "no-op sync did not wait on writer lock" (diffUTCTime t1 t0 < 1)
     ]
 
 -- reindex --------------------------------------------------------------

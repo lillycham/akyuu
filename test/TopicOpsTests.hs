@@ -8,13 +8,15 @@ import Akyuu.Error (AkyuuError (BadInput))
 import Akyuu.Graph (Edge (Edge), EdgeType (About))
 import Akyuu.MCP (McpConfig (mcpRelated, mcpToolSet), ToolCall (CallRecallTopic), ToolResult (resultText), ToolSet (Topic), defaultMcpConfig, runTool)
 import Akyuu.Memory (Memory (memAboutRefs, memBody, memKind))
-import Akyuu.Ops (Env, NewMemory (newAboutRefs, newKind), TopicView (tvAbout, tvId, tvMemory, tvMentionedBy), addToTopic, addUnderRef, appendEpisode, checkStore, getMemory, listRefNames, listRefValues, readRef, recallQuery, recallTopic, relatedTopics, rememberTopic, replaceTopic, reviseTopic, supersedeMemory, verifyOk, verifyStore)
+import Akyuu.Ops (Env (envShingles), NewMemory (newAboutRefs, newKind), TopicView (tvAbout, tvId, tvMemory, tvMentionedBy), addToTopic, addUnderRef, appendEpisode, checkStore, getMemory, listRefNames, listRefValues, readRef, recallQuery, recallTopic, relatedTopics, rememberTopic, replaceTopic, reviseTopic, supersedeMemory, verifyOk, verifyStore)
 import Akyuu.Refs (Name, Ref (current), mkName, nameText)
 import Akyuu.Related (Reason (Linked, Mentioned), Related (relName, relReason), defaultConfig)
 import Akyuu.Topic (Entry (Entry), versionToken)
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Monad (forM, forM_)
+import Data.IORef (readIORef)
+import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -113,7 +115,28 @@ rememberCases =
           made env oven "The oven is 90 cm."
           _ <- right =<< rememberTopic env (name "kitchen/shop") "claude" "fact" "Buy a grill pan." (Set.singleton oven)
           v <- right =<< recallTopic env (name "kitchen/shop")
-          tvAbout v @?= [oven]
+          tvAbout v @?= [oven],
+      testCase "shingle memoization returns the same close topics across repeated writes" $
+        withOpsEnv $ \root env -> do
+          _ <- right =<< rememberTopic env oven "claude" "fact" "The oven in the kitchen is the 90 cm model from Harwell." Set.empty
+          _ <- right =<< rememberTopic env (name "kitchen/rota") "claude" "fact" "Cleaning is on Mondays and Thursdays for everyone." Set.empty
+          (_, closeWarm) <- right =<< rememberTopic env (name "kitchen/oven-copy-1") "claude" "fact" "The oven in the kitchen is the 90 cm model from Harwell. It has a grill." Set.empty
+          -- Compare against a fresh Env with an empty shingle cache.
+          withOpsEnv $ \_ fresh -> do
+            let _ = root
+            made fresh oven "The oven in the kitchen is the 90 cm model from Harwell."
+            made fresh (name "kitchen/rota") "Cleaning is on Mondays and Thursdays for everyone."
+            (_, closeCold) <- right =<< rememberTopic fresh (name "kitchen/oven-copy-1") "claude" "fact" "The oven in the kitchen is the 90 cm model from Harwell. It has a grill." Set.empty
+            closeWarm @?= closeCold
+            closeWarm @?= [oven],
+      testCase "shingle memoization prunes superseded heads so stale entries do not accumulate" $
+        withOpsEnv $ \_ env -> do
+          (oldId, _) <- right =<< rememberTopic env oven "claude" "fact" "The oven is 90 cm." Set.empty
+          (newId, _) <- right =<< addToTopic env manifest "claude" oven "It has a grill."
+          (otherId, _) <- right =<< rememberTopic env (name "kitchen/rota") "claude" "fact" "Cleaning is on Mondays." Set.empty
+          cached <- readIORef (envShingles env)
+          assertBool "old superseded id pruned" (Map.notMember oldId cached)
+          assertBool "live heads retained" (Map.member newId cached && Map.member otherId cached)
     ]
 
 -- add_to ---------------------------------------------------------------

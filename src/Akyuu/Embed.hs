@@ -36,10 +36,14 @@ module Akyuu.Embed
     loadEmbedder,
     fingerprint,
     runEmbedder,
+    chunksFor,
+    embedChunks,
     embedText,
     embedOptional,
     embedOptionalWith,
     embedOptionalFromConfig,
+    embedChunksOptional,
+    embedChunksOptionalStatus,
 
     -- * The table
     VectorStore,
@@ -47,6 +51,7 @@ module Akyuu.Embed
     openVectors,
     closeVectors,
     putVectors,
+    putVectorsWithFingerprint,
     loadVectors,
     storedIds,
     pruneVectors,
@@ -61,7 +66,7 @@ import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracket, bracketOnError, evaluate, finally, mask, mask_, onException, try)
-import Control.Monad (forM_, void, when)
+import Control.Monad (forM_, void)
 import Data.Aeson (Value (Array, Number, Object))
 import Data.Aeson qualified as A
 import Data.Aeson.KeyMap qualified as KM
@@ -82,16 +87,17 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word64)
-import Database.SQLite.Simple (Connection, Only (Only), SQLError, close, execute, execute_, open, query, query_, withTransaction)
+import Database.SQLite.Simple (Connection, Only (Only), SQLError, close, execute, execute_, open, query, query_, withImmediateTransaction)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Float (castWord32ToFloat)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
 import System.IO (hClose, hSetBinaryMode)
+import System.Info (os)
 import System.Posix.Files (setFileMode)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess, signalProcessGroup)
 import System.Posix.Types (ProcessID)
-import System.Process (CreateProcess (create_group, env, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe), createProcess, getPid, getProcessExitCode, proc)
+import System.Process (CreateProcess (close_fds, create_group, env, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe), createProcess, getPid, getProcessExitCode, proc)
 import System.Timeout (timeout)
 
 -- | A vector of one model.
@@ -309,9 +315,16 @@ runEmbedder e role t = do
       -- Keep an anchor shell alive and unreaped until we decide whether to
       -- leave detached background children running (on success) or kill the
       -- process group (on failure), so its PID cannot be recycled before
-      -- group cleanup signals are sent.
+      -- group cleanup signals are sent. Close inherited descriptors >= 3
+      -- inside the child (avoiding slow close_fds scanning on Darwin) so a
+      -- background worker cannot inherit store locks or temp handles into
+      -- the anchor or a persistent model server.
       anchorScript =
-        "cmd=$1; shift; (eval -- \"$cmd\") 2>/dev/null; code=$?; exec 0<&- 1>&-; printf '%s\\n' \"$code\" >&2; exec 2>&-; exec sleep 86400"
+        "if [ -d /dev/fd ]; then "
+          <> "if (eval 'exec 10>&-') 2>/dev/null; then wide=1; else wide=; fi; "
+          <> "for path in /dev/fd/*; do fd=${path##*/}; case $fd in ''|*[!0-9]*|0|1|2) continue;; esac; case $wide:$fd in :??*) continue;; esac; eval \"exec $fd>&-\" 2>/dev/null || true; done; "
+          <> "fi; "
+          <> "cmd=$1; shift; (eval -- \"$cmd\") 2>/dev/null; code=$?; exec 0<&- 1>&-; printf '%s\\n' \"$code\" >&2; exec 2>&-; exec sleep 86400"
       proc' =
         (proc "sh" ["-c", anchorScript, "akyuu-embed", T.unpack (embCommand e)])
           { std_in = CreatePipe,
@@ -319,8 +332,12 @@ runEmbedder e role t = do
             std_err = CreatePipe,
             env = Just (("AKYUU_EMBED_ROLE", role') : filter ((/= "AKYUU_EMBED_ROLE") . fst) (embEnv e)),
             -- Its own process group, so that a timeout stops the children too
-            -- (the curl of a script), not only the shell.
-            create_group = True
+            -- (the curl of a script), not only the shell. On non-Darwin, let
+            -- process close inherited fds >= 3 (including >= 10 under dash);
+            -- on Darwin, close_fds scans the full descriptor limit slowly so
+            -- anchorScript closes /dev/fd/* in the child instead.
+            create_group = True,
+            close_fds = os /= "darwin"
           }
       input = encodeUtf8 (prefix <> T.take (embMaxChars e) t)
       parseExit bytes = case BC.readInt bytes of
@@ -374,17 +391,23 @@ runEmbedder e role t = do
     Right Nothing -> Left ("The embedding command took more than " <> T.pack (show (embTimeout e)) <> " seconds.")
     Right (Just result) -> result
 
+-- | The chunks of a text that an embedder will process, capped at 'maxChunks'.
+chunksFor :: Embedder -> Text -> [Text]
+chunksFor e t = take maxChunks (chunkText (embMaxChars e) t)
+
+-- | Embed pre-split chunks in order. The first failure stops the sequence.
+embedChunks :: Embedder -> Role -> [Text] -> IO (Either Text [Vector])
+embedChunks _ _ [] = pure (Right [])
+embedChunks e role (c : cs) = do
+  r <- runEmbedder e role c
+  case r of
+    Left why -> pure (Left why)
+    Right v -> fmap (v :) <$> embedChunks e role cs
+
 -- | The vectors of a whole memory: one for each chunk ('chunkText'), at most
 -- 'maxChunks'. The first failure is the result.
 embedText :: Embedder -> Role -> Text -> IO (Either Text [Vector])
-embedText e role t = go (take maxChunks (chunkText (embMaxChars e) t))
-  where
-    go [] = pure (Right [])
-    go (c : cs) = do
-      r <- runEmbedder e role c
-      case r of
-        Left why -> pure (Left why)
-        Right v -> fmap (v :) <$> go cs
+embedText e role t = embedChunks e role (chunksFor e t)
 
 -- | Best-effort vectors after a store write. All chunks and their persistence
 -- share one deadline, capped at five seconds. Contention skips this optional
@@ -393,7 +416,18 @@ embedText e role t = go (take maxChunks (chunkText (embMaxChars e) t))
 embedOptional :: FilePath -> Embedder -> Id -> Text -> IO ()
 embedOptional path e i body = do
   start <- getMonotonicTimeNSec
-  embedOptionalSince start path e i body
+  void (embedChunksSince start path e i (chunksFor e body))
+
+-- | Best-effort vectors for pre-split chunks, with the deadline starting now.
+embedChunksOptional :: FilePath -> Embedder -> Id -> [Text] -> IO ()
+embedChunksOptional path e i chunks = void (embedChunksOptionalStatus path e i chunks)
+
+-- | Like 'embedChunksOptional', returning 'True' when vectors were persisted
+-- and 'False' on timeout, command failure, or SQLite contention/error.
+embedChunksOptionalStatus :: FilePath -> Embedder -> Id -> [Text] -> IO Bool
+embedChunksOptionalStatus path e i chunks = do
+  start <- getMonotonicTimeNSec
+  embedChunksSince start path e i chunks
 
 -- | Best-effort vectors using a pre-loaded 'Config' (no config reload).
 embedOptionalWith :: FilePath -> Config -> Id -> Text -> IO ()
@@ -407,24 +441,30 @@ embedOptionalFromConfig path i body = do
   start <- getMonotonicTimeNSec
   void $ timeout (5000000 - 2 * cleanupWait) $ do
     me <- loadEmbedder
-    forM_ me $ \e -> embedOptionalSince start path e i body
+    forM_ me $ \e -> void (embedChunksSince start path e i (chunksFor e body))
 
-embedOptionalSince :: Word64 -> FilePath -> Embedder -> Id -> Text -> IO ()
-embedOptionalSince start path e i body = do
+embedChunksSince :: Word64 -> FilePath -> Embedder -> Id -> [Text] -> IO Bool
+embedChunksSince start path e i chunks = do
   now <- getMonotonicTimeNSec
   let elapsed = fromIntegral ((now - start) `div` 1000)
       -- Configuration, all calls and persistence use the same starting time.
       -- Leave room for TERM/KILL and reaping if a command is cancelled.
       budget = min 5 (embTimeout e) * 1000000 - elapsed - 2 * cleanupWait
-  when (budget > 0) $ void $ timeout budget $ tryVectorIO $ do
-    r <- embedText e Document body
-    case r of
-      Left _ -> pure ()
-      Right vs ->
-        bracket (openVectorsWithWait False path) (either (const (pure ())) closeVectors) $
-          either (const (pure ())) $ \s -> do
-            putVectors s (embModel e) i vs
-            recordFingerprint s (embModel e) (fingerprint e)
+  if budget <= 0
+    then pure False
+    else do
+      res <- timeout budget $ tryVectorIO $ do
+        r <- embedChunks e Document chunks
+        case r of
+          Left _ -> pure False
+          Right vs ->
+            bracket (openVectorsWithWait False path) (either (const (pure ())) closeVectors) $
+              either (const (pure False)) $ \s -> do
+                putVectorsWithFingerprint s (embModel e) (fingerprint e) i vs
+                pure True
+      pure $ case res of
+        Just (Right True) -> True
+        _ -> False
 
 -- The table ------------------------------------------------------------
 
@@ -454,6 +494,8 @@ openVectorsWithWait wait path =
     ignoreIO (setFileMode path 0o600)
     execute_ c (if wait then "PRAGMA busy_timeout = 5000" else "PRAGMA busy_timeout = 0")
     execute_ c "PRAGMA journal_mode = WAL"
+    execute_ c "PRAGMA synchronous = NORMAL"
+    execute_ c "PRAGMA temp_store = MEMORY"
     execute_ c "CREATE TABLE IF NOT EXISTS chunks (id TEXT NOT NULL, model TEXT NOT NULL, chunk INTEGER NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL, PRIMARY KEY (id, model, chunk)) WITHOUT ROWID"
     -- The fingerprint of the embedder that made the first vectors of each key
     -- (see 'fingerprint').
@@ -474,10 +516,21 @@ tryVectorIO act = do
 -- that the memory had for the model.
 putVectors :: VectorStore -> Text -> Id -> [Vector] -> IO ()
 putVectors (VectorStore c) model i vs =
-  withTransaction c $ do
-    execute c "DELETE FROM chunks WHERE id = ? AND model = ?" (Id.render i, model)
-    forM_ (zip [0 :: Int ..] vs) $ \(k, v) ->
-      execute c "INSERT INTO chunks (id, model, chunk, dim, vec) VALUES (?, ?, ?, ?, ?)" (Id.render i, model, k, length v, encodeVector v)
+  withImmediateTransaction c $ insertChunks c model i vs
+
+-- | Store the vectors of a memory and record the embedder fingerprint atomically
+-- in a single transaction.
+putVectorsWithFingerprint :: VectorStore -> Text -> Text -> Id -> [Vector] -> IO ()
+putVectorsWithFingerprint (VectorStore c) model fp i vs =
+  withImmediateTransaction c $ do
+    insertChunks c model i vs
+    execute c "INSERT OR IGNORE INTO models (key, fingerprint) VALUES (?, ?)" (model, fp)
+
+insertChunks :: Connection -> Text -> Id -> [Vector] -> IO ()
+insertChunks c model i vs = do
+  execute c "DELETE FROM chunks WHERE id = ? AND model = ?" (Id.render i, model)
+  forM_ (zip [0 :: Int ..] vs) $ \(k, v) ->
+    execute c "INSERT INTO chunks (id, model, chunk, dim, vec) VALUES (?, ?, ?, ?, ?)" (Id.render i, model, k, length v, encodeVector v)
 
 -- | Remove the vectors of other models, and of memories that are not in the
 -- set (GC deleted them). Returns the number of rows removed.
@@ -486,7 +539,7 @@ pruneVectors (VectorStore c) model live = do
   execute_ c "DROP TABLE IF EXISTS vectors"
   rows <- query_ c "SELECT DISTINCT id, model FROM chunks" :: IO [(Text, Text)]
   let gone = [(i, m) | (i, m) <- rows, m /= model || either (const True) (`Set.notMember` live) (Id.parse i)]
-  withTransaction c $ forM_ gone $ \(i, m) -> execute c "DELETE FROM chunks WHERE id = ? AND model = ?" (i, m)
+  withImmediateTransaction c $ forM_ gone $ \(i, m) -> execute c "DELETE FROM chunks WHERE id = ? AND model = ?" (i, m)
   execute c "DELETE FROM models WHERE key <> ?" (Only model)
   pure (length gone)
 
@@ -522,12 +575,17 @@ stopGroup mp ph = mask_ $ do
 cleanupWait :: Int
 cleanupWait = 50000
 
--- Poll rather than blocking in waitpid: both the command deadline and the
--- cleanup grace period must remain interruptible after stdout closes.
+-- Poll with short exponential backoff rather than blocking in waitpid: both the
+-- command deadline and the cleanup grace period must remain interruptible after
+-- stdout closes, while fast exits reap in sub-millisecond time.
 waitForExit :: ProcessHandle -> IO ExitCode
-waitForExit ph = do
-  code <- getProcessExitCode ph
-  maybe (threadDelay 10000 >> waitForExit ph) pure code
+waitForExit ph = go 250
+  where
+    go delay = do
+      code <- getProcessExitCode ph
+      case code of
+        Just c -> pure c
+        Nothing -> threadDelay delay >> go (min 8000 (delay * 2))
 
 -- | Keep the fingerprint of the embedder that writes vectors of a key, if the
 -- key has none yet. The first one stays: a later embedder with another
