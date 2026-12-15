@@ -1363,8 +1363,9 @@ defaultMcpConfig = McpConfig defaultPolicyRef defaultTiersRef "agent" "" Nothing
 -- JSON, both as the text and as @structuredContent@.
 runReplicaTool :: McpConfig -> Topics.LocalReplica -> ReplicaCall -> IO ToolResult
 runReplicaTool cfg local operation = case operation of
-  ConfiguredContext _ (Just d) _ _ | mcpHttp cfg && not (isAbsoluteOrTilde d) ->
-    pure (failure (Topics.InvalidInput "cwd must be an absolute path (starting with '/' or '~')."))
+  ConfiguredContext _ (Just d) _ _
+    | mcpHttp cfg && not (isAbsoluteOrTilde d) ->
+        pure (failure (Topics.InvalidInput "cwd must be an absolute path (starting with '/' or '~')."))
   _ -> either failure (structured False . fst) <$> Api.run (pure settings) local operation
   where
     structured failed payload = ToolResult (decodeUtf8 (BL.toStrict (A.encode payload))) failed (Just payload)

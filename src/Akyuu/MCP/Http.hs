@@ -55,6 +55,7 @@ import Data.Char (isHexDigit, toLower)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
+import Data.Streaming.Network (bindPortTCP)
 import Data.String (fromString)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -64,7 +65,6 @@ import Network.HTTP.Types (Header, HeaderName, Status, status200, status202, sta
 import Network.Socket (close)
 import Network.Wai (Application, Request, RequestBodyLength (KnownLength), Response, getRequestBodyChunk, pathInfo, requestBodyLength, requestHeaderHost, requestHeaders, requestMethod, responseLBS)
 import Network.Wai.Handler.Warp qualified as Warp
-import Data.Streaming.Network (bindPortTCP)
 import System.IO (IOMode (ReadMode), withBinaryFile)
 import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
 import System.Timeout (timeout)

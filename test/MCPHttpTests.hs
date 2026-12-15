@@ -300,8 +300,9 @@ storeCases =
           v2 <- call "context" (object [])
           case at ["result", "content"] v2 of
             Just (Array arr) -> case foldr (:) [] arr of
-              (Object o : _) | Just (String t) <- KM.lookup "text" o ->
-                assertBool "mentions missing cwd" ("No cwd was given" `T.isInfixOf` t)
+              (Object o : _)
+                | Just (String t) <- KM.lookup "text" o ->
+                    assertBool "mentions missing cwd" ("No cwd was given" `T.isInfixOf` t)
               _ -> assertFailure "unexpected content"
             _ -> assertFailure "unexpected result"
           -- Relative cwd is rejected
