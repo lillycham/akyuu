@@ -109,9 +109,20 @@ runGit end watched args input limit = do
             alreadyReaped <- readIORef reaped
             unless alreadyReaped $ do
               done <- readIORef finished
-              let finishKill = do
+              let killGroup group = go (50 :: Int)
+                    where
+                      go 0 = ignoreIO (signalProcessGroup sigKILL group)
+                      go n = do
+                        r <- tryWith id (signalProcessGroup sigKILL group)
+                        case r of
+                          Left _ -> pure ()
+                          Right () -> threadDelay 10000 >> go (n - 1)
+                  finishKill = do
                     forM_ pid (\group -> ignoreIO (signalProcessGroup sigKILL group))
                     void (timeout 2000000 (waitForProcess ph))
+                    -- Re-signal until ESRCH so a descendant forked mid-killpg
+                    -- cannot survive and hold the output pipe open.
+                    forM_ pid killGroup
                     writeIORef reaped True
               if done
                 then finishKill
