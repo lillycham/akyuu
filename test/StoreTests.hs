@@ -5,7 +5,7 @@ module StoreTests (storeTests) where
 import Akyuu.Id (Id, hashBytes)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory, memoryId, renderMemory)
-import Akyuu.Store (Store, StoreError (BadMemory, Corrupt, NotFound, StoreIO), add, exists, get, getVerified, list, objectPath, openStore, storeRoot, trash, verify)
+import Akyuu.Store (Store, StoreError (BadMemory, Corrupt, NotFound, StoreIO), add, exists, get, getVerified, list, listPrefix, objectPath, openStore, storeRoot, trash, verify)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.List (sort)
@@ -305,7 +305,32 @@ listTests =
         withStore $ \s _ -> do
           i <- right =<< add s (mem "a")
           _ <- right =<< trash s i
-          list s >>= (@?= Right [])
+          list s >>= (@?= Right []),
+      testCase "listPrefix finds matches within one shard and skips non-objects" $
+        withStore $ \s _ -> do
+          i <- right =<< add s (mem "shard-target")
+          _ <- right =<< add s (mem "other-memory")
+          let dir = takeDirectory (objectPath s i)
+          BS.writeFile (dir </> ".DS_Store") "x"
+          BS.writeFile (dir </> ".tmp.write123") "x"
+          listPrefix s (T.take 15 (Id.render i)) >>= (@?= Right [i])
+          listPrefix s (T.take 9 (Id.render i)) >>= \r -> assertBool "includes i" (either (const False) (elem i) r),
+      testCase "listPrefix returns empty for a missing shard directory" $
+        withStore $ \s _ ->
+          listPrefix s "sha256-deadbeef" >>= (@?= Right []),
+      testCase "listPrefix returns all ambiguous matches within a shard" $
+        withStore $ \s _ -> do
+          let mkHex d = either (error . show) id (Id.parse ("sha256-ab" <> T.replicate 62 d))
+              a = mkHex "0"
+              b = mkHex "1"
+          plant s a "x"
+          plant s b "y"
+          found <- right =<< listPrefix s "sha256-ab"
+          sort found @?= sort [a, b],
+      testCase "listPrefix skips a regular file with a shard name" $
+        withStore $ \s _ -> do
+          BS.writeFile (storeRoot s </> "store" </> "cd") "not-a-dir"
+          listPrefix s "sha256-cd12" >>= (@?= Right [])
     ]
 
 verifyTests :: TestTree

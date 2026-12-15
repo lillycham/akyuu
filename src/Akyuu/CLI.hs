@@ -41,6 +41,7 @@ import Akyuu.Check (CheckOptions (CheckOptions, hubDegree, longLog, minWords, ne
 import Akyuu.Config qualified as Config
 import Akyuu.Disabled qualified as Disabled
 import Akyuu.Embed qualified as Embed
+import Akyuu.EmbedQueue qualified as EmbedQueue
 import Akyuu.Error (AkyuuError (BadConfig, BadInput, BadName, ReplicaFailed, SyncFailed), describe, fromBuild)
 import Akyuu.Frontend (checkFindings, contextLines, contextOf, neighbourText, readLogWithin, searchLines, sourceShow, walkInterrupted)
 import Akyuu.Fs (tryWith)
@@ -52,7 +53,7 @@ import Akyuu.Levels (LogView (Plain, Resolution, Todo), defaultKeep, defaultSize
 import Akyuu.MCP qualified as MCP
 import Akyuu.Memory (renderMemory)
 import Akyuu.NewMemory (NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), checkField)
-import Akyuu.Ops (Env (envConfig, envStore), IdSpec, SearchMode (Fused, MeaningOnly, TextOnly), addMemory, addUnderRef, amendMemory, appendEpisode, compareMemories, dryRunGC, embedMissing, evalSearch, getMemory, initStore, listPinned, listRefValues, listReviewed, noteEpisode, parseDuration, parseIdSpec, pinMemory, policyRefOf, pruneEmbeddings, readLevels, readRef, reindexCache, resolveId, resolveRoot, reviewPair, runGC, setRefTo, sourcePointers, statusOf, summariseLog, supersedeMemory, tiersRefOf, unfoldMemory, unpinMemory, unreviewPair, verifyOk, verifyStore, withEnvConfig)
+import Akyuu.Ops (Embedding (Queued), Env (envConfig, envEmbedding, envStore), IdSpec, SearchMode (Fused, MeaningOnly, TextOnly), addMemory, addUnderRef, amendMemory, appendEpisode, compareMemories, dryRunGC, embedMissing, evalSearch, getMemory, initStore, listPinned, listRefValues, listReviewed, noteEpisode, parseDuration, parseIdSpec, pinMemory, policyRefOf, pruneEmbeddings, readLevels, readRef, reindexCache, resolveId, resolveRoot, reviewPair, runGC, setRefTo, sourcePointers, statusOf, summariseLog, supersedeMemory, tiersRefOf, unfoldMemory, unpinMemory, unreviewPair, verifyOk, verifyStore, withEnvConfig)
 import Akyuu.Ops qualified as Ops
 import Akyuu.Query (SearchOptions (SearchOptions, searchFollow, searchHops, searchLimit), defaultSearchOptions)
 import Akyuu.Refs (Expected (MustBe, MustBeAbsent, Unchecked), Name, Ref (current), mkName, nameText)
@@ -77,7 +78,9 @@ import Akyuu.Tier (Place (Place), defaultTier)
 import Akyuu.Web.Page qualified as Page
 import Akyuu.Web.Read qualified as Read
 import Akyuu.Web.Server qualified as Server
-import Control.Exception (IOException, try)
+import Control.Concurrent (myThreadId)
+import Control.Exception (Exception (fromException, toException), IOException, asyncExceptionFromException, asyncExceptionToException, bracket, catch, throwTo, try)
+import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), except, runExceptT, throwE)
 import Data.Aeson (Value, eitherDecodeStrict', encode, object, toJSON, (.=))
@@ -85,6 +88,7 @@ import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
+import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -99,6 +103,7 @@ import System.Environment (getArgs, getProgName, lookupEnv)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess), exitWith)
 import System.IO (hFlush, hIsTerminalDevice, hPutStrLn, stderr, stdout)
 import System.Posix.Files (setFileCreationMask)
+import System.Posix.Signals (Handler (Catch), installHandler, sigTERM)
 
 -- Commands -------------------------------------------------------------
 
@@ -928,7 +933,11 @@ runCommand env c = runExceptT $ case c of
           | Config.sValue (Config.cfgSourceMcp cfg) = Just (Config.sValue (Config.cfgSourceRoots cfg))
           | otherwise = Nothing
         mcpConfig = MCP.McpConfig (nameText policy) (nameText tiers) agent (Just place) toolSet related source (Just (Store.storeRoot (envStore env)))
-    liftIO (MCP.serve mcpConfig env)
+    liftIO $ withMcpTerm $ case Embed.embedderFromConfig cfg of
+      Nothing -> MCP.serve mcpConfig env
+      Just e ->
+        EmbedQueue.withEmbedQueue (Embed.vectorsPath (Store.storeRoot (envStore env))) e $ \q ->
+          MCP.serve mcpConfig env {envEmbedding = Queued q}
     pure (Output BS.empty True False)
   Serve port -> do
     liftIO (Server.serve env port announce)
@@ -1090,7 +1099,10 @@ replicaWebAction cfg root options action = do
 
 -- | The program: parse the arguments, find the store, run the command.
 main :: IO ()
-main = do
+main = catch runMain (\McpTerm -> exitWith ExitSuccess)
+
+runMain :: IO ()
+runMain = do
   -- Everything that akyuu writes belongs to one store, and no other user of
   -- the machine needs to read or write it. The store objects get their
   -- owner-only mode from how they are written, but SQLite makes its cache
@@ -1127,7 +1139,7 @@ main = do
               local <- ExceptT (first ReplicaFailed <$> Topics.openLocal root)
               place <- liftIO (placeFor Nothing)
               let configured = configuredAgent cfg
-              liftIO (MCP.serveReplica (MCP.defaultMcpConfig {MCP.mcpAgent = configured, MCP.mcpPolicyRef = nameText policy, MCP.mcpTiersRef = nameText tiers, MCP.mcpPlace = Just place, MCP.mcpToolSet = MCP.Replicated, MCP.mcpRoot = Just root}) local)
+              liftIO (withMcpTerm (MCP.serveReplica (MCP.defaultMcpConfig {MCP.mcpAgent = configured, MCP.mcpPolicyRef = nameText policy, MCP.mcpTiersRef = nameText tiers, MCP.mcpPlace = Just place, MCP.mcpToolSet = MCP.Replicated, MCP.mcpRoot = Just root}) local))
               pure (Output BS.empty True False)
             -- seed makes the store, so it runs before withEnvConfig.
             Seed _ -> do
@@ -1209,6 +1221,29 @@ configuredAgent cfg = case Config.cfgAgent cfg of
 -- | The agent that was given, or else the agent of the config.
 agentOr :: Config.Config -> Maybe Text -> Text
 agentOr cfg = fromMaybe (Config.sValue (Config.cfgAgent cfg))
+
+-- | Asynchronous exception delivered to the MCP main thread on SIGTERM so
+-- background workers skip the normal EOF drain and cancel/join immediately.
+data McpTerm = McpTerm deriving (Show)
+
+instance Exception McpTerm where
+  toException = asyncExceptionToException
+  fromException = asyncExceptionFromException
+
+-- | Run an MCP server action with a one-shot SIGTERM handler that interrupts
+-- the main thread with 'McpTerm' and returns cleanly once brackets finish
+-- releasing. Subsequent SIGTERM signals are ignored so they cannot interrupt
+-- worker cancellation and cleanup joins.
+withMcpTerm :: IO () -> IO ()
+withMcpTerm action = do
+  mainTid <- myThreadId
+  fired <- newIORef False
+  let onTerm = do
+        firstSignal <- atomicModifyIORef' fired (\b -> (True, not b))
+        when firstSignal (throwTo mainTid McpTerm)
+      install = installHandler sigTERM (Catch onTerm) Nothing
+      restore old = void (installHandler sigTERM old Nothing)
+  catch (bracket install restore (const action)) (\McpTerm -> pure ())
 
 -- | Where the command runs: the home directory, and the directory that was
 -- given or else the current one.

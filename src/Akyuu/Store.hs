@@ -40,6 +40,7 @@ module Akyuu.Store
     getVerified,
     exists,
     list,
+    listPrefix,
 
     -- * Integrity and GC
     verify,
@@ -211,6 +212,25 @@ list s = tryIO $ do
   pure $ mapMaybe toId names
   where
     base = storeRoot s </> "store"
+
+-- | All 'Id' values in the store whose text form starts with @prefix@ (for
+-- example @"sha256-9f3a"@). When the prefix fixes the two-digit shard name,
+-- only that shard directory is listed; otherwise falls back to 'list'.
+listPrefix :: Store -> T.Text -> IO (Either StoreError [Id])
+listPrefix s prefix = case T.stripPrefix "sha256-" prefix of
+  Just rest
+    | T.length rest >= 2,
+      let sh = T.unpack (T.take 2 rest),
+      isShardName sh ->
+        tryIO $ do
+          let dir = storeRoot s </> "store" </> sh
+          isDir <- doesDirectoryExist dir
+          if not isDir
+            then pure []
+            else do
+              names <- ifMissing [] (listDirectory dir)
+              pure [i | Just i <- map toId names, prefix `T.isPrefixOf` render i]
+  _ -> fmap (filter ((prefix `T.isPrefixOf`) . render)) <$> list s
 
 -- | Is this the name of a shard directory: two hex digits, lower case? This
 -- is the form that 'shard' makes.

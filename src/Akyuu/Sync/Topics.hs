@@ -256,7 +256,7 @@ resolveLogGuarded guard local name expected new = writeTopicWith guard local nam
 -- as topics. GC never calls this function or invents a removal event.
 changeResource :: LocalReplica -> Version -> Action -> IO (Either TopicError Snapshot)
 changeResource (LocalReplica repo replica) expected action = fmap join $ tryWith TopicIO $ runExceptT $ do
-  snapshot <- storage (loadSnapshot repo)
+  preloaded@(snapshot, _) <- storage (Repository.loadSnapshotWithPack repo)
   let state = snapshotState snapshot
       resource = resourceOf action
       token = version state resource
@@ -273,7 +273,7 @@ changeResource (LocalReplica repo replica) expected action = fmap join $ tryWith
   traverse_ (storage . readMemory snapshot) targets
   (nonce, now) <- liftIO freshEventData
   event <- either (throwE . InvalidInput . describeEventError) pure (mkEvent (storeId state) replica nonce (Map.keysSet (resourceHeads state resource)) action now)
-  result <- liftIO (commitLocal repo expected event [])
+  result <- liftIO (Repository.commitLocalFrom repo preloaded expected event [])
   case result of
     Left (InvalidState StaleVersion) -> do
       latest <- storage (loadSnapshot repo)
@@ -286,7 +286,7 @@ changeResource (LocalReplica repo replica) expected action = fmap join $ tryWith
 -- checked again inside the repository transaction.
 appendLogChecked :: LocalReplica -> Name -> Version -> NewMemory -> [(Resource, Version)] -> IO (Either TopicError TopicView)
 appendLogChecked local@(LocalReplica repo replica) name expected input checks = fmap join $ tryWith TopicIO $ runExceptT $ do
-  snapshot <- storage (loadSnapshot repo)
+  preloaded@(snapshot, _) <- storage (Repository.loadSnapshotWithPack repo)
   view <- viewAt snapshot name
   unless (expected == viewVersion view) (throwE (StaleTopic view))
   unless (viewStatus view `elem` [Missing, LogTopic]) (throwE (NeedsResolution view))
@@ -298,7 +298,7 @@ appendLogChecked local@(LocalReplica repo replica) name expected input checks = 
   let predecessors = Set.fromList [Edge Follows (headMemoryId entry) | entry <- viewHeads view]
   memory <- either (throwE . InvalidInput . describeBuildError) pure (buildMemory now input {newEdges = newEdges input <> predecessors})
   event <- either (throwE . InvalidInput . describeEventError) pure (mkEvent (storeId state) replica nonce (Map.keysSet (resourceHeads state (RefResource name))) (AppendLog name (memoryId memory)) now)
-  result <- liftIO (Repository.commitLocalChecked repo expected event [(memoryId memory, renderMemory memory)] checks)
+  result <- liftIO (Repository.commitLocalCheckedFrom repo preloaded expected event [(memoryId memory, renderMemory memory)] checks)
   case result of
     Left (InvalidState StaleVersion) -> ExceptT (readTopic local name) >>= throwE . StaleTopic
     Left (InvalidState (State.StaleDependency _)) -> throwE (InvalidInput "The summary sources changed. Read the log levels before another summary.")
@@ -312,7 +312,7 @@ writeTopic = writeTopicWith (const (pure (Right [])))
 
 writeTopicWith :: ResolutionGuard -> LocalReplica -> Name -> TopicWrite -> IO (Either TopicError TopicView)
 writeTopicWith guard local@(LocalReplica repo replica) name operation = fmap join $ tryWith TopicIO $ runExceptT $ do
-  snapshot <- storage (loadSnapshot repo)
+  preloaded@(snapshot, _) <- storage (Repository.loadSnapshotWithPack repo)
   view <- viewAt snapshot name
   let state = snapshotState snapshot
       creating = case operation of CreateWrite _ -> True; _ -> False
@@ -349,7 +349,7 @@ writeTopicWith guard local@(LocalReplica repo replica) name operation = fmap joi
         | resolving = ResolveTopic name digest
         | otherwise = SetTopic name digest
   event <- either (throwE . InvalidInput . describeEventError) pure (mkEvent (storeId state) replica nonce parents action now)
-  result <- liftIO (Repository.commitLocalChecked repo (viewVersion view) event payloads checks)
+  result <- liftIO (Repository.commitLocalCheckedFrom repo preloaded (viewVersion view) event payloads checks)
   case result of
     Left (InvalidState StaleVersion) -> do
       latest <- ExceptT (readTopic local name)

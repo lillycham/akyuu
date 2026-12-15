@@ -3,18 +3,22 @@
 module EmbedTests (embedTests) where
 
 import Akyuu.Config (Config (cfgEmbed), EmbedSettings (esCommand, esCommandEnv, esKey, esQueryPrefix), loadConfig)
-import Akyuu.Embed (Embedder (Embedder, embArgs, embDocumentPrefix, embMaxChars, embQueryPrefix, embTimeout), Role (Document, QueryText), chunkText, closeVectors, cosine, decodeVector, encodeVector, fingerprint, fuse, loadVectors, openVectors, parseVector, pruneVectors, putVectors, rankBySimilarity, recordFingerprint, runEmbedder, storedFingerprint)
+import Akyuu.Embed (Embedder (Embedder, embArgs, embDocumentPrefix, embMaxChars, embQueryPrefix, embTimeout), Role (Document, QueryText), chunkText, closeVectors, cosine, decodeVector, encodeVector, fingerprint, fuse, loadVectors, openVectors, parseVector, pruneVectors, putVectors, putVectorsWithFingerprint, rankBySimilarity, recordFingerprint, runEmbedder, storedFingerprint)
 import Akyuu.Embed qualified
-import Akyuu.Ops (EmbedReport (embedChanged, embedded), Env (envConfig), SearchMode (MeaningOnly, TextOnly), addMemory, addUnderRef, embedMissing, relatedTopics, searchMemoriesMode)
+import Akyuu.EmbedQueue (offer, settleSmall, withEmbedQueue, withEmbedQueueOptions)
+import Akyuu.Fs (ignoreIO)
+import Akyuu.Ops (EmbedReport (embedChanged, embedded), Embedding (Queued), Env (envConfig, envEmbedding), SearchMode (MeaningOnly, TextOnly), addMemory, addUnderRef, embedMissing, relatedTopics, searchMemoriesMode)
 import Akyuu.Query (Match (matchId), SearchResult (corrections, matches), defaultSearchOptions)
 import Akyuu.Refs (mkName, nameText)
 import Akyuu.Related (Reason (SimilarText), Related (relName, relReason), defaultConfig)
 import Akyuu.SearchEval (Case (Case, caseCategory, caseExpect, caseGuess, caseQuery), parseCases, passes)
 import Control.Concurrent (forkFinally, killThread, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (AsyncException (ThreadKilled), bracket, bracket_, fromException)
+import Control.Exception (AsyncException (ThreadKilled), ErrorCall (ErrorCall), bracket, bracket_, finally, fromException, throwIO, try)
 import Control.Monad (unless)
+import Data.ByteString qualified as BS
 import Data.Either (isLeft)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -25,6 +29,8 @@ import Support (nid, right, withTempDir)
 import System.Directory (doesFileExist)
 import System.Environment (getEnvironment, setEnv, unsetEnv)
 import System.FilePath ((</>))
+import System.IO (hClose)
+import System.Posix.IO (closeFd, createPipe, fdToHandle)
 import System.Timeout (timeout)
 import Test.Tasty (DependencyType (AllFinish), TestTree, dependentTestGroup, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
@@ -37,6 +43,7 @@ embedTests =
       evalSetCases,
       commandCases,
       optionalCases,
+      queueCases,
       tableCases,
       chunkCases,
       searchCases
@@ -200,6 +207,32 @@ commandCases =
             assertBool "cleanup is bounded" (diffUTCTime t1 t0 < 1)
           threadDelay 1200000
           doesFileExist survived >>= (@?= False),
+      testCase "a detached child does not inherit non-CLOEXEC descriptors from the parent" $
+        withTempDir $ \dir -> do
+          let pid = dir </> "pid"
+              ready = dir </> "ready"
+              command =
+                "(printf ready > "
+                  <> shellQuote ready
+                  <> "; exec sleep 20) </dev/null >/dev/null 2>&1 & printf '%s' \"$!\" > "
+                  <> shellQuote pid
+                  <> "; echo '[1]'"
+              cleanup = do
+                _ <- runFake ("kill -KILL $(cat " <> shellQuote pid <> ") 2>/dev/null; echo '[1]'") Document ""
+                pure ()
+          e <- fake command
+          (rFd, wFd) <- createPipe
+          rHandle <- fdToHandle rFd
+          flip finally (ignoreIO (hClose rHandle) >> ignoreIO (closeFd wFd)) $
+            bracket_ (pure ()) cleanup $ do
+              r <- runEmbedder e Document "x"
+              r @?= Right [1]
+              awaitFile ready
+              -- Close parent's write end. If the detached child inherited wFd,
+              -- reading rHandle would block instead of seeing EOF immediately.
+              closeFd wFd
+              got <- timeout 1000000 (BS.hGetSome rHandle 16)
+              got @?= Just BS.empty,
       testCase "the fingerprint leaves out the hashes of Nix store paths" $ do
         a <- fake "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-akyuu-embed-llama/bin/akyuu-embed-llama"
         b <- fake "/nix/store/zyxwvsrqpnmlkjihgfdcba9876543210-akyuu-embed-llama/bin/akyuu-embed-llama"
@@ -246,6 +279,13 @@ tableCases =
           _ <- pruneVectors vs "m1" Set.empty
           storedFingerprint vs "m1" >>= (@?= Just "first")
           storedFingerprint vs "m2" >>= (@?= Nothing)
+          closeVectors vs,
+      testCase "putVectorsWithFingerprint writes chunks and fingerprint atomically" $
+        withOpsEnv $ \dir _ -> do
+          vs <- right =<< openVectors (dir </> "embeddings.sqlite")
+          putVectorsWithFingerprint vs "m1" "fp-atomic" (nid 1) [[1, 2], [3, 4]]
+          loadVectors vs "m1" >>= (@?= [(nid 1, [1, 2]), (nid 1, [3, 4])])
+          storedFingerprint vs "m1" >>= (@?= Just "fp-atomic")
           closeVectors vs
     ]
 
@@ -333,6 +373,95 @@ optionalCases =
             loadVectors vs "fake" >>= (@?= [])
     ]
 
+queueCases :: TestTree
+queueCases =
+  testGroup
+    "background embed queue"
+    [ testCase "drops jobs when full without blocking or failing writes" $
+        withTempDir $ \dir -> do
+          let vecPath = dir </> "embeddings.sqlite"
+          e <- (\x -> x {embTimeout = 5}) <$> fake "cat >/dev/null; sleep 0.6; echo '[1]'"
+          withEmbedQueueOptions 1 50000 500000 vecPath e $ \q -> do
+            t0 <- getCurrentTime
+            results <- mapM (\k -> offer q (nid k) ("body " <> T.pack (show k))) [1 .. 8]
+            t1 <- getCurrentTime
+            assertBool "offers stayed non-blocking" (diffUTCTime t1 t0 < 0.25)
+            assertBool "at least one offer dropped when full" (False `elem` results),
+      testCase "drains a fast job on normal shutdown so vectors persist" $
+        withTempDir $ \dir -> do
+          let vecPath = dir </> "embeddings.sqlite"
+          e <- fake "cat >/dev/null; echo '[1, 2]'"
+          withEmbedQueue vecPath e $ \q -> do
+            accepted <- offer q (nid 7) "hello world"
+            accepted @?= True
+          bracket (right =<< openVectors vecPath) closeVectors $ \vs ->
+            loadVectors vs "fake" >>= (@?= [(nid 7, [1, 2])]),
+      testCase "settleSmall skips waiting when backlog exceeds threshold" $
+        withTempDir $ \dir -> do
+          let vecPath = dir </> "embeddings.sqlite"
+          e <- (\x -> x {embTimeout = 5}) <$> fake "cat >/dev/null; sleep 0.6; echo '[1]'"
+          withEmbedQueueOptions 8 50000 500000 vecPath e $ \q -> do
+            _ <- offer q (nid 1) "a"
+            _ <- offer q (nid 2) "b"
+            _ <- offer q (nid 3) "c"
+            _ <- offer q (nid 4) "d"
+            t0 <- getCurrentTime
+            settled <- settleSmall q 2 2000000
+            t1 <- getCurrentTime
+            settled @?= True
+            assertBool "settleSmall returned immediately on backlog" (diffUTCTime t1 t0 < 0.25),
+      testCase "bounded shutdown cancels and kills TERM-ignoring embedder children" $
+        withTempDir $ \dir -> do
+          let vecPath = dir </> "embeddings.sqlite"
+              ready = dir </> "ready"
+              survived = dir </> "survived"
+              command =
+                "trap '' TERM; (sleep 1; printf survived > "
+                  <> shellQuote survived
+                  <> ") & printf ready > "
+                  <> shellQuote ready
+                  <> "; wait"
+          e <- (\x -> x {embTimeout = 10}) <$> fake command
+          t0Ref <- newIORef =<< getCurrentTime
+          withEmbedQueueOptions 4 100000 1000000 vecPath e $ \q -> do
+            _ <- offer q (nid 9) "slow body"
+            awaitFile ready
+            getCurrentTime >>= writeIORef t0Ref
+          t1 <- getCurrentTime
+          t0 <- readIORef t0Ref
+          assertBool "shutdown respected drain+join bound" (diffUTCTime t1 t0 < 2.0)
+          threadDelay 1200000
+          doesFileExist survived >>= (@?= False),
+      testCase "exception skips drain and immediately cancels TERM-ignoring children" $
+        withTempDir $ \dir -> do
+          let vecPath = dir </> "embeddings.sqlite"
+              ready = dir </> "ready"
+              survived = dir </> "survived"
+              command =
+                "trap '' TERM; (sleep 1; printf survived > "
+                  <> shellQuote survived
+                  <> ") & printf ready > "
+                  <> shellQuote ready
+                  <> "; wait"
+          e <- (\x -> x {embTimeout = 10}) <$> fake command
+          t0Ref <- newIORef =<< getCurrentTime
+          res <-
+            try $
+              withEmbedQueueOptions 4 5000000 1000000 vecPath e $ \q -> do
+                _ <- offer q (nid 10) "slow body"
+                awaitFile ready
+                getCurrentTime >>= writeIORef t0Ref
+                throwIO (ErrorCall "boom")
+          t1 <- getCurrentTime
+          t0 <- readIORef t0Ref
+          case (res :: Either ErrorCall ()) of
+            Left _ -> pure ()
+            Right () -> assertFailure "expected ErrorCall"
+          assertBool "exception skipped 5s drain" (diffUTCTime t1 t0 < 1.5)
+          threadDelay 1200000
+          doesFileExist survived >>= (@?= False)
+    ]
+
 -- A command that puts a text with "tea" at [1,0] and the rest at [0,1], and a
 -- query always at [1,0].
 teaCommand :: String
@@ -360,6 +489,18 @@ searchCases =
             map matchId (matches r) @?= []
             m <- right =<< searchMemoriesMode env MeaningOnly defaultSearchOptions "beverage"
             take 1 (map matchId (matches m)) @?= [a],
+      testCase "queued MCP writes return before a slow embedder finishes and settle before semantic search" $
+        withFakeModel $
+          withOpsEnv $ \dir env -> do
+            e <- (\x -> x {embTimeout = 5}) <$> fake "if [ \"$AKYUU_EMBED_ROLE\" = query ]; then echo '[1,0]'; else sleep 0.35; if grep -q tea; then echo '[1,0]'; else echo '[0,1]'; fi; fi"
+            withEmbedQueue (dir </> "embeddings.sqlite") e {Akyuu.Embed.embModel = "fake-tea"} $ \q -> do
+              let envQ = env {envEmbedding = Queued q}
+              t0 <- getCurrentTime
+              a <- right =<< addMemory envQ (note "Lilly drinks tea every morning" [])
+              t1 <- getCurrentTime
+              assertBool "write returned before 350ms embedder finished" (diffUTCTime t1 t0 < 0.25)
+              m <- right =<< searchMemoriesMode envQ MeaningOnly defaultSearchOptions "beverage"
+              take 1 (map matchId (matches m)) @?= [a],
       testCase "embed fills what is missing, and does it once" $
         withOpsEnv $ \_ env -> do
           _ <- right =<< addMemory env (note "one tea" [])

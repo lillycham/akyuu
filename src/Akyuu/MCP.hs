@@ -56,6 +56,7 @@ module Akyuu.MCP
     maxRequestLine,
     -- The reader of serve uses it; the tests call it on its own.
     firstLine,
+    readLinesFrom,
     clientAgent,
     serve,
     serveReplica,
@@ -91,7 +92,7 @@ import Akyuu.Sync.Types (Action (ClearPin, ClearReview, SetPin, SetReview), Reso
 import Akyuu.Tier (Place (Place), defaultPolicyRef, defaultTier, defaultTiersRef)
 import Akyuu.Topic qualified as Topic
 import Control.Exception (SomeAsyncException, SomeException, displayException, fromException, tryJust)
-import Control.Monad (forM_, unless, when)
+import Control.Monad (unless, when)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT)
 import Data.Aeson (Value (Array, Bool, Null, Number, Object, String), object, (.=))
 import Data.Aeson qualified as A
@@ -100,6 +101,7 @@ import Data.Aeson.KeyMap (KeyMap)
 import Data.Aeson.KeyMap qualified as KM
 import Data.Bifunctor (first)
 import Data.ByteString qualified as BS
+import Data.ByteString.Builder qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -112,7 +114,7 @@ import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Time (NominalDiffTime)
 import Data.Version (showVersion)
 import Paths_akyuu qualified as Pkg
-import System.IO (BufferMode (LineBuffering), Handle, hFlush, hIsEOF, hPutStrLn, hSetBinaryMode, hSetBuffering, stderr, stdin, stdout)
+import System.IO (BufferMode (BlockBuffering), hFlush, hSetBinaryMode, hSetBuffering, stderr, stdin, stdout)
 
 -- Calls ----------------------------------------------------------------
 
@@ -1456,18 +1458,23 @@ handleLine cfg run line
 
 -- | The name of the client in an @initialize@ request (@clientInfo.name@),
 -- made fit for the agent header: lower case, and spaces as hyphens. 'Nothing'
+-- for any other value, or a name that is not valid.
+clientAgentValue :: Value -> Maybe Text
+clientAgentValue (Object o)
+  | Just (String "initialize") <- KM.lookup "method" o,
+    Just (Object p) <- KM.lookup "params" o,
+    Just (Object ci) <- KM.lookup "clientInfo" p,
+    Just (String n) <- KM.lookup "name" ci,
+    let name = T.intercalate "-" (T.words (T.toLower n)),
+    Right v <- checkField "agent" name =
+      Just v
+clientAgentValue _ = Nothing
+
+-- | The name of the client in an @initialize@ request (@clientInfo.name@),
+-- made fit for the agent header: lower case, and spaces as hyphens. 'Nothing'
 -- for any other line, or a name that is not valid.
 clientAgent :: BS.ByteString -> Maybe Text
-clientAgent line = case A.decodeStrict line of
-  Just (Object o)
-    | Just (String "initialize") <- KM.lookup "method" o,
-      Just (Object p) <- KM.lookup "params" o,
-      Just (Object ci) <- KM.lookup "clientInfo" p,
-      Just (String n) <- KM.lookup "name" ci,
-      let name = T.intercalate "-" (T.words (T.toLower n)),
-      Right v <- checkField "agent" name ->
-        Just v
-  _ -> Nothing
+clientAgent line = A.decodeStrict line >>= clientAgentValue
 
 -- Reading requests -------------------------------------------------------
 
@@ -1487,17 +1494,43 @@ firstLine buf = case BS.elemIndex 10 buf of
   Just i -> Just (BS.take i buf, BS.drop (i + 1) buf)
   Nothing -> Nothing
 
--- | Read from the handle, starting with the bytes already buffered, through
--- the newline, throw the line away, and give the bytes behind the newline.
--- serve uses it to skip a request that is over 'maxRequestLine', so that the
--- reader and the client stay in step about where the next request starts.
--- An input that ends without a newline ends the line, as the loop does.
-dropLine :: Handle -> BS.ByteString -> IO BS.ByteString
-dropLine h buf = case firstLine buf of
-  Just (_, rest) -> pure rest
-  Nothing -> do
-    chunk <- BS.hGetSome h 65536
-    if BS.null chunk then pure BS.empty else dropLine h chunk
+-- | Read lines in O(n) time from an arbitrary chunk source (returning
+-- 'BS.empty' on EOF), enforcing a per-line byte limit. Oversized lines are
+-- skipped through their terminating newline before calling @onTooLong@,
+-- keeping the stream aligned for subsequent lines.
+readLinesFrom :: Int -> IO BS.ByteString -> (BS.ByteString -> IO ()) -> IO () -> IO ()
+readLinesFrom limit readChunk onLine onTooLong = loop [] 0 BS.empty
+  where
+    dropUntilNewline = do
+      chunk <- readChunk
+      if BS.null chunk
+        then pure BS.empty
+        else case firstLine chunk of
+          Just (_, rest) -> pure rest
+          Nothing -> dropUntilNewline
+
+    loop revChunks accLen buf = case firstLine buf of
+      Just (prefix, rest) -> do
+        let lineLen = accLen + BS.length prefix
+        if lineLen > limit
+          then onTooLong
+          else do
+            let line = if null revChunks then prefix else BS.concat (reverse (prefix : revChunks))
+            onLine line
+        loop [] 0 rest
+      Nothing -> do
+        let nextLen = accLen + BS.length buf
+        if nextLen > limit
+          then do
+            rest <- dropUntilNewline
+            onTooLong
+            loop [] 0 rest
+          else do
+            let chunks' = if BS.null buf then revChunks else buf : revChunks
+            chunk <- readChunk
+            if BS.null chunk
+              then unless (nextLen == 0) (onLine (BS.concat (reverse chunks')))
+              else loop chunks' nextLen chunk
 
 -- | Serve the protocol on stdin and stdout until stdin ends.
 --
@@ -1514,45 +1547,36 @@ serveUsing :: (McpTool c) => McpConfig -> (McpConfig -> c -> IO ToolResult) -> I
 serveUsing cfg run = do
   hSetBinaryMode stdin True
   hSetBinaryMode stdout True
-  hSetBuffering stdout LineBuffering
+  hSetBuffering stdout (BlockBuffering Nothing)
   logLine "akyuu mcp: ready on stdio"
   cfgRef <- newIORef cfg
-  loop cfgRef BS.empty
+  readLinesFrom maxRequestLine (BS.hGetSome stdin 65536) (serveLine cfgRef) (reply tooLongError)
   logLine "akyuu mcp: stdin closed, stopping"
   where
-    loop cfgRef buf = case firstLine buf of
-      Just (line, rest) -> do
-        serveLine cfgRef line
-        loop cfgRef rest
-      Nothing
-        | BS.length buf > maxRequestLine -> do
-            -- One request that is over 'maxRequestLine': answer one parse
-            -- error, and drop the line up to its newline (in bounded
-            -- chunks). The bytes behind the newline carry on, so the
-            -- reader and the client stay in step about where the next
-            -- request starts.
-            rest <- dropLine stdin buf
-            reply (errorResponse Null parseError ("Parse error: a request is over " <> T.pack (show maxRequestLine) <> " bytes."))
-            loop cfgRef rest
-        | otherwise -> do
-            eof <- hIsEOF stdin
-            if eof
-              then unless (BS.null buf) (serveLine cfgRef buf)
-              else do
-                chunk <- BS.hGetSome stdin 65536
-                unless (BS.null chunk) (loop cfgRef (buf <> chunk))
+    tooLongError =
+      errorResponse Null parseError ("Parse error: a request is over " <> T.pack (show maxRequestLine) <> " bytes.")
 
-    -- One request line: its answer out, one line of JSON. A line that is
-    -- not JSON gives a parse error, from handleLine.
-    serveLine cfgRef line = do
-      -- With no agent set, the name of the client becomes the agent.
-      forM_ (clientAgent line) $ \name ->
-        modifyIORef' cfgRef (\c -> if T.null (mcpAgent c) then c {mcpAgent = name} else c)
-      now <- readIORef cfgRef
-      answerLine now (run now) line >>= mapM_ reply
+    -- One request line: decode JSON once, update client agent if needed, and
+    -- emit its answer as one line of JSON.
+    serveLine cfgRef line
+      | BC.all (`elem` (" \t\r" :: String)) line = pure ()
+      | otherwise = case A.eitherDecodeStrict line of
+          Left _ -> reply (errorResponse Null parseError "Parse error: the line is not JSON.")
+          Right val -> do
+            now0 <- readIORef cfgRef
+            now <-
+              if T.null (mcpAgent now0)
+                then case clientAgentValue val of
+                  Just name -> do
+                    let updated = now0 {mcpAgent = name}
+                    modifyIORef' cfgRef (const updated)
+                    pure updated
+                  Nothing -> pure now0
+                else pure now0
+            answerValue now (run now) val >>= mapM_ reply
 
-    -- One protocol message on stdout, as one line.
-    reply v = BL.hPut stdout (A.encode v <> "\n") >> hFlush stdout
+    -- One protocol message on stdout, as one line, streamed via Builder.
+    reply v = B.hPutBuilder stdout (A.fromEncoding (A.toEncoding v) <> B.char7 '\n') >> hFlush stdout
 
 -- | The answer to one line of input, as 'serve' gives it: the line is
 -- answered ('handleLine') with the second argument.
@@ -1565,22 +1589,28 @@ serveUsing cfg run = do
 -- their normal answers. A tool that throws an exception (a bug) gives an
 -- error result, and the text goes to stderr.
 answerLine :: forall c. (McpTool c) => McpConfig -> (c -> IO ToolResult) -> BS.ByteString -> IO (Maybe Value)
-answerLine cfg run line = do
+answerLine cfg run line
+  | BC.all (`elem` (" \t\r" :: String)) line = pure Nothing
+  | otherwise = case A.eitherDecodeStrict line of
+      Left _ -> pure (Just (errorResponse Null parseError "Parse error: the line is not JSON."))
+      Right val -> answerValue cfg run val
+
+answerValue :: forall c. (McpTool c) => McpConfig -> (c -> IO ToolResult) -> Value -> IO (Maybe Value)
+answerValue cfg run val = do
   off <- Disabled.isDisabled (mcpRoot cfg)
   if off
-    then maybe (handleLine cfg (const (pure disabled) :: c -> IO ToolResult) line) (pure . Just) (disabledCall line)
-    else handleLine cfg safeRun line
+    then maybe (handleMessage cfg (const (pure disabled) :: c -> IO ToolResult) val) (pure . Just) (disabledCallValue val)
+    else handleMessage cfg safeRun val
   where
     disabled = textResult (T.pack Disabled.disabledMessage) True
     -- The answer to a tools/call request while akyuu is off.
-    disabledCall l = case A.decodeStrict l of
-      Just (Object o)
-        | KM.lookup "jsonrpc" o == Just (String "2.0"),
-          Just (String "tools/call") <- KM.lookup "method" o,
-          Just i <- KM.lookup "id" o,
-          validRequestId i ->
-            Just (response i (toolResultValue disabled))
-      _ -> Nothing
+    disabledCallValue (Object o)
+      | KM.lookup "jsonrpc" o == Just (String "2.0"),
+        Just (String "tools/call") <- KM.lookup "method" o,
+        Just i <- KM.lookup "id" o,
+        validRequestId i =
+          Just (response i (toolResultValue disabled))
+    disabledCallValue _ = Nothing
     validRequestId (String _) = True
     validRequestId (Number _) = True
     validRequestId _ = False
@@ -1598,4 +1628,4 @@ answerLine cfg run line = do
 
 -- | One line of the log, on stderr.
 logLine :: Text -> IO ()
-logLine t = BS.hPut stderr (encodeUtf8 t) >> hPutStrLn stderr "" >> hFlush stderr
+logLine t = BS.hPut stderr (encodeUtf8 (t <> "\n")) >> hFlush stderr

@@ -233,7 +233,11 @@ openConn path = do
   -- readable by the group and by others. If the file is not this user's to
   -- change, or the filesystem has no modes at all, the attempt is skipped.
   ignoreIO (setFileMode path 0o600)
-  execute_ conn "PRAGMA busy_timeout = 5000" `onException` close conn
+  let configure = do
+        execute_ conn "PRAGMA busy_timeout = 5000"
+        execute_ conn "PRAGMA synchronous = NORMAL"
+        execute_ conn "PRAGMA temp_store = MEMORY"
+  configure `onException` close conn
   pure conn
 
 -- | Open the cache of a store. Make the file and the tables if they are not
@@ -418,11 +422,17 @@ sync cache@(Cache c) st = runExceptT $ do
   ids <- withExceptT CacheStore (ExceptT (Store.list st))
   have <- ExceptT (cachedIds cache)
   let report = diff (Set.fromList ids) have
-  new <- fetchAll st (added report)
-  ExceptT $ tryAs CacheSQL $ withImmediateTransaction c $ do
-    forM_ new $ \(i, m) -> insertMemory c i m
-    forM_ (removed report) (deleteMemory c)
-  pure report {added = map fst new}
+  if null (added report) && null (removed report)
+    then pure report
+    else do
+      new <- fetchAll st (added report)
+      if null new && null (removed report)
+        then pure report {added = []}
+        else do
+          ExceptT $ tryAs CacheSQL $ withImmediateTransaction c $ do
+            forM_ new $ \(i, m) -> insertMemory c i m
+            forM_ (removed report) (deleteMemory c)
+          pure report {added = map fst new}
 
 -- | Read these objects from the store. An object that is not there any more
 -- (GC swept it) is left out of the result, and so is a file that is not a valid

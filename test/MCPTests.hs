@@ -25,7 +25,7 @@ import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Lazy qualified as BL
 import Data.Functor.Identity (runIdentity)
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -328,7 +328,26 @@ protocolCases =
       testCase "firstLine of bytes with no newline yet" $
         firstLine "one" @?= Nothing,
       testCase "the request line cap bounds the server, not a real tool call" $ do
-        assertBool "cap" (maxRequestLine >= 1024 * 1024 && maxRequestLine <= 64 * 1024 * 1024)
+        assertBool "cap" (maxRequestLine >= 1024 * 1024 && maxRequestLine <= 64 * 1024 * 1024),
+      testCase "readLinesFrom handles exact limit, overflow across chunks, multi-line chunks, and EOF without newline" $ do
+        let feed limit chunks = do
+              src <- newIORef chunks
+              out <- newIORef ([] :: [Either () BL.ByteString])
+              let nextChunk = atomicModifyIORef' src $ \cs -> case cs of
+                    [] -> ([], "")
+                    (c : rest) -> (rest, c)
+              MCP.readLinesFrom
+                limit
+                nextChunk
+                (\l -> modifyIORef' out (Right (BL.fromStrict l) :))
+                (modifyIORef' out (Left () :))
+              reverse <$> readIORef out
+        -- Exact limit (4 bytes), overflow in same chunk (5 bytes), multi-line chunk, EOF without newline
+        feed 4 ["abcd\n", "abcde\nxy\nz", "w"] >>= (@?= [Right "abcd", Left (), Right "xy", Right "zw"])
+        -- Overflow spanning multiple chunks stays aligned on the next line
+        feed 4 ["ab", "cd", "e", "fg\nok\n"] >>= (@?= [Left (), Right "ok"])
+        -- Multi-chunk line right at limit (4 bytes)
+        feed 4 ["a", "b", "c", "d\n"] >>= (@?= [Right "abcd"])
     ]
 
 -- Tool calls -----------------------------------------------------------
