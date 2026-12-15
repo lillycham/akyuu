@@ -1,45 +1,28 @@
-# akyuu for Claude Code
+# Akyuu for Claude Code
 
-A Claude Code plugin that connects each session to an akyuu store. It holds:
+This plugin connects Claude Code sessions to your local Akyuu store. It bundles:
 
-- **The MCP server.** `akyuu mcp`, with the default tool set.
-- **The context at the start.** Three `SessionStart` hooks print
-  `akyuu context --page 1` to `--page 3`, so the memories of the tier and of
-  the project are in the session before the first prompt. The same hooks run
-  again after `/compact` and `/clear`, so the memories come back after a
-  compaction. See [docs/hooks.md](../../docs/hooks.md) for why there are pages.
-  A fourth hook, `akyuu source hook`, tells the agent the id of its session, so
-  that it can make a pointer to the session when it writes a memory (see
-  [docs/provenance.md](../../docs/provenance.md)). It prints nothing, and does
-  not fail, on an akyuu that is too old to have it.
-- **A skill, `memory`.** How to read and write memories with the tools. A
-  policy in the store wins over it.
-- **A status line.** The counts of the store, and how many writes this session
-  made, after the name of the plugin: `650 memories, 50 refs · 2 written here`.
-- **`/akyuu-note TEXT`.** Writes a note in the log of the current directory
-  without a turn of the model.
+- **MCP server:** runs `akyuu mcp` with the default (`ordinary`) tool set.
+- **Session-start hooks:** three `SessionStart` hooks run `akyuu context --page 1` through `--page 3` so your `always`-tier and project-specific memories are loaded before your first prompt (and reloaded automatically after `/compact` or `/clear`). See [docs/hooks.md](../../docs/hooks.md) for why context is paginated. A fourth hook (`akyuu source hook`) passes the current session ID to Claude so it can attach provenance pointers when writing memories (see [docs/provenance.md](../../docs/provenance.md)); on older Akyuu builds without `source hook`, it stays silent and never fails.
+- **`memory` skill:** concise guidance on reading and writing memories with the MCP tools (overridden by your store's own `policy/memory` if present).
+- **Status line:** displays store counts and writes made in the current session, e.g. `650 memories, 50 refs · 2 written here`.
+- **`/akyuu-note TEXT`:** appends a note straight to the current directory's episode log without spending a model turn.
 
-## Install
+## Installation
 
-The plugin runs `akyuu` from `PATH`, with no `--root`. Set `root` in
-`~/.config/akyuu/config.toml` (or `AKYUU_ROOT`) first, and check that
-`akyuu status` works in a shell. See [docs/install.md](../../docs/install.md).
+The plugin invokes `akyuu` from your `PATH` without passing `--root`. Make sure `root` is set in `~/.config/akyuu/config.toml` (or via `AKYUU_ROOT`) and confirm `akyuu status` works in your shell first (see [docs/install.md](../../docs/install.md)).
 
-In Claude Code:
+Then install the plugin inside Claude Code:
 
-```
+```text
 /plugin install akyuu --marketplace lillycham/akyuu
 ```
 
-If you added the MCP server or the `SessionStart` hooks yourself before, remove
-them. Otherwise each session loads the context two times and has two akyuu
-servers.
+If you previously configured the Akyuu MCP server or `SessionStart` hooks manually, remove them—otherwise each session will start two MCP servers and load your context twice.
 
-The status line and `/akyuu-note` use the function hooks of Claude Code, an
-early-access interface. On a version without it, the rest of the plugin still
-works.
+The status line and `/akyuu-note` rely on Claude Code's function hooks (an early-access feature). On Claude Code builds without function hooks, the MCP server, startup hooks, and skill continue to work normally.
 
-## Develop
+## Development
 
 ```sh
 claude plugin validate contrib/claude-code

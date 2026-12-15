@@ -1,35 +1,30 @@
 # Contributing
 
-Thanks for looking. Akyuu is a small project and this is a short guide.
+Thanks for taking an interest in Akyuu. It's a small codebase, so this guide is short.
 
-## Build and test
+## Building and testing
 
-You need Nix with flakes.
+You will need Nix with flakes enabled:
 
 ```sh
-nix develop            # GHC, cabal, ormolu and the tools of the checks
+nix develop            # GHC, cabal, ormolu, and check dependencies
 cabal build all
-cabal test             # the unit tests
-nix flake check        # the unit tests, the shell checks and the module check
-ormolu -i $(git ls-files '*.hs')  # the formatter; nix flake check checks it
+cabal test             # unit tests
+nix flake check        # unit tests, shell checks, and module checks
+ormolu -i $(git ls-files '*.hs')  # formatter (verified by nix flake check)
 ```
 
-The tests do not touch your own store or your own embedding settings.
+The test suite is self-contained and never touches your personal store or embedding configuration.
 
-`eval/` has a second kind of test: shell checks of the whole program, and scenarios for an agent to
-do. `eval/checks.sh` takes about 25 seconds. See [eval/README.md](eval/README.md).
+`eval/` provides a broader integration suite—shell checks covering the full CLI, MCP server, and web UI, plus agent scenarios. `eval/checks.sh` runs in about 25 seconds; see [eval/README.md](eval/README.md) for details.
 
-## Changes
+## Submitting changes
 
-- Open an issue first for a big change, so that we can agree on the shape.
-- Keep a change small and say why. Add a test with it (there is a test module
-  for each source module).
-- `docs/format.md` says what is stable. A change to the format of the store
-  needs a note in `CHANGELOG.md` and a way to move an existing store.
-- Commit subjects use Conventional Commits (`feat:`, `fix:`, `docs:`, ...).
-  Write the bodies in short, plain sentences.
+- For larger changes, open an issue first so we can align on the design.
+- Keep pull requests focused, explain the motivation, and include tests (each source module has a corresponding test module).
+- [docs/format.md](docs/format.md) documents the stable on-disk layout. Any breaking change to the store format must include a `CHANGELOG.md` entry and a migration path for existing stores.
+- Use Conventional Commits for commit subjects (`feat:`, `fix:`, `docs:`, etc.), with clear, concise commit bodies.
 
-## Good places to start
+## Where to help
 
-See [ROADMAP.md](ROADMAP.md). A real run of the Linux systemd timers, and
-reports from Linux in general, would help.
+Check [ROADMAP.md](ROADMAP.md) for open work. Testing the Linux `systemd` user timers on a real machine—and Linux reports in general—would be especially welcome.

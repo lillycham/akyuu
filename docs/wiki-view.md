@@ -1,53 +1,36 @@
 # The wiki view
 
-Status: built, 2026-10-13. It is the first tab of the web view (`akyuu serve`,
-`akyuu viz`).
+*Implemented 2026-10-13. Served as the default first tab of the web UI (`akyuu serve` and `akyuu viz`).*
 
-The graph shows how memories relate. The wiki is for reading them: each ref is
-a page, and the body of its current memory is rendered as Markdown.
+While the graph tab shows how memories connect structurally, the wiki view is designed for reading them: every ref becomes a page whose current memory is rendered as Markdown.
 
-## What a page shows
+## Page anatomy
 
-- The ref name, the kind, the agent, the time and the id of the memory.
-- The body, as Markdown: headings, lists (two levels), fenced code, quotes,
-  rules, paragraphs, `code`, **strong**, *em*, `[text](https://...)` and bare
-  `http(s)` URLs.
-- Links in the text: a ref name (`me/profile`) becomes a link to its page,
-  and a whole id becomes a link to the memory panel. Only the names of refs
-  that exist are links, and only as whole words.
-- **Links to**: the `about`, `derived-from` and `refines` edges of the memory.
-  A target that a ref holds shows the ref name.
-- **Linked from**: the edges that point at the memory, and the pages whose text
-  names this ref.
-- **History**: the older values of the ref, each with a comparison to now (the
-  Compare panel).
-- **Episodes**, for a log (a ref with a `log` part in its name, or whose memory
-  is an episode or a note): the episodes, newest first, 15 at a time.
+Each wiki page displays:
 
-The left side is a tree of the refs by their parts, with a filter. The address
-is `#wiki/<ref>`, so a page has a link of its own and the back button works.
+- **Metadata:** the ref name, kind, author (`agent`), timestamp, and full memory ID.
+- **Rendered body:** Markdown supporting headings, two-level lists, fenced code blocks, blockquotes, horizontal rules, paragraphs, inline `code`, **bold**, *italics*, `[text](https://...)` links, and bare `http(s)` URLs.
+- **Automatic cross-links:** mentions of existing ref names (like `me/profile`) become links to their wiki pages, and full memory IDs link to the memory detail panel. Only existing refs are linked, and only on whole-word boundaries.
+- **Links to:** outgoing `about`, `derived-from`, and `refines` edges, displaying the ref name when a target is held by one.
+- **Linked from:** incoming graph edges alongside text backlinks from other pages that mention this ref.
+- **History:** older generations of the ref, each with a diff action opening the Compare panel against the current version.
+- **Episodes:** shown on log pages (refs with a `log` segment in their name, or whose current memory is an `episode` or `note`), listing entries newest first in batches of 15.
 
-## Safety
+The left sidebar renders a filterable tree of refs grouped by path segment. Pages address cleanly via `#wiki/<ref>`, so URLs are shareable and browser back/forward navigation works.
 
-A body is text from the store, so it is untrusted. The page reads it into plain
-data (`mdBlocks`, `mdInline`) and builds DOM nodes with `textContent` only: no
-HTML from the store reaches the page, and the check of the page fails if the
-script uses `innerHTML` or a similar sink. A link becomes an `<a>` only for
-`http(s)`, a ref name or an id; `javascript:` and other schemes stay text.
+## Security model
 
-The view is read-only, like the rest of the server.
+Because memory bodies come from the store, the UI treats them as untrusted text. The Markdown parser (`mdBlocks`, `mdInline`) parses bodies into plain data structures and builds DOM nodes exclusively through `textContent`. No raw HTML from a memory ever reaches the DOM, and the page test suite fails if `innerHTML` or a similar sink appears in the script. Links are only emitted as `<a>` elements for `http(s)` URLs, valid ref names, or memory IDs; `javascript:` and other schemes remain plain text.
 
-## Where it lives
+Like the rest of `akyuu serve`, the wiki view is strictly read-only.
 
-- `GET /api/pages`: each ref with its current memory (kind, agent, time, body)
-  and its older values. A ref that cannot be read has an `error` and no body.
-- The export (`akyuu viz`) builds the same pages from the refs and the memories
-  that it holds, so the wiki works offline too.
-- `web/index.html`: the pure functions (`mdBlocks`, `mdInline`, `refMatcher`,
-  `wikiTree`, `textBacklinks`, `isLogPage`) are checked in node by
-  `test/check-page.js`, with the rest of the page in a small fake DOM.
+## Implementation notes
 
-## Not done
+- `GET /api/pages` returns every ref with its current memory (`kind`, `agent`, `time`, `body`) and previous generations. Unreadable refs return an `error` field with no body.
+- Static exports (`akyuu viz`) construct the same pages client-side from the bundled refs and memories, so the wiki works offline.
+- Pure rendering and parsing helpers in `web/index.html` (`mdBlocks`, `mdInline`, `refMatcher`, `wikiTree`, `textBacklinks`, `isLogPage`) are tested in Node via `test/check-page.js` alongside a lightweight DOM harness.
 
-- Tables and images in Markdown.
-- A full-text search box in the wiki: the Search tab does that.
+## Not yet supported
+
+- Markdown tables and embedded images.
+- Full-text search inside the wiki tab (handled by the dedicated Search tab).

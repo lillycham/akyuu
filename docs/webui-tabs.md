@@ -1,174 +1,46 @@
-# Web UI: a Check tab, and a graph that fits the viewport
+# Web UI: Check tab and viewport-fitting graph
 
-Status: built, 2026-10-11, except part C (a look in a real browser). The Compare action does the comparison in the page,
-and not with an endpoint, so that an export can do it too. Both changes are in
-`web/index.html` (one file, inline script, no build step), with small changes
-to the tests.
+*Implemented 2026-10-11 in `web/index.html` (single-file inline script, no build step). The Compare action runs client-side so it works in static `akyuu viz` exports as well as `akyuu serve`.*
 
-## Why
+This document explains two additions to the web UI: a dedicated **Check** tab for surfacing `akyuu check` findings, and viewport-aware scaling and overview controls for the graph view.
 
-1. The check report is the last card group of the Health tab, after the eight
-   cards of verify. Nobody finds it, and a clean store shows three cards that
-   say "None."
-2. The graph is drawn at its natural size. A store of a few hundred memories is
-   wider than the window, and a dense one is thousands of pixels wide (the
-   961-node window of the routing work was about 7,400 px). There is no
-   overview, no zoom and no way to see the shape of the graph.
+## The Check tab
 
-Both are page changes. The server and the JSON do not change, except for one
-optional endpoint in part B.
+Previously, `check` findings were tucked at the bottom of the Health tab underneath eight `verify` cards, making them easy to miss while adding empty placeholder cards on healthy stores. Separating them gives `Health` back to `verify` alone and puts store hygiene front and centre.
 
-## Part A: the Check tab
+### Layout and behaviour
 
-### What the person sees
+- **Tab and badge:** A **Check** tab sits between **GC** and **Health** (addressable via `#check`). When `problem`-severity findings exist, the tab displays a badge count (e.g. `Check 2`).
+- **Summary header:** Displays either a breakdown (`2 problems, 3 suggestions, 1 note`) or a green `All clear: nothing needs attention.` pill, along with the report timestamp and a note that `check` is read-only.
+- **Filters:** Kind and severity filter chips matching the graph tab.
+- **Finding cards:** Ordered with problems first. Each card shows a severity pill, finding kind, one-sentence explanation, clickable memory IDs (annotated with their ref names), and—for stale links or forks—the current memories to read instead.
+- **Compare action:** Clicking a memory ID opens it in the side panel as usual. On pair findings (`NearDuplicate` and `DuplicateBody`), a **Compare** button opens both memories side by side in the side panel, highlighting sentences unique to each.
 
-- A tab **Check** between **GC** and **Health**. It shows a count when there
-  are problems: `Check 2`. The count is only for severity `problem`.
-- The view has, from the top:
-  1. A summary line: `2 problems, 3 suggestions, 1 note`, or the line
-     `All clear: nothing needs attention.` with a green pill when there are no
-     findings. A line says when the report was made, and that the check reads
-     the store and does not change it.
-  2. A filter for kind and severity (the same chips as the graph tab).
-  3. One card for each finding, problems first: the severity pill, the kind,
-     the reason in one sentence, the ids as links (each with its ref name),
-     and for a stale link or a fork the memories to read instead.
-- A click on an id selects the node, as in the other tabs. A new action
-  **Compare** on a pair finding (near duplicate, duplicate body) opens the
-  side panel with the two memories side by side and the sentences that only one
-  of them has (see part B of this note: it needs the `compare` endpoint).
-- The Health tab loses its check cards. It goes back to being verify only.
+### Polling and static exports
 
-### How it works
+The Check tab badge needs finding counts before the user opens the tab. Rather than re-running `check` on every 2-second `/api/stats` poll (which reads every memory body), the UI tracks `state.checkFingerprint` and only re-fetches `/api/check` on initial load and whenever the store fingerprint reported by `/api/stats` changes.
 
-- State: `state.check` (the report), `state.checkFingerprint` (the
-  fingerprint of the store at the time of the report).
-- `loadCheck()` is the function that exists now (`loadCheck(box, list)`), moved
-  to its own view and without the `list` helper argument. It fills
-  `#check-list` and the tab badge.
-- The badge needs the report before the tab is opened. Fetch it once at start,
-  and again only when the fingerprint of `/api/stats` changes. The poll runs
-  every 2 seconds, and the check reads every body, so it must not run each time.
-  At 3000 memories, measure the cost first (the target is under 0.3 s). If it
-  is more, add `check` counts to `/api/stats` with a cache on the server keyed by
-  the same fingerprint.
-- Static export (`akyuu viz`): the report is `data.check`, already in the
-  bundle. An export made before this change has no `check` part: show the note
-  "This export has no check report." as now.
-- Keyboard and URL: `#check` in the location hash, like the other tabs.
+In static exports (`akyuu viz`), the UI reads `data.check` directly from the embedded bundle; older exports without a `check` payload display *"This export has no check report."*
 
-### Changes
+## Viewport-fitting graph
 
-| File | Change |
-|---|---|
-| `web/index.html` | the tab button, `<section id="view-check">`, `loadCheck`, `renderCheck`, the badge, `TABS`, `switchTab`, the hash, remove the call in `loadHealth` |
-| `test/check-page.js` | `tabs`/`views` list has `check`; assert the view has the three groups, that Health has no `Check:` text, that the badge text is `Check N` when there are problems |
-| `test/WebTests.hs` | none (the endpoint exists). One test that `/api/check` has `findings` and `refs` is already there |
+Drawing the graph strictly at natural layout size keeps labels legible at 12 px, but even a moderately sized store quickly overflows the viewport (a 961-node graph spans roughly 7,400 px horizontally), leaving no way to see the overall topology.
 
-### Order
+### Scaling and overview mode
 
-1. Move the code and make the tab (no new behaviour).
-2. Summary line, all-clear state, filters, badge.
-3. Compare action (needs B3 below).
+Rather than altering the layout or edge-routing algorithms, scaling is handled entirely at the view layer:
 
-## Part B: the graph fits the viewport
+- **Fixed `viewBox`, scaled CSS:** The SVG keeps its natural `viewBox` dimensions while its CSS size is scaled by `state.view = { mode: 'fit' | 'manual', scale }`.
+- **Automatic fit:** On load and whenever the canvas resizes (tracked via `ResizeObserver` in `fit` mode, including when the side panel opens or closes), the scale is computed as `min(canvasWidth / width, canvasHeight / height)` clamped to `[MIN_SCALE, 1]`. Graphs smaller than the canvas stay at `1` rather than being blown up.
+- **Minimum scale floor (`MIN_SCALE = 0.4`):** Below 0.4, shrinking a dense graph further stops being useful. Very wide graphs remain scrollable at the floor, with a notice suggesting narrower head or hop filters.
+- **Overview mode (below `0.55`):** When scaled below 0.55, the SVG applies an `overview` class that hides node text labels while keeping boxes, kind colours, ref tags, and edges visible. Hovering and clicking still work, and the side panel displays the full text. Zooming back above 0.55 restores labels automatically.
+- **Zoom and pan controls:** The toolbar provides `−`, `+`, `Fit`, `100%`, and a live percentage readout. Holding `Ctrl` or `Cmd` while scrolling zooms anchored around the cursor (plain scrolling still pans as normal), and dragging empty canvas space pans via pointer events without interfering with node clicks.
+- **GC view:** The `#gc-canvas` graph shares `drawGraph` and uses the same fitting behaviour within its `max-height: 65vh` container.
 
-### The problem in numbers
+## Verification and open questions
 
-`drawGraph` sets `width` and `height` of the SVG to the natural size of the
-layout, and the container scrolls. At natural size the text is 12 px, which is
-readable but needs a lot of scrolling. A fit scale for a wide graph is 0.15 to
-0.2, and text at that size is not readable at all.
+Pure helpers (`fitScale`, `anchorScroll`) and the Check tab rendering are covered in Node by `test/check-page.js` (and `test/WebTests.hs` covers `/api/check`). A few tuning details remain open to observation on larger stores in a real browser:
 
-So "fit" is two things: a scale, and what the page shows at a small scale.
-
-### The design
-
-1. **A scale, with the natural size kept.** Keep the SVG `viewBox` at the
-   natural size, and set the CSS size of the `<svg>` to `natural * scale`. All
-   the routing and layout code stays as it is. The scale is page state:
-   `state.view = { mode: 'fit' | 'manual', scale }`.
-2. **Fit at the start and on a new window.** `fit = min(canvasWidth / width,
-   canvasHeight / height)`, clamped to `[MIN_SCALE, 1]`. A graph that is
-   smaller than the canvas is not enlarged (scale 1).
-3. **A floor for the text.** `MIN_SCALE = 0.4`. Below it the page does not
-   shrink further. A dense graph stays larger than the canvas and scrolls, and
-   the notice says so and suggests fewer heads or hops. A smaller drawing of a
-   dense graph is not useful.
-4. **An overview mode under 0.55.** Below this scale the page hides the
-   text of the nodes and keeps the boxes, the kind colours, the ref tags and
-   the edges. Hover and click still work, and the side panel shows the text. The
-   text comes back when the scale goes up. This is what "see the shape" needs.
-5. **Zoom and pan.**
-   - Buttons in the toolbar: `−`, `+`, `Fit`, `100%`, and a label with the
-     percentage.
-   - `ctrl` or `cmd` with the wheel zooms around the pointer. A plain wheel
-     scrolls, as now.
-   - Drag on an empty place of the canvas pans (pointer events), and a click on
-     a node still selects it.
-   - Keep the scroll position stable when the scale changes: the point under
-     the pointer (or the centre) stays under it.
-6. **Re-fit on resize** with a `ResizeObserver` on the canvas, only in `fit`
-   mode. The side panel opening changes the canvas width, so this matters.
-7. **The same for the GC view** (`#gc-canvas`), which uses `drawGraph` too. Its
-   canvas is `max-height: 65vh`, so it fits to that.
-
-### Changes
-
-| File | Change |
-|---|---|
-| `web/index.html` | `state.view`, `fitScale`, `applyScale`, the toolbar buttons, wheel and pointer handlers, `ResizeObserver`, a CSS class `overview` on the `<svg>` that hides `text.label` |
-| pure part of the script | `fitScale(natural, canvas, min)` and `anchorScroll(old, new, point)` as pure functions, exported in `pure` for the node check |
-| `test/check-page.js` | unit cases for `fitScale` (smaller than canvas, wider, taller, below the floor) and `anchorScroll`; in the fake DOM: the `Fit` button changes the SVG size and the label |
-| `test/check-routing.js` | none: the routes do not change |
-
-### What does not change
-
-The layout, the routing, the column order and the highlight. Scaling is a
-property of the view, not of the drawing.
-
-## Part C: a real browser
-
-Everything in the plan can be tested in node and a fake DOM, but the look
-(text size at 0.55, the drag, the wheel, the overview) is the part that needs
-eyes. Plan:
-
-1. Run `akyuu seed --demo` and `akyuu serve`, and look at the page in the
-   browser pane (the in-app browser) at a large and a small window.
-2. Make a store of a few hundred memories with the seed or a small script, and
-   check the fit, the overview and the zoom.
-3. Fix what shows, then write down the settings (`MIN_SCALE`, the overview
-   threshold) with the reason.
-
-If the browser pane is not available in the session, the person looks and says
-what is wrong. The node checks stay as the guard.
-
-## Optional: `GET /api/compare?a=ID&b=ID`
-
-Read-only, like the other endpoints. It returns what `akyuu compare` prints:
-the two memories with their refs, the shared share, the sentences that only
-one has, and the two drop flags. It uses `Ops.compareMemories`, which exists.
-It is needed only for the Compare action of part A. About 40 lines and two
-tests, in the style of `/api/memory`. Add it with part A step 3, or leave the
-action out.
-
-## Order of work
-
-1. A1: the Check tab (move, no change of behaviour).
-2. B1: scale state, `fitScale`, the buttons, and fit at start.
-3. B2: wheel and drag, anchor scroll, re-fit on resize.
-4. B3: the overview mode and `MIN_SCALE`.
-5. A2: the summary, filters, all-clear state and the badge.
-6. C: look at it in a browser, and adjust.
-7. Optional: the compare endpoint and the Compare action.
-
-Each step is one commit that passes `cabal test` and `smoke-routing.sh`.
-
-## Open questions
-
-- **The floor.** 0.4 and an overview under 0.55 are guesses. Part C decides.
-- **Badge cost.** Measure the check at 3000 memories before it runs on a
-  fingerprint change. If it is slow, the server caches it.
-- **Persist the view?** `localStorage` for the last tab and filters would be
-  nice, but the storage can fail, so it must be optional. Leave it out of the
-  first version.
+- **Scale thresholds:** `MIN_SCALE = 0.4` and the `0.55` overview cutoff are initial defaults that may be adjusted after visual inspection on stores with several hundred nodes.
+- **Badge cost on large stores:** For stores around 3,000 memories, if fetching `/api/check` on fingerprint changes exceeds ~0.3 s, check counts can be cached server-side in `/api/stats` keyed by the same fingerprint.
+- **Persisting UI state:** Saving the active tab and filters in `localStorage` is intentionally deferred so the UI has no storage failure modes in the first version.

@@ -1,92 +1,63 @@
-# The judgement phase
+# Consolidation and judgement
 
-Status: built, 2026-10-11 (steps 0 to 4 of "Order of work"). Step 5 is not done.
-Detection is `akyuu check` (see `check.md`). This note is about what happens
-after it: deciding what to do with a finding.
+*Implemented 2026-10-11 (steps 0–4 below; scheduled automation in step 5 is not yet built).*
 
-## What needs a model
+`akyuu check` (see [check.md](check.md)) deterministically finds structural issues and potential duplicates. This document describes the second half of consolidation: deciding what to do with those findings.
 
-| Finding | Model? | Action |
+## What needs an LLM
+
+| Finding | Needs a model? | Resolution |
 |---|---|---|
-| `StaleLink` | No | Retarget the edge to the head that `resolve` names. A person runs it by hand. |
-| `DuplicateBody` | No | Keep the memory that a ref holds, or the newest. GC collects the others. |
-| `Unreferenced` | Mostly no | Give it a ref, pin it, or let GC collect it. |
-| `Fork`, `NearDuplicate` | Yes | Copy, replacement, merge, or both true. |
-| `Hub` | No | Information. |
+| `StaleLink` | No | Retarget the edge to the head returned by `resolve` (done manually). |
+| `DuplicateBody` | No | Keep the referenced (or newest) memory and let GC collect the rest. |
+| `Unreferenced` | Rarely | Assign a ref, pin it, or let GC collect it. |
+| `Fork`, `NearDuplicate` | Yes | Decide whether the pair is a duplicate, replacement, merge candidate, or two distinct facts. |
+| `Hub` | No | Informational only. |
 
-The model rules only on forks and near duplicates, and only on what it is handed.
+An agent only weighs in on forks and near-duplicates, and only on the specific pairs `check` hands it.
 
-## Rules
+## Design principles
 
-- **The store has no model.** Akyuu never calls a model, names one, or holds a
-  key. The agent that runs the procedure is a deployment choice.
-- **Portable.** The procedure is a memory in the store, under a neutral ref
-  (for example `policy/consolidation`), like the memory policy. Any agent that
-  can read the store can follow it. A skill for one agent is a pointer to it.
-  Ref names are configuration (`--policy-ref`, `AKYUU_POLICY_REF`), not
-  constants.
-- **A guard that does not trust the model.** `compare A B` lists the sentences
-  that only A has and the sentences that only B has. A verdict "B is a
-  duplicate of A" is refused when B has a sentence that A lacks. The right
-  verdict is then `merge`, `supersedes` or `distinct`. A weak model cannot
-  lose a fact through this path.
-- **Nothing is deleted.** An old memory stays in the ref history (5
-  generations) and then in trash (7 days).
-- **Caps and a dry run.** A run makes at most a few supersedes. A dry run
-  writes only the report.
-- **`unclear` is an answer.** The pair stays for a person.
+- **No model inside Akyuu:** Akyuu never calls an LLM, hardcodes a model name, or stores API keys. Which agent runs consolidation is a deployment choice.
+- **Portable procedure:** The consolidation instructions live inside the store itself under a configurable ref (e.g. `policy/consolidation`, set via `--policy-ref` or `AKYUU_POLICY_REF`) rather than hardcoded in code. Any agent connected to the store can follow them, and harness-specific skills simply point to that ref.
+- **Mechanical guardrails:** `akyuu compare A B` extracts sentences unique to A and sentences unique to B. A `duplicate` verdict ("drop B, keep A") is rejected if B contains any sentence absent from A—forcing the verdict to be `merge`, `supersedes`, or `distinct` instead. Even a weak model can't silently drop a fact through this path.
+- **Non-destructive:** Superseded memories remain in ref generation history (5 generations by default) and then in `trash/` (7 days by default).
+- **Bounded and previewable:** A run caps the number of supersedes it can perform, and dry runs write only the report.
+- **Explicit uncertainty:** `unclear` is always a valid verdict, leaving ambiguous pairs for a human to settle.
 
 ## Verdicts
 
-For a pair or a group:
+For a pair or group of memories:
 
-- `duplicate keep=A drop=B`: allowed only when B has no sentence that A lacks.
-- `supersedes new=A old=B`: A replaces B. If B is under a ref, `supersede` the ref.
-- `merge`: write a new memory that is `derived_from` both, supersede both.
-- `distinct`: both are true and different. Record it, so `check` stops
-  flagging the pair (see step 2).
-- `unclear`: leave it for a person.
+- `duplicate keep=A drop=B`: valid only when B has no sentence missing from A.
+- `supersedes new=A old=B`: A replaces B (superseding B's ref if it has one).
+- `merge`: write a new memory `derived_from` both A and B, superseding both.
+- `distinct`: both memories are true and genuinely different; record the pair in `reviewed/` so `check` stops flagging them.
+- `unclear`: skip and leave for human review.
 
-For a fork: choose a head, or merge. The loser is superseded by the winner.
+For a fork, either choose a winning head (superseding the loser) or merge both heads.
 
-## Models
+## Model sizing
 
-A small model is likely enough to classify one small diff into a verdict with
-a short reason. It is not the right model to write a merged memory or to rule
-on a fork where both heads have unique content: those go to a larger model or
-to a person. This is advice in the procedure text and not code. Measure it on
-the fixtures before relying on it: the false `duplicate` rate must be 0 after
-the guard, and `unclear` should be rare.
+A small model is generally sufficient to inspect a narrow diff and classify it with a short justification. Writing a clean merged memory or resolving a fork where both heads carry unique information is better left to a larger model or a person. This guidance lives in the consolidation procedure rather than in code. Before trusting a model on a real store, test it against fixtures: after the `compare` guard, the false-`duplicate` rate should be zero and `unclear` should be uncommon.
 
-The fixtures are the incidents of 2026-10-11: the two ultrakill memories (one
-sentence differs), the two values memories (a closing line is worded
-differently), the stale links to the old profile, and the unreferenced copy of
-the akyuu project memory.
+The original fixtures come from real incidents on 2026-10-11: two `ultrakill` memories differing by one sentence, two `values` memories with a reworded closing line, stale links pointing to an old profile, and an unreferenced copy of the `akyuu` project memory.
 
-## The report
+## Consolidation reports
 
-A run writes one report memory to one ref (for example
-`policy/consolidation-log`), superseding the last one. It lists each pair, the
-verdict, the reason, and what was done. A person reviews one text, not each
-memory.
+Each run writes a single summary memory to a dedicated ref (such as `policy/consolidation-log`), superseding the previous report. It records every pair inspected, its verdict, the reasoning, and any actions taken—giving you one document to review instead of chasing individual memories.
 
-## Order of work
+## Implementation status
 
-0. [x] The policy ref of the MCP server is configuration, with a neutral default.
-1. [x] `akyuu compare A B` and the MCP tool, with the drop guard.
-2. [x] `akyuu review A B --agent NAME [--note TEXT]`, `unreview` and `reviews`, and an MCP `review` tool: a file in `reviewed/`
-   (like `pins/`). `check` skips a reviewed pair. The ids are content hashes,
-   so a pair expires when either text changes. GC removes entries whose ids are
-   gone.
-3. [x] The procedure memory (ref `policy/consolidation`) and a thin skill (`consolidate-memory`) that points to it.
-   The first dry run on a copy of the store gave the verdicts that were chosen by hand.
-4. [x] A real run by an agent, by hand. It changed nothing, because no finding needed a change. The report is the ref
-   `policy/consolidation-log`.
-5. [ ] Later, maybe: a timer that runs the procedure weekly.
+0. [x] Configurable policy ref on the MCP server with a neutral default.
+1. [x] `akyuu compare A B` (CLI and MCP tool) with the drop guard.
+2. [x] `akyuu review A B --agent NAME [--note TEXT]`, `unreview`, `reviews`, and the `review` MCP tool, stored under `reviewed/` (similar to `pins/`). `check` skips reviewed pairs; because filenames are content hashes, a review automatically expires if either memory changes, and GC cleans up entries for deleted IDs.
+3. [x] Procedure memory (`policy/consolidation`) and a thin `consolidate-memory` skill pointing to it. The first dry run against a store copy matched manual verdicts.
+4. [x] First live run executed manually by an agent (no changes required; report written to `policy/consolidation-log`).
+5. [ ] Optional future work: a weekly timer to run consolidation automatically.
 
-Decided:
+## Key decisions
 
-- "Both true" is a file in the store, not an edge kind in `Graph`.
-- The procedure applies `duplicate` and `distinct` verdicts itself. It only
-  proposes `merge` and fork choices.
-- Retargeting stale links is manual. It is not part of an unattended run.
+- Distinct ("both true") pairs are tracked as files in `reviewed/`, not as a new edge type in `Graph`.
+- Automated consolidation may apply `duplicate` and `distinct` verdicts directly, but only *proposes* `merge` operations and fork resolutions.
+- Retargeting stale links remains a manual step and is excluded from unattended runs.

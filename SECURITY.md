@@ -1,30 +1,20 @@
 # Security
 
-Akyuu is a tool for one user on their own machine. Its trust model is in the
-README ("Trust and safety").
+Akyuu is designed for a single user on their own machine. See the [Trust and safety](README.md#trust-and-safety) section of the README for the full trust model.
 
-## Reporting a problem
+## Reporting a vulnerability
 
-Please report a security problem privately, with GitHub's "Report a
-vulnerability" button on the Security tab of this repository (private
-vulnerability reporting). If that is not available, write to
-me@lillycham.com. Do not open a public issue for it.
+Please report security issues privately using GitHub's **Report a vulnerability** button under the repository's Security tab. If that isn't available, email `me@lillycham.com`. Please do not open a public issue.
 
-Say what you did, what you expected and what happened. I will answer within a
-week, and I will tell you when a fix is released.
+Include reproduction steps, what you expected to happen, and what happened instead. I aim to respond within a week and will let you know when a fix is released.
 
-## What is in scope
+## In scope
 
-- The web view (`akyuu serve`) and the MCP server (`akyuu mcp`): a way to
-  read or change the store without the person's agent doing so, for example
-  through a web page that the person visits.
-- A way to make akyuu write outside the root of the store, or to run a command
-  that the person did not set.
-- A memory file that makes akyuu crash, hang or corrupt the store.
+- Vulnerabilities in the web UI (`akyuu serve`) or MCP server (`akyuu mcp`) that allow reading or modifying the store without the user's agent initiating it (for example, via a malicious web page visited in a browser).
+- Path traversal or command injection allowing Akyuu to write outside the store root or execute an unconfigured command.
+- Crafted memory files that crash, hang, or corrupt Akyuu.
 
-## What is not
+## Out of scope
 
-- An agent that you connected to the MCP server changing your memories. That is
-  the purpose of the tool.
-- The commands of the embedding profiles in `~/.config/akyuu/config.toml`, or
-  in `AKYUU_EMBED_COMMAND` or the older `embed.env`. They are run as you.
+- An agent you intentionally connected to the MCP server reading or modifying your memories—that is the intended function of Akyuu.
+- Commands configured in embedding profiles (`~/.config/akyuu/config.toml`, `AKYUU_EMBED_COMMAND`, or `embed.env`), which are executed with your user privileges by design.

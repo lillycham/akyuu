@@ -1,25 +1,16 @@
-# Provenance: where a memory came from
+# Provenance: tracing where a memory came from
 
-Status: the pointer, `source add`, `source show`, `source verify` and the MCP
-tool `source_show` are built, for Claude Code, Codex and omp (and pi)
-transcripts. So is a check that the records did not change (`--hash`), and a
-start hook for Claude Code that tells the agent the id of its session
-(`source hook`).
+*Implemented: `source` pointers, `source add`, `source show`, `source verify`, the `source_show` MCP tool (supporting Claude Code, Codex, and omp/pi transcripts), integrity hashing (`--hash`), and the Claude Code session-start hook (`source hook`).*
 
-An agent writes a note after a session. A month later the note is all that is
-left of the session, and you cannot tell whether it is right. A pointer fixes
-that: the memory says which session it came from and when, and `akyuu source
-show` prints what was said around that time.
+When an agent writes down a fact during a session, a month later that note is often all you have left—with no easy way to check whether it was accurate or what the context was. Provenance pointers solve this by recording which session and timestamp a memory came from, letting `akyuu source show` pull up the surrounding conversation on demand.
 
-akyuu does not copy the transcripts into the store. They are files that an
-agent keeps, or an archive of them. A pointer says where to look, and the
-store stays small, immutable and free of text you would not want to keep.
+Akyuu doesn't copy raw transcripts into the store. Transcripts stay where the agent harness writes them (or in your own archive), and the pointer simply records where to look. That keeps the store small, immutable, and free of raw conversation logs you may not want persisted.
 
-## A pointer
+## How a pointer looks
 
-A pointer is a memory of kind `source`. Its body is a few `key: value` lines:
+A pointer is a regular memory of kind `source` whose body is a small set of `key: value` lines:
 
-```
+```text
 format: claude-code
 session: 0775d85c-5836-4715-a3a7-f306d261bf49
 at: 2026-11-01T19:00:58Z
@@ -27,34 +18,30 @@ at: 2026-11-01T19:00:58Z
 
 | Field | Meaning |
 |---|---|
-| `format` | The transcript format: `claude-code`, `codex` or `omp`. |
-| `session` | The session: the id that its file is named for. |
-| `at` | The time the memory is about, to the second. |
-| `from`, `to` | Optional. The ids of the first and the last record, if something knows them. With both, `source show` prints that range. |
-| `hint` | Optional. A path below a root, for a person to read. It is never used to find the file, and it must not hold a home directory. |
-| `sha256` | Optional. The hash of the records from `from` to `to`, after the strip rule (see "Did the records change?"). |
+| `format` | Transcript format: `claude-code`, `codex`, or `omp`. |
+| `session` | Session identifier (the ID used in the transcript filename). |
+| `at` | UTC timestamp the memory refers to, at whole-second precision. |
+| `from`, `to` | Optional. IDs of the first and last record in a span; when both are present, `source show` prints that exact range. |
+| `hint` | Optional. Human-readable path relative to a root. Never used for file lookup and must not contain a home directory. |
+| `sha256` | Optional. Hash of the records between `from` and `to` after applying the strip rule (see [Integrity checks](#integrity-checks)). |
 
-A memory is linked to its pointer with a `derived-from` edge. The store format
-does not change, so older akyuu reads a store that has pointers; it sees
-memories of kind `source`.
+Memories link to their pointer with a `derived-from` edge. Because this doesn't alter the store format, older versions of Akyuu can still read stores containing pointers—they just see ordinary memories of kind `source`.
 
-## Use
+## Basic usage
 
-Make a pointer, and link a note to it:
+Create a pointer and attach a memory to it:
 
-```
+```sh
 $ akyuu source add --session 0775d85c-5836-4715-a3a7-f306d261bf49
-sha256-…                                  # the id of the pointer
+sha256-…                                  # the pointer's ID
 $ akyuu add --kind fact --agent me --derived-from sha256-… --body "We chose zstd for the archive."
 ```
 
-`--at` is the time the memory is about, like `2026-11-01T19:00:58Z`. Without
-it, the time is now, which is right when an agent writes the pointer during
-the session.
+Pass `--at` (e.g. `2026-11-01T19:00:58Z`) to pinpoint a past moment. If omitted, it defaults to the current time, which is usually what you want when an agent records a pointer mid-session.
 
-Read it back:
+Inspect the source conversation later:
 
-```
+```text
 $ akyuu source show <id of the fact>
 source sha256-ff9af3e764dc: claude-code session 0775d85c-…, around 2026-11-01 19:00:58 UTC
   read from live file /…/0775d85c-….jsonl
@@ -64,19 +51,13 @@ source sha256-ff9af3e764dc: claude-code session 0775d85c-…, around 2026-11-01 
 [2026-11-01T19:00:58Z] assistant: it compresses these files well
 ```
 
-`source show` takes the id of a pointer, or of a memory that derives from one.
-`--before` and `--after` set how many records to print before the time (6) and
-after it (2). A record has its time, its speaker (`user`, `assistant`, or
-`tool` for a result that a tool returned), and its text. Thinking, tool calls
-and tool results appear marked, and long text is cut.
+`source show` accepts either the pointer's ID or the ID of any memory derived from it. Use `--before` and `--after` to adjust how many records are shown around the timestamp (defaults: 6 before, 2 after). Each entry displays its timestamp, speaker (`user`, `assistant`, or `tool` for tool output), and content; thinking blocks, tool calls, and tool results are labelled, and long passages are truncated.
 
-`source verify <id>` only says where the session is, or that it is not
-available. It exits with status 1 if it is not.
+`source verify <id>` checks whether the transcript can be located without printing it, exiting with status 1 if it isn't available.
 
-## Roots
+## Configuring transcript roots
 
-A pointer is resolved against the roots in the config file. A root is a folder
-that holds transcripts, with the format of the transcripts in it:
+Pointers are resolved against roots declared in `~/.config/akyuu/config.toml`, each pairing a directory with its transcript format:
 
 ```toml
 [source]
@@ -88,54 +69,37 @@ roots = [
 ]
 ```
 
-There is no default, because akyuu does not guess where you keep them. `akyuu
-config` shows the roots in effect.
+There are no built-in defaults—Akyuu won't guess where your harnesses keep their logs. Run `akyuu config` to see which roots are active.
 
-The formats:
+Supported formats:
 
-| Format | Agent | A file is named | The `session` is | The records |
+| Format | Agent | Filename pattern | `session` value | Extracted records |
 |---|---|---|---|---|
-| `claude-code` | Claude Code | `<session>.jsonl` | the whole name | user and assistant turns, with tool calls and results |
-| `codex` | Codex CLI | `rollout-<time>-<session>.jsonl` | the id at the end | messages, reasoning that has a summary, tool calls and outputs, messages between agents. A record's id is its ordinal. |
-| `omp` | oh-my-pi, and pi | `<time>_<session>.jsonl` | the id at the end, or the name of a session that has one | user, assistant and tool-result messages. A record's id is the id of its entry. |
+| `claude-code` | Claude Code | `<session>.jsonl` | Full filename stem | User and assistant turns, including tool calls and results. |
+| `codex` | Codex CLI | `rollout-<time>-<session>.jsonl` | Trailing ID | Messages, summarised reasoning, tool calls/outputs, and inter-agent messages. Record IDs are ordinals. |
+| `omp` | oh-my-pi / pi | `<time>_<session>.jsonl` | Trailing ID (or session name) | User, assistant, and tool-result messages. Record IDs are entry IDs. |
 
-For `codex` and `omp` the id at the end must be the whole id (36 characters for
-the ones that these agents write): the last group of an id does not find the
-file. A Codex developer message is the instructions that the host adds, and it
-is not shown.
+For `codex` and `omp`, the trailing ID must be the full identifier (36 characters for standard UUIDs)—partial suffixes won't match. Codex developer messages (host-injected instructions) are omitted from `source show`.
 
-A session is found by its file name below a root, at any depth. The name
-without its ending is the _stem_, and the endings are:
+Akyuu searches recursively under each root for matching filenames (without following symlinks). The part before the extension is the *stem*, and three extensions are recognised:
 
-- `.jsonl` is the agent's own file.
-- `.jsonl.zst` is an archived copy, and `.N.jsonl.zst` is the Nth version of a
-  session that grew after it was archived. This is the layout that the archive
-  tool [engi](https://github.com/lillycham/engi) writes, but any folder of such
-  files works.
+- `.jsonl`: the agent's live transcript file.
+- `.jsonl.zst`: an archived copy.
+- `.N.jsonl.zst`: the *N*th archived version of a session that continued growing after an earlier archive. This matches the layout written by [engi](https://github.com/lillycham/engi), though any directory following the same naming works.
 
-The agent's own files are preferred. Of two own copies, the larger one wins,
-because an agent that copies a session leaves a shorter one behind. Of the
-archived ones, the newest version wins. A symbolic link is not followed.
+Live `.jsonl` files take precedence over archives. If multiple live copies exist, the largest file wins (since forked or copied sessions often leave a shorter duplicate behind). Among archived copies, the highest version number wins.
 
-A file that is compressed with zstd is read with the `zstd` command, which
-must be on the `PATH`. akyuu does not link a zstd library. Without `zstd`,
-`source show` says that the archive cannot be read.
+Compressed `.zst` files are decompressed via the `zstd` CLI rather than a linked library, so `zstd` must be on your `PATH`. If it isn't available, `source show` reports that the archive cannot be read.
 
-## A session that is not here
+## Missing sessions
 
-A pointer goes wherever the store goes, for example to another machine, and the
-transcripts do not. The answer there is `not available`, with exit status 1. It
-is not an error of the store, and `akyuu verify` and `akyuu check` do not
-report it.
+Because pointers travel with the store (for example, when syncing across machines) while raw transcripts usually don't, a transcript may not exist on the current machine. In that case `source show` and `source verify` report `not available` and exit with status 1. This is expected and isn't treated as store corruption—`akyuu verify` and `akyuu check` don't flag it.
 
-## What it prints, and who sees it
+## Visibility and MCP access
 
-`source show` prints the text of a transcript on the terminal. That is text
-that you can already read in the files.
+On the command line, `source show` only prints transcripts you already have filesystem access to.
 
-The MCP tool `source_show` does the same for an agent. It takes `id`, `before`
-and `after`, like the command, and returns the same text. It is off by default,
-and it exists only if the config says so:
+The `source_show` MCP tool exposes the same functionality (`id`, `before`, `after`) to agents, so it is **disabled by default**. To enable it, opt in explicitly in `~/.config/akyuu/config.toml`:
 
 ```toml
 [source]
@@ -143,74 +107,45 @@ mcp = true
 roots = [{ format = "claude-code", path = "~/.claude/projects" }]
 ```
 
-It is off because it hands the text of one agent's sessions to another agent.
-With the flag on, every tool set (`ordinary`, `maintenance` and `topic`) offers
-it. A session that is not on the machine, or a missing root, is a tool error
-that says so.
+It is off by default because enabling it lets one agent read transcripts from another agent's sessions. Once enabled, `source_show` is available across all tool sets (`ordinary`, `maintenance`, and `topic`). Missing transcripts or unconfigured roots return a descriptive tool error.
 
-## Did the records change?
+## Integrity checks
 
-A pointer with `from` and `to` can also hold a hash of that span:
+A pointer with `from` and `to` bounds can also store a hash of that transcript span:
 
-```
+```sh
 $ akyuu source add --session 0775d85c-… --from <id> --to <id> --hash
 ```
 
-The hash is the SHA-256 of the raw lines of the file from the record `from` to
-the record `to` (with every line between them, also those that are not
-conversation), each ending in a line feed, after the strip rule: the data of
-images and opaque signatures are replaced by a placeholder that holds their
-length and their hash, and nothing else is changed. `source verify` reads the
-span again and says:
+This computes the SHA-256 of every raw line from record `from` through record `to` (including non-conversation lines in between), LF-terminated, after applying the *strip rule*—which replaces image data and opaque signatures with placeholders containing their length and hash, leaving everything else untouched. Running `source verify` re-hashes the span and reports one of:
 
-- `hash intact`: the records are the ones that the pointer saw.
-- `hash CHANGED`: they are not. An agent edited its file, or the file is another
-  one.
-- `hash not checked`, and why: the check could not be made.
+- `hash intact`: the records match what was hashed when the pointer was created.
+- `hash CHANGED`: the records differ (the transcript was edited or resolved to a different file).
+- `hash not checked` (with a reason): verification couldn't run.
 
-Only an intact hash is a success; the exit status is 1 otherwise.
+`source verify` exits 0 only when the hash is intact, and 1 otherwise.
 
-Why the strip rule: an archive made by [engi](https://github.com/lillycham/engi)
-does not keep the data of images, so a hash of the raw bytes would not match
-the archived copy. A hash of the stripped form is the same for the agent's own
-file and for the archived copy. A changed image is still found, because the
-placeholder holds the hash of the data that it replaced.
+The strip rule exists because [engi](https://github.com/lillycham/engi) strips raw image payloads when archiving transcripts, so hashing raw bytes wouldn't match between a live file and its archive. Hashing the stripped form produces the same digest for both while still catching modified images via their placeholder hashes.
 
-akyuu does not implement the rule a second time. It runs `engi strip`, so the
-`engi` command must be on the `PATH` for `--hash` and for the check, and there
-is one definition of the rule. The strip rule is written in `docs/strip-rule.md`
-of that project. If a later version of the rule changes the placeholder, a hash
-made under the old one shows as `CHANGED`.
+Rather than reimplementing the rule, Akyuu shells out to `engi strip`, so `engi` must be on your `PATH` to use `--hash` or verify hashes. The canonical specification lives in `docs/strip-rule.md` in the `engi` repository. Note that if a future version of the strip rule changes the placeholder format, older hashes will report as `CHANGED`.
 
-## Letting an agent make its own pointers
+## Letting agents create pointers automatically
 
-An agent does not know the id of its session. A start hook can tell it:
-`akyuu source hook` reads the JSON that Claude Code gives a hook on its standard
-input, which has `session_id` in it, and prints
+Agents don't normally know their own session ID, so Akyuu provides a start hook for Claude Code. `akyuu source hook` reads Claude Code's hook JSON from stdin, extracts `session_id`, and prints instructions for the agent:
 
-```
+```text
 This is a claude-code session, id 0775d85c-….
 When you write a memory that comes from this conversation, make a pointer to it …
   akyuu source add --format claude-code --session 0775d85c-…
 It prints the id of the pointer. Give that id as derived_from when you write the memory. …
 ```
 
-The Claude Code plugin in `contrib/claude-code` has this hook, and its `memory`
-skill says when to use it. To add the hook yourself, see
-[hooks.md](hooks.md). The hook prints nothing if the input has no usable
-session id, and with `2>/dev/null || true` it also stays quiet on an akyuu that
-is too old to have the command.
+The Claude Code plugin in [contrib/claude-code](../contrib/claude-code) wires up this hook automatically, and its `memory` skill explains when to use it. To configure the hook manually, see [hooks.md](hooks.md). The command stays silent if stdin doesn't contain a valid session ID, and wrapping it with `2>/dev/null || true` keeps it quiet on older Akyuu builds that lack `source hook`.
 
-The agent then runs `akyuu source add --session <id>` when it writes a memory
-that a later session may need to check, and passes the id that the command
-prints as `derived_from`. The `note` tool takes `derived_from` in the `ordinary`
-and `maintenance` tool sets. The `topic` tool set has no `derived_from`, so the
-agent links the pointer with `akyuu add --derived-from` instead.
+During a session, the agent runs `akyuu source add --session <id>` whenever it records something a future session might want to verify, then passes the returned pointer ID as `derived_from`. The `note` MCP tool accepts `derived_from` in the `ordinary` and `maintenance` tool sets; the `topic` tool set omits it, so agents using `topic` link pointers with `akyuu add --derived-from` instead.
 
-The hook is for Claude Code. The payloads of other agents differ, and the id in
-the name of a Codex rollout can differ from the `session_id` in its metadata,
-so a hook for Codex or omp needs its own check before it is added.
+This hook currently supports Claude Code only. Other harnesses structure their hook payloads differently, and Codex's rollout filename ID can differ from the `session_id` inside its metadata, so hooks for Codex and omp need their own handling before being added.
 
-## Not built yet
+## Not yet built
 
-- A hook for Codex and omp (see above).
+- Session-start hooks for Codex and omp.

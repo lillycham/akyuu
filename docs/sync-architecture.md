@@ -1,11 +1,8 @@
 # Replica sync architecture
 
-This document describes the experimental replica store (`akyuu replica` and
-`akyuu mcp --tool-set replicated`). It describes the current prototype, not a
-production migration or a background sync service. The protocol is still
-experimental. All replicas must use compatible repository formats.
+*Experimental prototype (`akyuu replica` and `akyuu mcp --tool-set replicated`). This document describes the current design rather than a production migration path or background sync daemon. The wire and repository formats are still experimental, and all participating replicas must run compatible versions.*
 
-## System view
+## System overview
 
 ```mermaid
 flowchart LR
@@ -42,70 +39,37 @@ flowchart LR
   State --> Meaning
 ```
 
-The local repository is authoritative for that replica's accepted state.
-Git carries immutable event and memory objects. A fetched bundle is checked
-before import. Sync merges its event set with local history; it does not pick
-a winner by timestamp. Concurrent heads remain visible until a user resolves
-them.
+Each local repository is authoritative for that replica's accepted state, while Git acts as a transport for immutable event and memory objects. Fetched bundles are validated before import, and sync merges remote events with local history rather than picking winners by wall-clock timestamp. Concurrent heads remain visible until explicitly resolved.
 
 ## Data and causal model
 
-Each event has a store ID, replica ID, nonce, parent event IDs, an action and
-a timestamp. Its ID hashes its canonical bytes. Events contain no memory
-body. Actions refer to content-addressed memory IDs, and the repository checks
-that required payloads exist before it accepts a checkpoint.
+Every event carries a store ID, replica ID, nonce, parent event IDs, an action, and a timestamp, with its ID computed by hashing its canonical bytes. Events never inline memory bodies; instead, actions reference content-addressed memory IDs, and the repository verifies that all required payloads exist before accepting a checkpoint.
 
-The event graph records changes to topics, logs, pins, reviews and replica
-registration. A resource's head is an event that no accepted later event for
-that resource consumes. Topic conflicts retain all heads. Log reads follow
-all predecessor branches. Concurrent pin or review changes also remain
-visible. Timestamps do not order or discard concurrent events.
+The event DAG records mutations to topics, logs, pins, reviews, and replica registrations. A resource's *heads* are the accepted events for that resource that no later accepted event consumes:
 
-Local writes use an opaque resource version. The version includes the store
-identity and current event heads. A write checks that version and the full
-parent set. If another writer changes the same resource first, the old token
-fails and the caller must read the new state. Remote imports can add unseen
-concurrent events without a local version token.
+- **Topics:** concurrent edits retain all heads as visible conflicts.
+- **Logs:** reads traverse all predecessor branches.
+- **Pins and reviews:** concurrent updates remain visible rather than overwriting each other.
+
+Timestamps are informational only—they never order or discard concurrent events.
+
+Local writes require an opaque resource version token encoding the store identity and the current event heads. Before publishing, a write verifies that both the token and the full parent set still match; if another local writer modified the resource in the meantime, the stale token is rejected so the caller can re-read and retry. Remote imports, by contrast, can merge unseen concurrent events without a local version token.
 
 ## Checkpoints and durable publication
 
-`CURRENT` names one immutable checkpoint manifest. The manifest records the
-accepted event and payload inventories, pending export obligations, and
-object residency. Readers capture one checkpoint and read only the objects
-that it names. They do not infer accepted state from directory contents.
+The `CURRENT` file points to a single immutable checkpoint manifest recording accepted event and payload inventories, pending export obligations, and object residency. Readers capture one checkpoint and only read objects named by it—they never infer state by scanning directories.
 
-A local transaction validates its inputs, writes missing immutable objects
-and events, writes the new manifest, and replaces `CURRENT` last. File and
-directory flushes protect this order. A crash before pointer replacement
-leaves the old state current. A failure after replacement can have an
-uncertain result, so the caller must read current state before retry.
+A local transaction validates its inputs, writes any missing immutable objects and events, writes the new manifest, and atomically replaces `CURRENT` last, with file and directory fsyncs enforcing that order. A crash before `CURRENT` is replaced leaves the prior checkpoint intact; a failure after replacement can leave the caller uncertain of the outcome, so callers should inspect current state before retrying.
 
-Pending events and payloads form a durable outbox. Archive preparation copies
-accepted data into durable archive paths before it publishes archive
-manifests. A publication receipt lets the local repository acknowledge an
-export. Collection retains every causal branch, pending export, pin and
-retaining memory edge. It archives required data before it evicts inactive
-local copies. The archive can restore an evicted payload if later state needs
-it.
+Unexported events and payloads form a durable outbox. Before pushing, archive preparation copies accepted data into durable archive paths and publishes archive manifests, and a publication receipt lets the local repository mark those exports as acknowledged. Garbage collection retains every causal branch, pending export, pin, and retaining memory edge; inactive local copies are archived before eviction so they can be restored later if needed.
 
-## Sync and join flow
+## Sync and join flows
 
-`Sync.Run` coordinates transport and repository state. It fetches the
-configured Git tip, reads the bundle with output and storage bounds, and
-validates the tree, hashes, canonical events, event closure and payload links.
-It merges verified remote events against the latest local checkpoint. The
-result remains pending until the remote publication is confirmed.
+`Sync.Run` coordinates Git transport with the local repository. During a sync, it fetches the configured remote tip, reads the bundle under strict output and storage limits, and verifies the Git tree, object hashes, canonical event encodings, causal closure, and payload links. Verified remote events are merged against the latest local checkpoint, staying marked as pending export until remote publication succeeds.
 
-Before push, the runner prepares the immutable archive needed for export. It
-pushes a Git commit and records the verified receipt. If the response is lost,
-the next sync checks the remote tip and accepted inventories before it retries
-or acknowledges publication. A rewritten remote tip is an explicit error.
-Manual sync is initiated by a command; there is no background sync loop.
+Before pushing, `Sync.Run` prepares the immutable archive for export, pushes the resulting Git commit, and records the verified receipt. If the push response is lost over the network, the next sync inspects the remote tip and accepted inventories before deciding whether to retry or acknowledge publication. A force-pushed or rewritten remote tip is treated as an explicit error. Sync is currently manual (invoked by command) with no background loop.
 
-A fresh join downloads and verifies the remote bundle, creates a separate
-local repository, imports the complete state, and registers the new replica.
-The registration step can resume after interruption. Legacy migration is a
-separate explicit snapshot-copy operation. It does not cut over a live store.
+Joining an existing store downloads and verifies the remote bundle, initialises a fresh local repository, imports the full state, and registers the new replica (resumable if interrupted). Migrating from a v1 store is a separate explicit snapshot-copy step and does not cut over a live store.
 
 ```mermaid
 sequenceDiagram
@@ -128,33 +92,14 @@ sequenceDiagram
 
 ## Locking and validation
 
-The repository uses a short mutation lock to serialize checkpoint
-publication. It loads the current snapshot before acquiring that lock. Under
-the lock, it checks that `IDENTITY` and `CURRENT` still match the captured
-snapshot. If either changed, it releases the lock and loads again, with
-at most three preflight snapshots. Resource and policy versions are checked
-under the lock before publication.
+The repository uses a short-lived mutation lock to serialise checkpoint publication. Writers load a snapshot before acquiring the lock, then verify under the lock that `IDENTITY` and `CURRENT` haven't changed—reloading up to three times on contention. Resource and policy versions are likewise checked under the lock before publishing.
 
-A snapshot load reads the manifest and accepted events, checks their hashes
-and canonical bytes, and validates the causal event graph. Accepted events are
-also cached in `events.pack`, where each record is accepted only if its hash is
-an ID that the manifest names. Payloads are checked when they enter a
-transaction and when they are read. `replica verify` and `replica gc` check
-every event file, every payload and their links across the full inventory.
+Loading a snapshot reads the manifest and accepted events, verifying their hashes, canonical bytes, and causal graph structure. Accepted events are also cached in `events.pack`, where records are only trusted if their hash appears in the manifest. Payloads are verified on ingest and on read, while `replica verify` and `replica gc` audit every event file, payload, and reference across the full inventory.
 
-Reads use the open file's size as an allocation hint. The hint does not limit
-the read: reads continue in chunks until EOF or the configured byte cap.
-Growth cannot bypass the cap, and truncated files stop at EOF. Hash and
-canonical-format checks still run on the bytes read.
+File reads use the open file's size only as an initial allocation hint, reading in chunks until EOF or the configured byte cap—so a growing file cannot bypass the cap, a truncated file stops cleanly at EOF, and hash/canonical checks always run on the actual bytes read.
 
-## Scope and validation status
+## Current scope and caveats
 
-The implementation has extensive unit, crash-boundary, CLI, MCP, HTTP, sync,
-join, GC and migration checks. Those checks do not establish live-store
-compatibility, coordinated migration, HTTPS authentication, packet-loss
-recovery or Linux performance. The replica store remains experimental and opt-in
-alongside the v1 store.
+The prototype has extensive automated coverage across unit tests, crash boundaries, CLI, MCP, HTTP, sync, join, GC, and migration. However, it has **not** yet been validated for live-store compatibility, coordinated migrations, HTTPS authentication, packet-loss recovery, or Linux performance. It remains an opt-in experimental store alongside the v1 format.
 
-For exact format rules and test history, see [Sync v1 implementation
-status](plans/sync-v1.md) and the dated experiments in
-[`bench/results/`](../bench/results/).
+For exact format rules and test history, see [Sync v1 implementation status](plans/sync-v1.md) and the benchmark logs in [`bench/results/`](../bench/results/).

@@ -1,152 +1,95 @@
 # Episodic memory
 
-Status: built, 2026-10-11 (`akyuu append`, `akyuu log`, the MCP tools `append`
-and `log`). This note says what the pattern is, why it is built this way, and
-how to forget.
+*Implemented 2026-10-11 (`akyuu append`, `akyuu log`, and the `append` / `log` MCP tools).*
 
-## Two kinds of memory
+This document explains how episodic logs work in Akyuu, why they are structured the way they are, and how summarisation and forgetting fit into the model.
+
+## Facts vs. episodes
 
 | | Fact (semantic) | Episode (episodic) |
 |---|---|---|
-| What | What is true now: a profile, a preference, the state of a project | What happened or was said: a decision, a conversation, an event |
-| Changes by | `supersede`: the new text replaces the old one | `append`: a new episode is added, nothing is replaced |
-| Where | A ref that names the current memory | A log: a ref that names the newest episode of a chain |
-| Old versions | Garbage after the ref generations | Kept, as long as the log is |
+| Represents | Current state: a profile, preference, or project summary | Events: a decision, conversation, or observation at a point in time |
+| Updated via | `supersede` (new text replaces the old) | `append` (new episode added to the chain; nothing is replaced) |
+| Referenced by | A ref pointing to the latest version | A log: a ref pointing to the newest episode in a chain |
+| Retention | Old versions become eligible for GC after ref generations roll over | Kept alive as long as the log ref exists |
 
-An agent writes episodes eagerly and cheaply. A consolidation step turns
-clusters of episodes into facts, and a fact is a normal ref.
+Agents can write episodes cheaply and eagerly as work happens. Later, a consolidation pass distils clusters of episodes into facts stored under normal refs.
 
-## The log
+## How a log works
 
-A log is a ref, for example `agent/episodes`, that names the **newest**
-episode. Each episode has a `follows` edge to the one before it:
+A log is simply a ref (such as `agent/episodes`) pointing at the **newest** episode. Each episode links to the previous one with a `follows` edge:
 
 ```
 ref agent/episodes ──> e3 ──follows──> e2 ──follows──> e1
 ```
 
-A log from before the `follows` edge links its episodes with their one
-`derived_from` edge. akyuu reads both, so an old log goes on with `follows`
-at its next append, and no episode is rewritten.
+Logs created before `follows` existed chained episodes using a single `derived_from` edge. Akyuu reads both seamlessly: existing logs continue with `follows` on their next append without rewriting any older episodes.
 
-`akyuu append REF --kind episode --agent NAME --body TEXT` adds the episode,
-adds that edge, and moves the ref under the shared mutation lock. The first
-append makes the ref. Concurrent appends read the head in turn, so each
-successful append follows the previous one without discarded retry objects.
+`akyuu append REF --kind episode --agent NAME --body TEXT` writes the new episode, links it to the current head, and advances the ref under the shared mutation lock (creating the ref on the first append). Concurrent appends serialise cleanly against the latest head rather than creating discarded retry objects.
 
-`akyuu log REF [-n N] [--full]` walks the chain from the newest episode and
-prints one line for each. A last line `more: ID` says where the log goes on.
+`akyuu log REF [-n N] [--full]` walks backwards from the newest episode, printing one line per entry and ending with `more: ID` when the output is truncated by a limit.
 
-A limit produces a normal continuation. A missing, corrupt or unreadable
-episode instead produces an interruption with its ID and cause. The CLI
-preserves the readable prefix and returns failure. The MCP result preserves
-the prefix and sets `isError`. An unreadable head is not an empty log.
+If a log stops because of `-n`, that is a normal continuation. If it hits a missing, corrupt, or unreadable episode instead, Akyuu reports an interruption with the offending ID and cause: the CLI prints the readable prefix and exits non-zero, while the MCP tool returns the prefix with `isError` set. An unreadable head is never treated as an empty log.
 
-### Why `follows`, and not `supersedes`
+### Why `follows` instead of `supersedes`
 
-GC keeps a memory if a ref, a pin or a live memory's edge reaches it, and
-liveness flows from the newer memory to the older one. A `supersedes` edge
-does **not** keep its target: that is how an old version becomes garbage. An
-episode must not be replaced, so the chain uses `follows`, which does keep
-its target. It is its own kind, and not `derived_from`, so that an episode can
-also cite its evidence, and so that `check` can tell an episode from a fact. The ref keeps `e3`, `e3` keeps `e2`, and so on.
+Akyuu's garbage collector keeps any memory reachable from a ref, a pin, or a live memory's outgoing edges—liveness flows from newer memories to older ones. A `supersedes` edge intentionally does **not** keep its target alive, which is how replaced facts get collected. Because episodes shouldn't be dropped every time a new one is appended, logs use `follows`, which *does* keep its target alive. Giving it its own edge type (rather than reusing `derived_from`) also lets episodes cite separate evidence and lets `check` distinguish episodes from facts. As a result, the ref keeps `e3`, `e3` keeps `e2`, and the entire chain stays live.
 
-An episode that is only `about` a topic is **not** kept alive by that edge. The
-edge goes from the episode to the topic. Without a log or a ref above it, the
-episode is garbage an hour later (the grace period). This is why a store of
-eager notes needs the chain.
+Note that an episode that is merely `about` a topic is **not** kept alive by that edge, since the edge points *from* the episode *to* the topic. Without a log ref above it, an unattached note becomes eligible for GC once the grace period (1 hour by default) expires.
 
-## Rules
+## Conventions and rules
 
-- The `follows` edge of an episode is its link to the previous one. The tool
-  adds it, and refuses a memory that has one of its own. Link an episode to a
-  topic with `about`, `about-ref` or `refines`, and to its evidence with
-  `derived_from`. The first episode of a log cannot have exactly one
-  `derived_from` edge, because an old log reads that as the chain.
-- An episode records what was true when it was written. `check` does not report
-  its links to old versions as stale.
-- One log for one stream: an agent, a session, a project, a persona. Several
-  logs are fine, and a summary can be derived from several of them.
-- Keep an episode small and about one thing. Search finds them by words.
+- **Let the tool manage `follows`.** `append` adds the `follows` edge automatically and rejects memories that specify one manually. Use `about`, `about-ref`, or `refines` to link an episode to a topic, and `derived_from` for evidence. The very first episode in a log cannot have *exactly* one `derived_from` edge, because Akyuu interprets a single `derived_from` on legacy logs as a chain link.
+- **No stale-link noise.** Because episodes capture what was true at the time they were written, `check` does not flag their links to older memory versions as stale.
+- **One log per stream.** Keep separate logs for distinct streams (an agent, session, project, or persona). Multiple logs are fine, and a single summary can draw from more than one.
+- **Keep episodes focused.** Short, single-topic episodes are much easier for search to surface later.
 
 ## Summaries
 
-A log only grows. To read an old stretch cheaply, an agent writes a summary
-beside it; the episodes stay, and only the view changes.
+Logs only grow, so Akyuu supports layered summaries alongside a log. The underlying episodes remain intact; only the reading view changes.
 
-- `akyuu log REF --todo` lists the oldest stretches that need a summary: runs
-  of 8 episodes (`--size`) that no summary covers. The newest 10 (`--keep`)
-  are left out.
-- `akyuu summarise REF --source ID ... --agent NAME --body TEXT` records the
-  summary of one run. It has a `derived_from` edge to each episode, and goes to
-  the log `REF.l1`, which is a log like any other. The sources must be the
-  oldest that no summary covers, so the covered part is always the oldest.
-- When `REF.l1` has 8 summaries that no summary covers, `--todo` offers level
-  2: a summary of summaries, in `REF.l2`, and so on.
-- `akyuu log REF --resolution` shows each older stretch as its highest
-  summary, and every other episode whole, so only a summary makes it shorter.
-  With `--budget CHARS`, older episodes with no summary are cut to their first
-  line and fewer recent ones are whole until it fits, and a last line says
-  so. If it still cannot fit, it fails and says what it needs. It never drops
-  a stretch in silence.
-- `akyuu unfold ID` prints the sources of a summary, whole. Read them before
-  you quote a summary.
+- `akyuu log REF --todo` lists the oldest unsummarised stretches—runs of 8 episodes (`--size`) excluding the newest 10 (`--keep`).
+- `akyuu summarise REF --source ID ... --agent NAME --body TEXT` writes a summary with `derived_from` edges to each source episode and appends it to `REF.l1` (itself a normal log). The sources must be the oldest unsummarised run, keeping coverage contiguous from the start of the log.
+- Once `REF.l1` accumulates 8 unsummarised summaries, `--todo` prompts for level 2 (`REF.l2`, a summary of summaries), and so on up the hierarchy.
+- `akyuu log REF --resolution` renders older covered stretches as their highest-level summary and everything else in full. Passing `--budget CHARS` trims older unsummarised episodes to their first line and reduces the number of full recent episodes until the output fits, adding a note at the end if it had to trim. If the budget is too small to fit even then, it fails and reports what it needs rather than silently dropping stretches.
+- `akyuu unfold ID` prints the full source memories behind a summary. Always unfold before quoting a summary as fact.
 
-Summary creation requires complete source chains at every existing level.
-An unreadable episode or level reference causes an error before publication.
-Only a missing level reference means there is no further level.
+Creating a summary requires complete, readable chains at every existing level: an unreadable episode or level ref aborts before publication. Only a missing level ref indicates that no higher level exists yet.
 
-The MCP tools are `log` (with `todo` or `resolution`), `summarise` and
-`unfold`.
+The corresponding MCP tools are `log` (with `todo` or `resolution`), `summarise`, and `unfold`.
 
-## Reading
+## Reading episodes
 
-- `log` for the recent episodes of one stream.
-- `search` for anything, across logs and facts. The text index holds every
-  episode, current ranking boosts a memory that a ref holds and a newer one.
-- `get ID` for one episode, and `neighbours ID` for what points at it.
+- Use `log` to read recent entries from a specific stream.
+- Use `search` to query across both logs and facts. Episodes are indexed in full, though ranking favours memories held directly by a ref and newer entries.
+- Use `get ID` to inspect a single episode and `neighbours ID` to see what links to it.
 
 ## Forgetting
 
-A log grows, and forgetting is a deliberate act, so that nothing is lost by
-accident. To forget the old part of a log, replace it with a summary:
+Forgetting in Akyuu is always deliberate so nothing disappears by accident. To prune the older history of a log, supersede the log ref with a summary:
 
-```
+```sh
 akyuu supersede agent/episodes --kind summary --agent NAME --body "…"
 ```
 
-The summary has a `supersedes` edge to the newest episode, and that edge does
-not keep the chain. The chain is garbage once no ref generation names it
-(`keepGenerations`, 5 by default, so after five more moves of the ref, or at
-once with `--keep-generations 0`). New episodes then continue from the summary:
-the next `append` derives from it. The summary is the trace of what was
-forgotten.
+Because `supersedes` does not keep its target alive, the old episode chain becomes eligible for GC once it ages out of the ref's generation history (`keepGenerations` is 5 by default, so after five further ref updates, or immediately with `--keep-generations 0`). Subsequent `append` calls continue from the new summary, which stays behind as a record of what was dropped.
 
-To keep one episode forever, pin it (`akyuu pin ID`), or make it the target of
-a `derived_from` edge from a fact that is under a ref.
+If you want to keep a specific episode permanently, either pin it (`akyuu pin ID`) or cite it with a `derived_from` edge from a fact under a ref.
 
-## Promotion
+## Promoting episodes to facts
 
-Consolidation (see `policy/consolidation`) can read a log, write a fact that
-holds what matters, put it under a ref, and give it `derived_from` edges to the
-episodes that it comes from. Then the fact keeps those episodes, and the log
-can be summarised without losing the evidence.
+During consolidation (see `policy/consolidation`), an agent can read through a log, distil what matters into a fact under a ref, and link it back to the supporting episodes via `derived_from`. Those edges keep the cited episodes alive even if the rest of the log is later summarised and forgotten.
 
-## A persona
+## Personas
 
-A chat agent that remembers a persona and adapts it over time is two things:
+A conversational agent with an evolving persona works best split into two memories:
 
-- a **core** that a person writes and edits: stable, in the `always` tier;
-- an **adaptations** memory that the agent supersedes as it learns, with a size
-  limit and a review step in consolidation.
+- A **core** written and edited by you, kept stable in the `always` tier.
+- An **adaptations** memory that the agent supersedes as it learns, bounded in size and reviewed during consolidation.
 
-The log of episodes is the evidence for the adaptations. The split keeps the
-agent from drifting without a person seeing it: the core does not change by
-itself, and each version of the adaptations is a memory that can be read.
+The episode log acts as the audit trail for those adaptations. Separating the two prevents silent persona drift: the core never changes on its own, and every revision of the adaptations remains inspectable.
 
-## Not built
+## Not yet built
 
-- A retention setting for each log (keep the last N, summarise the rest).
-- Branching logs (two agents that append to different heads of one log). They
-  would be a fork of the chain: `append` does not make one, because it
-  compare-and-sets the ref.
+- Per-log retention policies (for example, keeping the last *N* episodes and automatically prompting to summarise the rest).
+- Branching logs where two agents append to different heads of the same log. Because `append` compare-and-sets the ref, it never creates forks.

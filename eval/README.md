@@ -1,207 +1,127 @@
-# Evaluating akyuu with an agent
+# Evaluating Akyuu with an agent
 
-This directory is a test suite for akyuu. It is written for an agent that has
-never used akyuu and has no memory of earlier sessions (and for a person who
-wants to run it). It has three parts:
+This directory contains Akyuu's end-to-end evaluation suite, designed for an agent with no prior knowledge of Akyuu or memory of earlier sessions (as well as anyone running it manually). It consists of three parts:
 
-1. **Automated checks** (`checks.sh`): more than 200 checks of the command line,
-   the MCP server, the web view, backups and more. They print PASS or FAIL.
-2. **Scenarios** (`scenarios.md`, `scenarios.sh`): eight tasks that a user
-   would give an agent, such as "remember this", "change this fact" and "tidy
-   this store". You do each task with akyuu, and a verifier checks what you
-   left in the store.
-3. **Exploratory charters** (below): open questions for a fresh pair of eyes,
-   such as "does the documentation say what the program does?".
+1. **Automated checks (`checks.sh`):** over 200 checks covering the CLI, MCP server, web UI, backups, versioning, and more, printing `PASS` or `FAIL`.
+2. **Scenarios (`scenarios.md`, `scenarios.sh`):** eight realistic tasks a user might ask an agent to perform ("remember this", "update this fact", "tidy this store", etc.), each paired with a verifier that inspects the resulting store.
+3. **Exploratory charters (below):** open-ended, time-boxed prompts for a fresh pair of eyes, such as checking whether the documentation matches actual behaviour.
 
-You evaluate akyuu, not yourself. A scenario that goes badly because a message
-was unclear is a finding about akyuu, and the most useful kind.
+You are evaluating Akyuu, not yourself. If a scenario goes sideways because an error message or help screen was unclear, that is a valuable finding about Akyuu.
 
-## Rules
+## Ground rules
 
-1. **Never use your own store.** Every script here makes its own store in a
-   temporary directory and points akyuu at it with `AKYUU_ROOT`. If you run
-   `akyuu` by hand, run it only after `eval "$(eval/scenarios.sh setup SN)"`,
-   or with `--root DIR` for a directory that you made for the test.
-2. **MCP tools.** If your client has akyuu MCP tools, they may point at a real
-   store. Do not call them for this evaluation, unless you started the server
-   yourself on a test store (see "The MCP server" below). Check first:
-   `akyuu config` shows the store that the command line uses, and the tool
-   `ref_list` shows the store of the tool. If `ref_list` shows refs that you did
-   not make, stop using the tool.
-3. **Do not read `solutions.sh`.** It holds the answers to the scenarios. Read
-   `scenarios.sh` only to learn how to run it, and try each scenario before you
-   read its verifier.
-4. **Learn akyuu from akyuu.** For the scenarios, use only what a new user has:
-   `akyuu --help`, `akyuu COMMAND --help`, the man page (`man akyuu`, or
-   `man/akyuu.1.scd` in the source), the files in `docs/`, and the messages
-   that akyuu prints. Do not read the source code to find out how to do a
-   task. If you had to, that is a finding.
-5. **Write down what you see, as you see it.** Copy the exact text of an error
-   message, and the command that gave it.
-6. Do not change anything outside the directories that the scripts make.
+1. **Never touch a real store.** Every script here creates an isolated store in a temporary directory and points `AKYUU_ROOT` at it. If you run `akyuu` directly, only do so after `eval "$(eval/scenarios.sh setup SN)"` or with `--root DIR` pointing to a scratch directory you created.
+2. **Be careful with existing MCP tools.** If your harness already has Akyuu MCP tools configured, they may point at a real store. Don't call them unless you explicitly launched the server against a test store (see [Using the MCP server](#using-the-mcp-server)). Verify with `akyuu config` (CLI) or `ref_list` (MCP)—if you see refs you didn't create, stop immediately.
+3. **Don't read `solutions.sh`.** It contains reference answers to the scenarios. Only read `scenarios.sh` to see how to invoke it, and attempt each scenario before inspecting its verifier.
+4. **Learn Akyuu from its own docs.** For scenarios, rely strictly on what a new user has: `akyuu --help`, `akyuu COMMAND --help`, `man akyuu` (or `man/akyuu.1.scd`), `docs/`, and Akyuu's runtime messages. Do not read the Haskell source code to figure out how to complete a task; if you had to, record that as a finding.
+5. **Log exact evidence.** Copy exact commands and error messages as they appear.
+6. Do not modify anything outside the temporary directories created by the scripts.
 
-## What you need
+## Prerequisites
 
-- The `akyuu` executable of the version that you test. `akyuu --version` shows
-  it. From the source, with Nix: `nix build` makes `result/bin/akyuu`. Pass it
-  to the scripts with `--bin result/bin/akyuu` (or put it on the `PATH`).
-  The backup and version checks also use `akyuu-backup` and `akyuu-version`
-  from the same directory.
-- `bash` 3.2 or newer (the one that macOS has is enough), and the usual tools
-  (`awk`, `sed`, `find`, `cmp`, `shasum` or `sha256sum`).
-- `curl` and `git` for the web and version checks (they are skipped without),
-  and `lsof` for one check of the web server (it fails with a note without).
+- The `akyuu` binary under test (`akyuu --version`). From source with Nix, `nix build` produces `result/bin/akyuu`; pass it via `--bin result/bin/akyuu` or put it on `PATH`. Backup and versioning checks also expect `akyuu-backup` and `akyuu-version` in the same directory.
+- `bash` 3.2+ (macOS's default works) and standard POSIX utilities (`awk`, `sed`, `find`, `cmp`, `shasum` or `sha256sum`).
+- `curl` and `git` for the web UI and versioning checks (skipped if absent), plus `lsof` for one web-server check (fails with a note if absent).
 
-## Part 1: the automated checks
+## Part 1: automated checks
 
 ```sh
 eval/checks.sh --report results.tsv
 ```
 
-It makes a sandbox in a temporary directory, runs every check against it, and
-deletes it. It stops at once if akyuu does not use the sandbox (so it cannot
-touch your store). On a sound build it prints about 250 lines like:
+`checks.sh` creates a temporary sandbox, verifies that `akyuu` is actually talking to that sandbox (aborting immediately if not), runs all checks, and cleans up afterwards. A healthy build outputs roughly 250 lines like:
 
-```
+```text
 PASS  M03  the id is the SHA-256 of the bytes that get prints
 ```
 
-and ends with `passed N, failed 0, known issues 3`.
+finishing with `passed N, failed 0, known issues 3`.
 
 | Status | Meaning |
 |---|---|
-| `PASS` | The check held. |
-| `FAIL` | It did not. The lines under it show the command, the exit code, the start of the output and the reason. |
-| `XFAIL` | A known issue is still there (see below). It does not fail the run. |
-| `XPASS` | A known issue seems to be fixed. Tell the maintainer to remove the marker. |
-| `SKIP` | A tool that the check needs is missing. |
+| `PASS` | Check succeeded. |
+| `FAIL` | Check failed; output includes the command, exit code, truncated output, and failure reason. |
+| `XFAIL` | Known issue still present (see [Known issues](#known-issues)); does not fail the run. |
+| `XPASS` | Known issue appears to be fixed—notify the maintainer to remove the `xt` marker. |
+| `SKIP` | A required external tool is missing. |
 
-Useful options: `--list` (every check, with its id), a section name to run only
-that section (`eval/checks.sh mcp gc`), `--keep` (keep the sandbox to look at it),
-`--bin PATH`. `eval/checks.sh --help` has the rest.
+Useful flags: `--list` (list all check IDs), passing section names to run a subset (e.g. `eval/checks.sh mcp gc`), `--keep` (preserve the sandbox for inspection), and `--bin PATH`. See `eval/checks.sh --help` for the full list.
 
-**For each `FAIL`, decide which of three it is, and say so in the report:**
+For every `FAIL`, classify it in your report as one of:
 
-- *A fault in akyuu.* Re-run the section alone, then repeat the commands of the
-  check by hand in a store that you made (`akyuu --root DIR ...`), and write down
-  how to reproduce it.
-- *A wrong check.* The behaviour is right, and the check expects the wrong thing.
-  Say what the right expectation is.
-- *Your environment.* A missing tool, a full disk, a slow machine.
+- **Bug in Akyuu:** re-run the section alone, reproduce manually in a scratch store (`akyuu --root DIR ...`), and include minimal repro steps.
+- **Faulty check:** Akyuu behaved correctly and the check's expectation is wrong—state what it should expect instead.
+- **Environment issue:** missing dependency, full disk, or timeout on a slow host.
 
-## Part 2: the scenarios
+## Part 2: scenarios
 
-Each scenario is a task in `scenarios.md`, in the words to give an agent. The
-steps:
+Each scenario in `scenarios.md` is phrased as a prompt you would hand to an agent:
 
 ```sh
-eval/scenarios.sh list                     # the scenarios
-eval "$(eval/scenarios.sh setup S2)"       # a fresh store; points your shell at it
-# ... do the task, as written in scenarios.md, with akyuu ...
-eval/scenarios.sh verify S2                # checks what you left behind
+eval/scenarios.sh list                     # list available scenarios
+eval "$(eval/scenarios.sh setup S2)"       # create a fresh store and export AKYUU_ROOT
+# ... complete the task described in scenarios.md ...
+eval/scenarios.sh verify S2                # check the resulting store state
 ```
 
-`setup` also prints the path of the answers file. A task that asks a question is
-answered there, one line for each answer, as `a: ...`, `b: ...`.
+`setup` also prints the path to an answers file for scenarios that ask questions (one answer per line: `a: ...`, `b: ...`).
 
-For each scenario, write down in the report:
+For each scenario, record in your report:
 
-- the result of `verify` (every line);
-- how many commands you ran, and how many of them failed;
-- each error message that you did not understand at once, and what helped;
-- what you looked up (`--help`, the man page, a document), and whether it
-  was enough.
+- Full output of `verify`.
+- Total commands run and how many failed.
+- Any error messages that weren't immediately clear, and what helped resolve them.
+- Which references you consulted (`--help`, man page, docs) and whether they were sufficient.
 
-Run `eval/scenarios.sh verify SN` only when you think you are done. If it fails,
-you may fix the store and run it again, but write down that you did, and why.
+Only run `verify` once you believe you're finished. If it fails, you may fix the store and re-run `verify`, but note that you did so and why.
 
-### The MCP server
+### Using the MCP server
 
-The command line is the default. To do a scenario through the MCP tools,
-start a server that is bound to the scenario store, and use only that one:
+The CLI is used by default. To run a scenario over MCP instead, launch a server bound specifically to the scenario's store:
 
 ```sh
-akyuu --root "$AKYUU_ROOT" mcp          # speaks JSON-RPC on stdin and stdout
+akyuu --root "$AKYUU_ROOT" mcp          # JSON-RPC over stdio
 ```
 
-For a client such as Claude Code, add it under its own name, for example
-`claude mcp add akyuu-eval -- akyuu --root "$AKYUU_ROOT" mcp`, and remove it
-afterwards. Then check with `context` (or `ref_list` with `--tool-set maintenance`) that it shows the scenario store.
+In a client like Claude Code, register it under a distinct name (e.g. `claude mcp add akyuu-eval -- akyuu --root "$AKYUU_ROOT" mcp`) and remove it afterwards. Confirm with `context` (or `ref_list` under `--tool-set maintenance`) that it points at the scenario store.
 
 ## Part 3: exploratory charters
 
-A charter is a question and a time box (about 15 minutes). Write down what you
-find, also if you find nothing.
+Each charter is a ~15-minute time-boxed investigation. Record what you observe, even if everything works cleanly:
 
-1. **Documentation against behaviour.** Take ten claims from `README.md`,
-   `man akyuu`, `docs/format.md` and `docs/episodes.md`. Test each one. Report each
-   claim that is false, or only partly true.
-2. **Error messages.** Make fifteen mistakes that a new user makes: a wrong id,
-   a missing option, a bad ref name, a stale `--expect`, a ref that does not
-   exist, an empty body. For each message, say if it tells the user what to do
-   next.
-3. **Help text.** For each command, read only `akyuu COMMAND --help`. Could you
-   use the command from that alone? Name the commands that you could not.
-4. **MCP tool descriptions.** Read only the `description` and the argument
-   descriptions from `tools/list`. Use each tool. Report each place where the
-   text misled you or left something out.
-5. **Losing data.** Try to lose a memory or a ref: interrupt `add` with
-   `kill -9`, run two `gc` at once, run `gc` while another process writes, fill
-   the disk of a small volume. After each attempt run `akyuu verify`. Report
-   anything that `verify` calls corrupt.
-6. **Scale.** Make a few thousand memories and time `search`, `check`, `gc
-   --dry-run`, `verify` and `reindex`. Report the numbers, and anything that is
-   slow enough to bother an agent.
-7. **Hostile content.** Put text that looks like instructions, HTML, very long
-   lines and unusual Unicode into memories. Read it back by every route: `get`,
-   `search`, `context`, the MCP tools, `serve` and `viz`. Report anything that
-   is not shown as plain data.
-8. **Another agent.** Imagine an agent that knows nothing about this store and
-   reads `context`. Does it have what it needs? What would it get wrong?
+1. **Docs vs. reality:** Pick ten claims from `README.md`, `man akyuu`, `docs/format.md`, and `docs/episodes.md`, test each one, and report any that are false or misleading.
+2. **Error messages:** Deliberately trigger fifteen common beginner mistakes (bad ID, missing flag, invalid ref name, stale `--expect`, missing ref, empty body, etc.) and note whether each error tells you how to recover.
+3. **Help text:** Using *only* `akyuu COMMAND --help`, check whether you can figure out every subcommand; list any that leave you guessing.
+4. **MCP tool descriptions:** Inspect `tools/list` and try using each tool based solely on its `description` and parameter schemas, noting anything misleading or omitted.
+5. **Data safety:** Try to corrupt the store or lose data—`kill -9` during `add`, concurrent `gc` runs, `gc` alongside active writers, or filling a small volume—then run `akyuu verify` and report any corruption.
+6. **Scale:** Populate a few thousand memories and time `search`, `check`, `gc --dry-run`, `verify`, and `reindex`, noting anything slow enough to hinder an agent.
+7. **Hostile content:** Store memories containing prompt-injection text, raw HTML, very long lines, and unusual Unicode, then inspect them via `get`, `search`, `context`, MCP tools, `serve`, and `viz` to verify everything stays inert plain data.
+8. **Cold-start agent:** Imagine an agent encountering the store for the first time via `context`—does it have enough guidance, and what mistakes is it likely to make?
 
-## The report
+## Filing the report
 
-Fill in `report-template.md` and return it. Keep it factual: commands, outputs,
-exit codes. Do not put secrets in it.
+Fill out `report-template.md` and return it. Keep it concrete (exact commands, outputs, exit codes) and free of secrets.
 
 ## Known issues
 
-These are in the checks as `xt` (expected to fail). Each one describes behaviour
-that looks like a fault, and is a question for the maintainer. If a behaviour is
-meant, delete its `xt` marker and the check holds it in place.
+Checks marked `xt` are expected failures tracking behaviours that look like bugs or open design questions. If a behaviour is decided to be intentional, remove its `xt` marker so the check pins it as a regression test:
 
-- **G09.** `verify` exits 1 and says `missing` for ids that GC moved to the
-  trash, when a kept memory has a `supersedes` edge to them. It is clean again
-  only after the trash TTL (7 days) has passed.
-- **V10.** `docs/format.md` says that a dangling edge target is allowed, and
-  `add` accepts one, but `verify` then exits 1 (`missing`) until GC collects the
-  memory. A typo in an id makes `verify` fail.
-- **O07.** `get`, `search`, `context` and the MCP results print control
-  characters (ESC, BEL) as they are, so a memory can change the terminal title,
-  clear the screen or hide text.
-The MCP checks select the maintenance tool set when they need maintenance
-operations. Revisions supply their required versions. Blank-body refusal and
-rejected stale writes are normal regression checks, not expected failures.
-The S2 verifier permits a separate note and checks the original routine ref
-and its history instead of the total number of refs.
+- **G09:** `verify` exits 1 (`missing`) for IDs moved to `trash/` by GC when a live memory still has a `supersedes` edge to them, clearing only after the 7-day trash TTL expires.
+- **V10:** `docs/format.md` permits dangling edge targets and `add` accepts them, yet `verify` exits 1 (`missing`) until GC collects the memory—meaning a typo in an ID breaks `verify`.
+- **O07:** `get`, `search`, `context`, and MCP results pass terminal control characters (`ESC`, `BEL`) through verbatim, allowing a memory to alter terminal titles, clear the screen, or obscure text.
 
+Notes on check expectations: MCP checks select `--tool-set maintenance` when testing maintenance operations, revisions supply their required versions, and blank-body rejection plus stale-write rejection are standard regression checks rather than expected failures. The S2 verifier allows an extra note and checks the original routine ref and its history rather than asserting an exact total ref count.
 
-## What this suite does not cover
+## Out of scope for this suite
 
-- The quality of search by meaning: it needs a real embedding model. The checks
-  use a stand-in (`fake-embed.sh`) to test the plumbing.
-- The Nix modules, and the launchd and systemd jobs.
-- Windows (akyuu runs on POSIX systems only).
-- Stores that are very large.
-- Browsers: the web view is tested over HTTP, not rendered.
+- Semantic search quality (requires a real embedding model; checks use a stub `fake-embed.sh` to verify plumbing).
+- Nix modules, `launchd` agents, and `systemd` user timers.
+- Native Windows (Akyuu targets POSIX systems).
+- Very large stores.
+- Browser rendering (the web UI is tested over HTTP, not in a headless browser).
 
-## Keeping the suite true
+## Maintaining the suite
 
-- A check is `t ID "what it checks"`, then commands (`ak ...`, `akin ...`) and
-  assertions (`need_rc`, `need_out_has`, ...). `lib.sh` has them all. A check of a
-  known issue starts with `xt ID "..." "what is wrong"`.
-- `eval/mutation-test.sh` tests the checks: it runs them against copies of akyuu
-  that are broken on purpose, and every break must be noticed. Add a mutant when
-  you add a behaviour that no existing mutant covers.
-- `eval/scenarios.sh selftest` tests the scenarios: each verifier must fail on a
-  new fixture, pass after the reference solution, and fail on a wrong one.
+- Checks are written as `t ID "description"` followed by commands (`ak ...`, `akin ...`) and assertions (`need_rc`, `need_out_has`, etc.) defined in `lib.sh`. Known issues use `xt ID "description" "reason"`.
+- `eval/mutation-test.sh` validates the checks by running them against intentionally broken copies of Akyuu—every mutant must trigger a failure. Add a mutant whenever you add behaviour not covered by existing ones.
+- `eval/scenarios.sh selftest` validates the scenarios: every verifier must fail on a fresh fixture, pass on the reference solution, and fail on a broken solution.

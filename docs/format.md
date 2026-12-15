@@ -1,35 +1,26 @@
-# Store format, version 1
+# Store format (version 1)
 
-Status: this is the format that akyuu 0.1 through 0.5 write and read (`follows`
-and `about-ref` were added in 0.3). It has no
-version marker in the files: a store without one is version 1.
+*Applies to Akyuu 0.1 through 0.5 (`follows` and `about-ref` were added in 0.3). There is no explicit version marker on disk; any store without one is version 1.*
 
-This note is for a person who wants to read a store without akyuu, write a
-tool for it, or move it. Everything here is plain text on disk.
+This document describes Akyuu's on-disk layout for anyone who wants to inspect a store directly, build tooling around it, or migrate it manually. Everything in the source-of-truth layer is plain text.
 
 ## What is stable
 
-| Part | Where | Stable? |
+| Component | Location | Stable? |
 |---|---|---|
-| Memories | `store/` | Yes. The format of a memory and its id are fixed (see below). |
-| Refs | `refs/` | Yes. One id on each line, newest first. |
-| Pins, reviews, tombstones | `pins/`, `reviewed/`, `tombstones/` | Yes, but they are small and akyuu can write them again. |
-| Trash | `trash/` | Objects that GC moved. The same format as `store/`. |
-| Cache | `cache.sqlite` | No. It is derived. Delete it any time: `akyuu reindex`. |
-| Vectors | `embeddings.sqlite` | No. It is derived from the memories and the model. |
-| Locks | `*.lock`, `.lock` | No. They carry no data. |
+| Memories | `store/` | Yes. Both the file format and content-addressed IDs are fixed (see below). |
+| Refs | `refs/` | Yes. Plain-text files with one ID per line, newest first. |
+| Pins, reviews, tombstones | `pins/`, `reviewed/`, `tombstones/` | Yes. Small metadata files that Akyuu can also regenerate if needed. |
+| Trash | `trash/` | Objects moved out by GC, using the same file format as `store/`. |
+| Cache | `cache.sqlite` | No. Purely derived—safe to delete at any time and rebuild with `akyuu reindex`. |
+| Vectors | `embeddings.sqlite` | No. Derived from the memories and the configured embedding model. |
+| Locks | `*.lock`, `.lock` | No. Coordination files that hold no data. |
 
-Before 1.0, an incompatible change to the stable parts is possible. If one
-happens, the CHANGELOG says so and says how to move a store. A new version of
-akyuu reads every store that an older one wrote. An older version refuses a
-file with a header it does not know (it does not read it wrongly).
+Since Akyuu is pre-1.0, breaking changes to the stable parts remain possible; if one happens, the CHANGELOG will document it along with migration steps. Newer versions of Akyuu can always read stores written by older versions. Older versions reject files containing headers they don't recognise rather than silently misparsing them.
 
-## A memory
+## Memory files
 
-A memory is one UTF-8 file, `store/<xx>/sha256-<64 hex digits>.md`. `<xx>` is
-the first byte of the digest in hex. The file name is the id, and the id is the
-SHA-256 of the bytes of the file. So a memory cannot change: a changed text is
-another memory.
+Each memory is a single UTF-8 file at `store/<xx>/sha256-<64 hex digits>.md`, where `<xx>` is the first byte of the digest in hex. The filename is the memory's ID, and that ID is the SHA-256 hash of the file's exact bytes. Because the content determines the ID, memories are immutable—editing the text produces a new memory.
 
 ```text
 kind: fact
@@ -45,108 +36,64 @@ about-ref: me/notes
 The body is free text. It may have many lines.
 ```
 
-Rules:
+### Canonical format rules
 
-- `kind`, `created` and `agent` are required, once each, in this order.
-  `kind` and `agent` are one line, not empty, with no space at either end.
-- `created` is UTC, in whole seconds: `YYYY-MM-DDTHH:MM:SSZ`.
-- The edge headers are optional and may repeat, one id on each line. Their
-  order is `supersedes`, `about`, `derived-from`, `refines`, `follows`, and inside one
-  name the ids are in ascending order. A repeated edge is not allowed.
-- The `about-ref` header is optional and may repeat, one ref name on each
-  line. It comes after all the edge headers, the names in ascending order. A
-  repeated name is not allowed.
-- A header line is the name, a colon, one space, and the value.
-- The body is everything after the first blank line. It is not changed or
-  trimmed. Lines end with a line feed only.
-  A reader accepts an empty body, because an old store can have one. The
-  commands that write a memory (`add`, `append`, `note`, `supersede`, `amend`
-  and `summarise`) refuse a body that has no text apart from white space.
-- This is the one canonical form. akyuu refuses a file in another form
-  (headers in another order, a repeated edge, an unknown header), because the
-  id must be the hash of the file.
+- `kind`, `created`, and `agent` are mandatory, appear once each, and must come in that exact order. `kind` and `agent` are single-line, non-empty values with no leading or trailing whitespace.
+- `created` is a UTC timestamp at whole-second precision (`YYYY-MM-DDTHH:MM:SSZ`).
+- Edge headers are optional and may repeat, one ID per line. They must appear in the order `supersedes`, `about`, `derived-from`, `refines`, `follows`, with IDs sorted in ascending order within each header type. Duplicate edges are invalid.
+- `about-ref` is optional and may repeat, one ref name per line. It comes after all edge headers, with ref names sorted in ascending order and no duplicates.
+- Every header line consists of the header name, a colon, a single space, and the value.
+- The body is everything after the first blank line, stored verbatim without trimming or normalisation. Line endings must be LF (`\n`). Readers accept an empty body for backwards compatibility with older stores, but write commands (`add`, `append`, `note`, `supersede`, `amend`, and `summarise`) reject bodies that contain only whitespace.
+- This canonical representation is strict: Akyuu rejects files with out-of-order headers, duplicate edges, or unknown headers, since the ID must correspond to the exact hashed bytes.
 
 ## Edges
 
-An edge goes from a newer memory to an older one (or to an id that is not in
-the store: a dangling target is allowed).
+Edges point from a newer memory to an older one (or to an ID that isn't present in the store—dangling targets are permitted).
 
-| Header | Meaning | Keeps the target alive for GC? |
+| Header | Meaning | Keeps target alive for GC? |
 |---|---|---|
-| `supersedes` | This memory replaces the target. | No. |
-| `about` | This memory is about the target. | Yes. |
-| `derived-from` | This memory comes from the target. | Yes. |
-| `refines` | This memory adds detail to the target. | Yes. |
-| `follows` | This episode comes after the target in its log. | Yes. |
+| `supersedes` | Replaces an older version of a memory. | No |
+| `about` | States that this memory is about the target. | Yes |
+| `derived-from` | Cites the target as source material or evidence. | Yes |
+| `refines` | Adds detail or clarification to the target. | Yes |
+| `follows` | Links an episode to the previous episode in a log. | Yes |
 
-A log written before `follows` existed links an episode to the one before it
-with its one `derived-from` edge. akyuu still reads such a chain, and the next
-append links to it with `follows`. akyuu 0.2.0.0 and older refuse a memory
-with a `follows` header.
+Logs created before `follows` was introduced linked episodes using a single `derived-from` edge. Akyuu still reads those chains, and subsequent appends continue them with `follows`. Versions 0.2.0.0 and earlier will reject memories containing a `follows` header.
 
-The graph is acyclic, because an edge points at a memory that existed when the
-new one was made.
+Because an edge can only point to a memory that already existed when the new one was created, the graph is guaranteed to be acyclic.
 
 ## Links to refs
 
-`about-ref: NAME` says that the memory is about the ref `NAME`: about whatever
-memory the ref names now, not one exact text. Use it for a topic that changes,
-such as a project. Use `about` with an id for one exact memory, and
-`derived-from` for evidence.
+`about-ref: NAME` associates a memory with whatever memory the ref `NAME` currently points to, rather than pinning it to one specific immutable version. Use `about-ref` for evolving topics like a project, `about` with an ID when you mean a specific text, and `derived-from` for evidence.
 
-A link is not an edge of the graph. It is resolved when it is read
-(`neighbours`, `search`, the web view), so it does not go stale when the ref
-moves. GC keeps nothing through a link: the ref keeps its own memory. A link
-to a ref that does not exist is a `missing-ref` finding of `check`, and `add`,
-`supersede`, `append` and `note` refuse one.
+Unlike edges, ref links aren't part of the static graph—they are resolved on read (`neighbours`, `search`, and the web UI), so they don't go stale when a ref moves. GC does not trace through `about-ref` links, as the target ref already keeps its own memory alive. A link to a non-existent ref is flagged as a `missing-ref` finding by `check`, and `add`, `supersede`, `append`, and `note` refuse to create one.
 
-akyuu 0.2.0.0 and older do not know this header, so they refuse a memory
-that has one.
+Versions 0.2.0.0 and earlier don't recognise `about-ref` and will reject memories that use it.
 
 ## Refs
 
-`refs/<name>` is a text file with one id on each line. The first line is the
-current memory. The others are the older values, newest first (the
-generations that GC keeps, `--keep-generations`).
+Each ref is a text file at `refs/<name>` containing one memory ID per line. The first line is the current memory; the remaining lines are previous generations, newest first, up to the number retained by GC (`--keep-generations`).
 
-A name is parts of `a-z`, `0-9`, `-`, `_` and `.`, joined with `/`. A part is
-a directory, so a name cannot be the start of another name. Each replacement
-is atomic. A change takes `store.lock`, then `refs/.lock`, and checks the
-expected value before it publishes a new memory.
+Ref names consist of segments made of `a-z`, `0-9`, `-`, `_`, and `.`, separated by `/`. Because segments correspond to directories on disk, one ref name cannot be a path prefix of another. Updates are atomic: a writer acquires `store.lock`, then `refs/.lock`, verifies the expected current value, and atomically replaces the file.
 
 ## Concurrent writes
 
-Object additions, reference changes, pins and GC share the exclusive
-`store.lock`. GC holds it from the snapshot through the sweep and cache sync.
-Reference and pin target checks run under this lock. A writer or GC run
-reports contention if the lock stays busy for about one second.
+Object writes, ref updates, pin changes, and GC all coordinate through an exclusive `store.lock`. GC holds this lock from its initial snapshot through the sweep and cache sync. Target validation for refs and pins also runs under this lock. If the lock remains contended for roughly one second, the waiting writer or GC job reports a contention error.
 
-Reference updates also take `refs/.lock`, after `store.lock`. Cache and
-SQLite locks come last. External embedding commands run after publication
-releases the mutation lock.
+Ref updates acquire `refs/.lock` after `store.lock`, followed by any cache or SQLite locks. External embedding commands run only after publication releases the mutation lock.
 
-Update every writer and GC job together. Old processes do not use this
-protocol, even though memory bytes, IDs and reference files remain compatible.
+Make sure all writers and GC jobs are upgraded together: older binaries don't participate in this locking protocol, even though the underlying memory files, IDs, and refs remain format-compatible.
 
-The lock prevents concurrent validation and publication races. It does not
-make two file replacements a crash-atomic transaction. A crash or I/O failure
-after the object write can leave a searchable, unreferenced object. Its
-version edges can also affect resolution. The reference is written last.
+The lock prevents concurrent validation and publication races, but it does not turn multi-file updates into a crash-atomic transaction. A crash or I/O failure after writing the memory object can leave an unreferenced, searchable object in `store/` (whose edges may still participate in version resolution), since the ref is always updated last.
 
 ## Other files
 
-- `pins/sha256-<...>`: an empty file. The name is a pinned id.
-- `tombstones/sha256-<...>`: one line, `pruned: <time>`. GC leaves it when it
-  deletes an object, so a read can say "GC deleted this, read the newer one".
-- `reviewed/<id>_<id>`: a small text file. The pair of memories that a person
-  judged to be different (the lower id first).
-- `trash/sha256-<...>.md`: an object that GC moved out of `store/`. GC deletes
-  it after the trash TTL (7 days by default).
-- `disabled`: when present, turns memory off for `context` and MCP tool calls
-  (`akyuu disable`, `akyuu enable`).
+- `pins/sha256-<...>`: an empty marker file whose filename is a pinned memory ID.
+- `tombstones/sha256-<...>`: a single line (`pruned: <time>`) written by GC when it permanently deletes an object, allowing lookups to report that the memory was pruned and point to a newer version.
+- `reviewed/<id>_<id>`: a small text file recording a pair of memories a human has judged to be distinct (ordered with the lower ID first).
+- `trash/sha256-<...>.md`: a swept memory moved out of `store/` by GC, deleted permanently after the trash TTL expires (7 days by default).
+- `disabled`: a marker file that disables memory reads and writes for `context` and MCP tool calls (`akyuu disable` / `akyuu enable`).
 
 ## Moving or copying a store
 
-Copy `refs` and `pins` first, then `store`, `reviewed` and `tombstones`. An agent
-writes a memory before it moves a ref to it, so refs that were copied first
-point only at memories that the later copy has (`akyuu-backup` does this). Then `akyuu reindex` and `akyuu verify`.
+Copy `refs` and `pins` first, followed by `store`, `reviewed`, and `tombstones`. Because writers always create the memory file before updating a ref, copying in this order ensures every ref in the copy resolves to a memory that is also present (`akyuu-backup` follows the same ordering). Afterwards, run `akyuu reindex` and `akyuu verify` on the destination.
