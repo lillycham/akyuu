@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1.0 (2026-12-15)
 
 ### Added
 
@@ -9,6 +9,20 @@
   for one shell or session, and `AKYUU_DISABLED=0` turns memory on again when
   the file is there. While memory is off, `context` prints nothing and the MCP
   tools refuse with a message. The other commands still work.
+
+### Changed
+
+- `akyuu mcp` moves new-memory embedding off the synchronous write reply path
+  onto a bounded background worker (capacity 32) with drop-and-log
+  backpressure, brief settle-before-read for semantic queries, bounded drain
+  on EOF, and clean `SIGTERM` shutdown.
+- `akyuu` is built with `-threaded -rtsopts=ignore`, uses `PRAGMA
+  synchronous = NORMAL` and `temp_store = MEMORY` on derived SQLite caches
+  (`cache.sqlite`, `embeddings.sqlite`), streams `stdio` MCP I/O in chunks
+  with `Builder` replies, resolves 2+-hex ID prefixes in a single shard
+  directory, caches live-head topic shingles in memory, and reuses preloaded
+  replica snapshots across commit writes.
+- Removed `x86_64-darwin` from the flake systems.
 
 ### Fixed
 
@@ -29,6 +43,11 @@
 - The sync transport runs the revision arguments of `merge-base` and
   `ls-tree` behind `--`, as its other git calls do. Both were already
   validated as hex, so this is consistency, not a fix on its own.
+- Hardened Nix helper scripts (`backup.sh`, `embed-llama.sh`,
+  `embed-openai.sh`), process-group cleanup, and `home-manager` module helper
+  paths.
+- Fixed stale async races and rendering overhead in the web UI, along with
+  bugs and races across core, CLI/MCP, and sync.
 
 ## 0.5.0.0 (2026-11-13)
 

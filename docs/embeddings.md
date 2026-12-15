@@ -84,6 +84,13 @@ profile named `environment`. `AKYUU_EMBED_MIN`, `AKYUU_EMBED_TIMEOUT` and
   optional vectors. Command failures do not fail the memory write;
   cancellation still propagates. `akyuu embed` fills the missing vectors
   with the configured timeout for each command call.
+- In `akyuu mcp`, new-memory embeddings run on a bounded background worker
+  (capacity 32) so MCP write replies return as soon as the memory is durable
+  on disk. Semantic reads (`search`, `related`) wait briefly for a small
+  pending backlog to settle, and EOF drains the queue (up to 2 seconds) while
+  `SIGTERM` stops the worker cleanly. If the queue overflows or the server is
+  killed before a job finishes, the memory stays durable and `akyuu embed`
+  fills any missing vectors later.
 - `akyuu search` embeds the query and joins two ranked lists by reciprocal rank
   fusion (a memory scores `1 / (60 + rank)` in each list). The scores of the two
   lists are not compared, so bm25 and cosine need no common scale. The current
