@@ -52,6 +52,7 @@ module Akyuu.Config
     defaultConfig,
     loadConfig,
     loadConfigWithProfile,
+    loadConfigWithEnv,
     withRootOption,
 
     -- * Pure parts
@@ -405,8 +406,12 @@ loadConfig = loadConfigWithProfile Nothing
 -- | Read the config file and the environment, with an optional profile name
 -- from @--embed-profile@.
 loadConfigWithProfile :: Maybe Text -> IO (Either ConfigError Config)
-loadConfigWithProfile profile = do
-  env <- getEnvironment
+loadConfigWithProfile profile = getEnvironment >>= loadConfigWithEnv profile
+
+-- | Read the config file using an explicit environment list rather than the
+-- process environment.
+loadConfigWithEnv :: Maybe Text -> [(String, String)] -> IO (Either ConfigError Config)
+loadConfigWithEnv profile env = do
   found <- findFiles env
   pure $ do
     f <- found

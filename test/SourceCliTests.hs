@@ -3,14 +3,14 @@
 module SourceCliTests (sourceCliTests) where
 
 import Akyuu.CLI (Cli (cliCommand), Command (SourceAdd, SourceHook, SourceShow, SourceVerify), Output (outBytes, outOk), SourceArgs (SourceArgs), parseCli, runCommand)
+import Akyuu.Config (loadConfigWithEnv)
 import Akyuu.Error (AkyuuError (BadInput))
 import Akyuu.Graph (Edge (Edge), EdgeType (DerivedFrom))
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memAgent, memBody, memKind))
-import Akyuu.Ops (Env, IdSpec (Full), NewMemory (NewMemory), addMemory, getMemory)
+import Akyuu.Ops (Env (envConfig), IdSpec (Full), NewMemory (NewMemory), addMemory, getMemory)
 import Akyuu.Source (Pointer (pointerAt, pointerSession), parsePointer)
-import Control.Exception (bracket)
 import Data.ByteString qualified as B
 import Data.Either (isLeft)
 import Data.Set qualified as Set
@@ -22,10 +22,9 @@ import OpsTests (withOpsEnv)
 import Options.Applicative (ParserResult (Failure, Success))
 import Support (nid, right)
 import System.Directory (createDirectoryIfMissing, findExecutable)
-import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
-import Test.Tasty (DependencyType (AllFinish), TestTree, dependentTestGroup, testGroup)
+import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
 sourceCliTests :: TestTree
@@ -86,22 +85,19 @@ parseCases =
       testCase "source needs a subcommand" $ rejected ["source"]
     ]
 
--- | Run an action with a config file that has one source root. The setting
--- that the test run started with is put back.
-withRoot :: FilePath -> IO a -> IO a
-withRoot root act = withSystemTempDirectory "src-cfg" $ \d -> do
+-- | Run an action with a store whose config has one source root.
+withRootEnv :: FilePath -> (FilePath -> Env -> IO a) -> IO a
+withRootEnv root act = withSystemTempDirectory "src-cfg" $ \d -> do
   let cfg = d </> "config.toml"
   B.writeFile cfg ("[source]\nroots = [{ format = \"claude-code\", path = \"" <> encode root <> "\" }]\n")
-  withConfig cfg act
+  withConfigEnv cfg act
   where
     encode = B.pack . map (fromIntegral . fromEnum)
 
-withConfig :: FilePath -> IO a -> IO a
-withConfig cfg act =
-  bracket
-    (lookupEnv "AKYUU_CONFIG" <* setEnv "AKYUU_CONFIG" cfg)
-    (maybe (unsetEnv "AKYUU_CONFIG") (setEnv "AKYUU_CONFIG"))
-    (const act)
+withConfigEnv :: FilePath -> (FilePath -> Env -> IO a) -> IO a
+withConfigEnv cfgPath act = do
+  cfg <- right =<< loadConfigWithEnv Nothing [("AKYUU_CONFIG", cfgPath)]
+  withOpsEnv (\dir env -> act dir env {envConfig = cfg})
 
 -- | A small transcript: two records, a second apart.
 transcript :: B.ByteString
@@ -131,14 +127,10 @@ addPointer env args = do
     [i] -> either (assertFailure . show) pure (Id.parse i)
     other -> assertFailure ("expected one line with an id, got " <> show other)
 
--- | These cases set AKYUU_CONFIG, which is one variable for the whole
--- process, so they run one after another. In parallel one case would read the
--- config of another.
 runCases :: TestTree
 runCases =
-  dependentTestGroup
+  testGroup
     "run"
-    AllFinish
     [ testCase "source add makes a memory of kind source with the pointer as its body" $
         withOpsEnv $ \_ env -> do
           m <- right =<< getMemory env =<< addPointer env (pointerArgs "s1")
@@ -173,7 +165,7 @@ runCases =
         withSystemTempDirectory "src-root" $ \root -> do
           createDirectoryIfMissing True (root </> "p")
           B.writeFile (root </> "p" </> "s1.jsonl") transcript
-          withRoot root $ withOpsEnv $ \_ env -> do
+          withRootEnv root $ \_ env -> do
             pid <- addPointer env (pointerArgs "s1")
             o <- right =<< runCommand env (SourceShow pid 6 2)
             outOk o @?= True
@@ -184,20 +176,20 @@ runCases =
       testCase "source show of a note that derives from a pointer follows the link" $
         withSystemTempDirectory "src-root" $ \root -> do
           B.writeFile (root </> "s1.jsonl") transcript
-          withRoot root $ withOpsEnv $ \_ env -> do
+          withRootEnv root $ \_ env -> do
             pid <- addPointer env (pointerArgs "s1")
             note <- right =<< addMemory env (NewMemory "note" "claude" (Set.singleton (Edge DerivedFrom pid)) "we chose zstd" Set.empty)
             o <- right =<< runCommand env (SourceShow note 6 2)
             assertBool "answer" ("it compresses these files well" `T.isInfixOf` text o),
       testCase "source show of a memory with no pointer is an error" $
         withSystemTempDirectory "src-root" $ \root ->
-          withRoot root $ withOpsEnv $ \_ env -> do
+          withRootEnv root $ \_ env -> do
             plain <- right =<< addMemory env (NewMemory "fact" "claude" Set.empty "no source" Set.empty)
             r <- runCommand env (SourceShow plain 6 2)
             assertBool "an error" (isLeft r),
       testCase "source show of a session that is not here says not available, and does not succeed" $
         withSystemTempDirectory "src-root" $ \root ->
-          withRoot root $ withOpsEnv $ \_ env -> do
+          withRootEnv root $ \_ env -> do
             pid <- addPointer env (pointerArgs "gone")
             o <- right =<< runCommand env (SourceShow pid 6 2)
             outOk o @?= False
@@ -206,7 +198,7 @@ runCases =
         withSystemTempDirectory "src-cfg" $ \d -> do
           let cfg = d </> "config.toml"
           B.writeFile cfg "agent = \"x\"\n"
-          withConfig cfg $ withOpsEnv $ \_ env -> do
+          withConfigEnv cfg $ \_ env -> do
             pid <- addPointer env (pointerArgs "s1")
             o <- right =<< runCommand env (SourceShow pid 6 2)
             outOk o @?= False
@@ -214,7 +206,7 @@ runCases =
       testCase "source verify says where the session is" $
         withSystemTempDirectory "src-root" $ \root -> do
           B.writeFile (root </> "s1.jsonl") transcript
-          withRoot root $ withOpsEnv $ \_ env -> do
+          withRootEnv root $ \_ env -> do
             pid <- addPointer env (pointerArgs "s1")
             o <- right =<< runCommand env (SourceVerify pid)
             assertBool ("verify said: " <> T.unpack (text o)) (outOk o)
@@ -228,7 +220,7 @@ runCases =
             Right _ -> assertFailure "expected an error",
       testCase "source add --hash for a session that is not here is an error that says so" $
         withSystemTempDirectory "src-root" $ \root ->
-          withRoot root $ withOpsEnv $ \_ env -> do
+          withRootEnv root $ \_ env -> do
             r <- runCommand env (SourceAdd (SourceArgs "claude-code" "gone" (Just t0) (Just "u1") (Just "u2") Nothing Nothing True))
             case r of
               Left (BadInput msg) -> assertBool "not available" ("not available" `T.isInfixOf` msg)
@@ -240,7 +232,7 @@ runCases =
           Nothing -> putStrLn "skipped: engi is not on the PATH"
           Just _ -> withSystemTempDirectory "src-root" $ \root -> do
             B.writeFile (root </> "s1.jsonl") transcript
-            withRoot root $ withOpsEnv $ \_ env -> do
+            withRootEnv root $ \_ env -> do
               pid <- addPointer env (SourceArgs "claude-code" "s1" (Just t0) (Just "u1") (Just "u2") Nothing Nothing True)
               m <- right =<< getMemory env pid
               assertBool "the body has a hash" ("sha256: " `T.isInfixOf` memBody m)
@@ -254,7 +246,7 @@ runCases =
               assertBool "says changed" ("CHANGED" `T.isInfixOf` text changed),
       testCase "source verify of a session that is not here does not succeed" $
         withSystemTempDirectory "src-root" $ \root ->
-          withRoot root $ withOpsEnv $ \_ env -> do
+          withRootEnv root $ \_ env -> do
             pid <- addPointer env (pointerArgs "gone")
             o <- right =<< runCommand env (SourceVerify pid)
             outOk o @?= False

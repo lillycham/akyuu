@@ -2,7 +2,7 @@
 
 module EmbedTests (embedTests) where
 
-import Akyuu.Config (Config (cfgEmbed), EmbedSettings (esCommand, esCommandEnv, esKey, esQueryPrefix), loadConfig)
+import Akyuu.Config (Config (cfgEmbed), EmbedSettings (esCommand, esCommandEnv, esKey, esQueryPrefix), loadConfigWithEnv)
 import Akyuu.Embed (Embedder (Embedder, embArgs, embDocumentPrefix, embMaxChars, embQueryPrefix, embTimeout), Role (Document, QueryText), chunkText, closeVectors, cosine, decodeVector, encodeVector, fingerprint, fuse, loadVectors, openVectors, parseVector, pruneVectors, putVectors, putVectorsWithFingerprint, rankBySimilarity, recordFingerprint, runEmbedder, storedFingerprint)
 import Akyuu.Embed qualified
 import Akyuu.EmbedQueue (offer, settleSmall, withEmbedQueue, withEmbedQueueOptions)
@@ -27,12 +27,12 @@ import Database.SQLite.Simple (execute_, withConnection)
 import OpsTests (note, withOpsEnv)
 import Support (nid, right, withTempDir)
 import System.Directory (doesFileExist)
-import System.Environment (getEnvironment, setEnv, unsetEnv)
+import System.Environment (getEnvironment)
 import System.FilePath ((</>))
 import System.IO (hClose)
 import System.Posix.IO (closeFd, createPipe, fdToHandle)
 import System.Timeout (timeout)
-import Test.Tasty (DependencyType (AllFinish), TestTree, dependentTestGroup, testGroup)
+import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
 embedTests :: TestTree
@@ -467,50 +467,52 @@ queueCases =
 teaCommand :: String
 teaCommand = "if [ \"$AKYUU_EMBED_ROLE\" = query ]; then echo '[1,0]'; elif grep -q tea; then echo '[1,0]'; else echo '[0,1]'; fi"
 
-withFakeModel :: IO a -> IO a
-withFakeModel = bracket_ set unset
-  where
-    set = setEnv "AKYUU_EMBED_COMMAND" teaCommand >> setEnv "AKYUU_EMBED_MODEL" "fake-tea"
-    unset = unsetEnv "AKYUU_EMBED_COMMAND" >> unsetEnv "AKYUU_EMBED_MODEL"
+fakeModelConfig :: IO Config
+fakeModelConfig = configWithEnv [("AKYUU_EMBED_COMMAND", teaCommand), ("AKYUU_EMBED_MODEL", "fake-tea")]
+
+configWithEnv :: [(String, String)] -> IO Config
+configWithEnv extra = do
+  base <- getEnvironment
+  let keys = map fst extra
+      env' = extra <> filter ((`notElem` keys) . fst) base
+  either (assertFailure . show) pure =<< loadConfigWithEnv Nothing env'
 
 searchCases :: TestTree
 searchCases =
-  -- These tests set an environment variable, so they run one after another.
-  dependentTestGroup
+  testGroup
     "search by meaning"
-    AllFinish
     [ testCase "a memory with no word of the query is found by its meaning" $
-        withFakeModel $
-          withOpsEnv $ \_ env -> do
-            a <- right =<< addMemory env (note "Lilly drinks tea every morning" [])
-            _ <- right =<< addMemory env (note "The compiler is GHC" [])
-            -- The vector of a new memory was made when it was added.
-            r <- right =<< searchMemoriesMode env TextOnly defaultSearchOptions "beverage"
-            map matchId (matches r) @?= []
-            m <- right =<< searchMemoriesMode env MeaningOnly defaultSearchOptions "beverage"
-            take 1 (map matchId (matches m)) @?= [a],
+        withOpsEnv $ \_ env0 -> do
+          cfg <- fakeModelConfig
+          let env = env0 {envConfig = cfg}
+          a <- right =<< addMemory env (note "Lilly drinks tea every morning" [])
+          _ <- right =<< addMemory env (note "The compiler is GHC" [])
+          -- The vector of a new memory was made when it was added.
+          r <- right =<< searchMemoriesMode env TextOnly defaultSearchOptions "beverage"
+          map matchId (matches r) @?= []
+          m <- right =<< searchMemoriesMode env MeaningOnly defaultSearchOptions "beverage"
+          take 1 (map matchId (matches m)) @?= [a],
       testCase "queued MCP writes return before a slow embedder finishes and settle before semantic search" $
-        withFakeModel $
-          withOpsEnv $ \dir env -> do
-            e <- (\x -> x {embTimeout = 5}) <$> fake "if [ \"$AKYUU_EMBED_ROLE\" = query ]; then echo '[1,0]'; else sleep 0.35; if grep -q tea; then echo '[1,0]'; else echo '[0,1]'; fi; fi"
-            withEmbedQueue (dir </> "embeddings.sqlite") e {Akyuu.Embed.embModel = "fake-tea"} $ \q -> do
-              let envQ = env {envEmbedding = Queued q}
-              t0 <- getCurrentTime
-              a <- right =<< addMemory envQ (note "Lilly drinks tea every morning" [])
-              t1 <- getCurrentTime
-              assertBool "write returned before 350ms embedder finished" (diffUTCTime t1 t0 < 0.25)
-              m <- right =<< searchMemoriesMode envQ MeaningOnly defaultSearchOptions "beverage"
-              take 1 (map matchId (matches m)) @?= [a],
+        withOpsEnv $ \dir env -> do
+          cfg <- fakeModelConfig
+          e <- (\x -> x {embTimeout = 5}) <$> fake "if [ \"$AKYUU_EMBED_ROLE\" = query ]; then echo '[1,0]'; else sleep 0.35; if grep -q tea; then echo '[1,0]'; else echo '[0,1]'; fi; fi"
+          withEmbedQueue (dir </> "embeddings.sqlite") e {Akyuu.Embed.embModel = "fake-tea"} $ \q -> do
+            let envQ = env {envConfig = cfg, envEmbedding = Queued q}
+            t0 <- getCurrentTime
+            a <- right =<< addMemory envQ (note "Lilly drinks tea every morning" [])
+            t1 <- getCurrentTime
+            assertBool "write returned before 350ms embedder finished" (diffUTCTime t1 t0 < 0.25)
+            m <- right =<< searchMemoriesMode envQ MeaningOnly defaultSearchOptions "beverage"
+            take 1 (map matchId (matches m)) @?= [a],
       testCase "embed fills what is missing, and does it once" $
         withOpsEnv $ \_ env -> do
           _ <- right =<< addMemory env (note "one tea" [])
           _ <- right =<< addMemory env (note "two" [])
-          rep <- withFakeModel $ do
-            e <- maybe (assertFailure "no embedder") pure =<< embedderNow
-            first <- right =<< embedMissing env e
-            second <- right =<< embedMissing env e
-            pure (embedded first, embedded second)
-          rep @?= (2, 0),
+          cfg <- fakeModelConfig
+          e <- maybe (assertFailure "no embedder") pure (Akyuu.Embed.embedderFromConfig cfg)
+          first <- right =<< embedMissing env e
+          second <- right =<< embedMissing env e
+          (embedded first, embedded second) @?= (2, 0),
       testCase "an outer deadline cancels explicit embedding through its vector-store action" $
         withOpsEnv $ \dir env -> do
           _ <- right =<< addMemory env (note "one memory" [])
@@ -525,18 +527,15 @@ searchCases =
         withOpsEnv $ \dir _ -> do
           let file = dir </> "embed.env"
           writeFile file "# a comment\nexport AKYUU_EMBED_COMMAND=cat\r\nAKYUU_EMBED_QUERY_PREFIX=search_query: \nAKYUU_EMBED_MODEL=from-file\nAKYUU_EMBED_URL=\"http://x\"\n"
-          setEnv "AKYUU_CONFIG" file
-          setEnv "AKYUU_EMBED_MODEL" "from-env"
-          rc <- loadConfig
-          setEnv "AKYUU_CONFIG" "/nonexistent/akyuu-embed.env"
-          unsetEnv "AKYUU_EMBED_MODEL"
-          es <- either (assertFailure . show) (maybe (assertFailure "no profile") pure . cfgEmbed) rc
+          cfg <- configWithEnv [("AKYUU_CONFIG", file), ("AKYUU_EMBED_MODEL", "from-env")]
+          es <- maybe (assertFailure "no profile") pure (cfgEmbed cfg)
           (esCommand es, esKey es, esQueryPrefix es) @?= ("cat", "from-env", "search_query: ")
           lookup "AKYUU_EMBED_URL" (esCommandEnv es) @?= Just "http://x",
       testCase "embed warns when the vectors of a key came from another embedder" $
         withOpsEnv $ \_ env -> do
           _ <- right =<< addMemory env (note "one tea" [])
-          e <- withFakeModel (maybe (assertFailure "no embedder") pure =<< embedderNow)
+          cfg <- fakeModelConfig
+          e <- maybe (assertFailure "no embedder") pure (Akyuu.Embed.embedderFromConfig cfg)
           first <- right =<< embedMissing env e
           again <- right =<< embedMissing env e {embQueryPrefix = "search_query: "}
           (embedChanged first, embedChanged again) @?= (False, True),
@@ -544,7 +543,7 @@ searchCases =
         withOpsEnv $ \_ env -> do
           let topic n body = right =<< addUnderRef env (either (error . show) id (mkName n)) (note body [])
           mapM_ (uncurry topic) [("notes/a", "tea at breakfast"), ("notes/b", "tea in the evening"), ("notes/c", "the compiler is GHC"), ("notes/d", "the linker is lld")]
-          cfg <- withFakeModel (either (assertFailure . show) pure =<< loadConfig)
+          cfg <- fakeModelConfig
           e <- maybe (assertFailure "no embedder") pure (Akyuu.Embed.embedderFromConfig cfg)
           _ <- right =<< embedMissing env e
           let env' = env {envConfig = cfg}
@@ -554,12 +553,8 @@ searchCases =
       testCase "a command that fails leaves a text search, with a note" $
         withOpsEnv $ \_ env -> do
           _ <- right =<< addMemory env (note "plain text about tea" [])
-          setEnv "AKYUU_EMBED_COMMAND" "exit 1"
-          cfg <- either (assertFailure . show) pure =<< loadConfig
-          unsetEnv "AKYUU_EMBED_COMMAND"
+          cfg <- configWithEnv [("AKYUU_EMBED_COMMAND", "exit 1")]
           r <- right =<< searchMemoriesMode env {envConfig = cfg} MeaningOnly defaultSearchOptions "tea"
           length (matches r) @?= 1
           assertBool "has a note" (not (null (corrections r)))
     ]
-  where
-    embedderNow = Akyuu.Embed.loadEmbedder

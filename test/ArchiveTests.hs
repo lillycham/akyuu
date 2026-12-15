@@ -21,7 +21,7 @@ import Akyuu.Sync.Topics qualified as Topics
 import Akyuu.Sync.Types (Action (ClearPin, ClearReview, RegisterReplica, SetPin, SetReview, SetTopic), EventId, Nonce (Nonce), ReplicaId (ReplicaId), Resource (PinResource, RegistryResource, ReviewResource), ReviewValue (ReviewValue), mkIdentifier)
 import Control.Concurrent (forkFinally, forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (finally, throwIO)
-import Control.Monad (foldM, forM_, void, when)
+import Control.Monad (forM_, void, when)
 import Data.ByteString qualified as BS
 import Data.IORef (atomicModifyIORef', newIORef)
 import Data.List (sortOn)
@@ -45,16 +45,19 @@ import TopicsTests (forkTopic, newTopic, onlyHead, topicName, withLocal)
 withRepository :: (FilePath -> LocalReplica -> Repository -> IO a) -> IO a
 withRepository action = withLocal $ \root local -> openRepository root >>= right >>= action root local
 
+versionsPair :: LocalReplica -> IO (TopicHead, TopicHead)
+versionsPair local = do
+  first <- createTopic local topicName (newTopic "first fossil") >>= right
+  firstOld <- onlyHead first
+  second <- replaceTopic local topicName (viewVersion first) (newTopic "second fossil") >>= right
+  secondOld <- onlyHead second
+  _ <- replaceTopic local topicName (viewVersion second) (newTopic "current living") >>= right
+  pure (firstOld, secondOld)
+
 versions :: LocalReplica -> IO [TopicHead]
 versions local = do
-  first <- createTopic local topicName (newTopic "first fossil") >>= right
-  (entries, _) <- foldM step ([], first) ["second fossil", "current living"]
-  pure (reverse entries)
-  where
-    step (entries, previous) body = do
-      old <- onlyHead previous
-      next <- replaceTopic local topicName (viewVersion previous) (newTopic body) >>= right
-      pure (old : entries, next)
+  (firstOld, secondOld) <- versionsPair local
+  pure [firstOld, secondOld]
 
 -- Tests simulate the transport's verified-success boundary. No remote exists.
 publish :: Repository -> IO Snapshot
@@ -186,16 +189,17 @@ storageTests =
         _ <- acknowledgePublished repo new >>= right
         markers >>= (@?= Set.singleton (marker new)),
       testCase "acknowledgement requires a complete verified archive" $ withRepository $ \root local repo -> do
-        old <- versions local
+        (firstOld, _) <- versionsPair local
         captured <- loadSnapshot repo >>= right
         key <- archiveSnapshot repo captured >>= right
-        let digest = headMemoryId (head old)
+        let digest = headMemoryId firstOld
         removeFile (archivePath root digest)
         acknowledgePublished repo key >>= assertLeft
         loadSnapshot repo >>= (@?= Right captured),
       testCase "corrupt archive bytes block acknowledgement and collection" $ withRepository $ \root local repo -> do
-        old <- versions local
-        let target = archivePath root (headMemoryId (head old))
+        (firstOld, secondOld) <- versionsPair local
+        let old = [firstOld, secondOld]
+            target = archivePath root (headMemoryId firstOld)
         unpublished <- loadSnapshot repo >>= right
         _ <- archiveSnapshot repo unpublished >>= right
         BS.writeFile target "corrupt"
@@ -208,9 +212,9 @@ storageTests =
         loadSnapshot repo >>= (@?= Right before)
         forM_ old (\entry -> doesFileExist (objectPath root (headMemoryId entry)) >>= (@?= True)),
       testCase "an existing corrupt local copy never hides behind archive fallback" $ withRepository $ \root local repo -> do
-        old <- versions local
+        (firstOld, _) <- versionsPair local
         snapshot <- publish repo
-        let digest = headMemoryId (head old)
+        let digest = headMemoryId firstOld
         BS.writeFile (objectPath root digest) "corrupt"
         readMemory snapshot digest >>= assertLeft,
       testCase "archive preparations cannot make an unaccepted memory readable" $ withRepository $ \root local repo -> do
@@ -263,18 +267,18 @@ retentionTests =
         plan <- planCollection repo 1 >>= right
         collectionCandidates plan @?= Set.empty,
       testCase "retaining edges protect dependencies while supersession permits eviction" $ withRepository $ \_ local repo -> do
-        old <- versions local
+        (firstOld, secondOld) <- versionsPair local
         other <- right (mkName "me/evidence")
-        let dependency = headMemoryId (head old)
+        let dependency = headMemoryId firstOld
         _ <- createTopic local other ((newTopic "retains evidence") {newEdges = Set.singleton (Edge About dependency)}) >>= right
         _ <- publish repo
         plan <- planCollection repo 1 >>= right
         assertBool "retaining edge ignored" (dependency `Set.member` collectionRetained plan)
-        collectionCandidates plan @?= Set.singleton (headMemoryId (old !! 1)),
+        collectionCandidates plan @?= Set.singleton (headMemoryId secondOld),
       testCase "GC preserves review records without pinning their published endpoints" $ withRepository $ \_ local repo -> do
-        old <- versions local
+        (firstOld, secondOld) <- versionsPair local
         before <- loadSnapshot repo >>= right
-        let a = headMemoryId (head old); b = headMemoryId (old !! 1); resource = ReviewResource a b
+        let a = headMemoryId firstOld; b = headMemoryId secondOld; resource = ReviewResource a b
         _ <- writeResource local (State.version (snapshotState before) resource) (SetReview a b (ReviewValue "test" "distinct")) >>= right
         ready <- publish repo
         let reviewed = State.interpret (snapshotState ready) resource
@@ -290,9 +294,9 @@ resourceTests =
   testGroup
     "observed pin and review changes"
     [ testCase "a late concurrent pin survives a clear and protects its payload" $ withRepository $ \_ local repo -> do
-        old <- versions local
+        (firstOld, _) <- versionsPair local
         before <- loadSnapshot repo >>= right
-        let digest = headMemoryId (head old); resource = PinResource digest
+        let digest = headMemoryId firstOld; resource = PinResource digest
         pinned <- changeResource local (State.version (snapshotState before) resource) (SetPin digest) >>= right
         let parents = Map.keysSet (State.resourceHeads (snapshotState pinned) resource)
         _ <- changeResource local (State.version (snapshotState pinned) resource) (ClearPin digest) >>= right
@@ -302,9 +306,9 @@ resourceTests =
         plan <- planCollection repo 1 >>= right
         assertBool "concurrent pin lost its root" (digest `Set.member` collectionRetained plan),
       testCase "concurrent review reasons coexist and observed clear consumes both" $ withRepository $ \_ local repo -> do
-        old <- versions local
+        (firstOld, secondOld) <- versionsPair local
         before <- loadSnapshot repo >>= right
-        let a = headMemoryId (head old); b = headMemoryId (old !! 1); resource = ReviewResource a b
+        let a = headMemoryId firstOld; b = headMemoryId secondOld; resource = ReviewResource a b
         first <- changeResource local (State.version (snapshotState before) resource) (SetReview a b (ReviewValue "first" "initial")) >>= right
         let parents = Map.keysSet (State.resourceHeads (snapshotState first) resource)
         _ <- changeResource local (State.version (snapshotState first) resource) (SetReview a b (ReviewValue "local" "local reason")) >>= right
@@ -315,9 +319,9 @@ resourceTests =
         cleared <- changeResource local (State.version (snapshotState merged) resource) (ClearReview a b) >>= right
         State.interpret (snapshotState cleared) resource @?= State.ReviewState Map.empty,
       testCase "a late unseen review survives an observed clear" $ withRepository $ \_ local repo -> do
-        old <- versions local
+        (firstOld, secondOld) <- versionsPair local
         before <- loadSnapshot repo >>= right
-        let a = headMemoryId (head old); b = headMemoryId (old !! 1); resource = ReviewResource a b
+        let a = headMemoryId firstOld; b = headMemoryId secondOld; resource = ReviewResource a b
         first <- changeResource local (State.version (snapshotState before) resource) (SetReview a b (ReviewValue "first" "initial")) >>= right
         let parents = Map.keysSet (State.resourceHeads (snapshotState first) resource)
         _ <- changeResource local (State.version (snapshotState first) resource) (ClearReview a b) >>= right
@@ -363,11 +367,11 @@ removalTests =
         hits @?= []
         checkpointObjects (snapshotCheckpoint after) @?= checkpointObjects (snapshotCheckpoint captured),
       testCase "a new live reference restores a locally evicted payload" $ withRepository $ \root local repo -> do
-        old <- versions local
+        (firstOld, _) <- versionsPair local
         ready <- publish repo
         _ <- collect repo (snapshotId ready) 1 >>= right
         before <- loadSnapshot repo >>= right
-        let digest = headMemoryId (head old)
+        let digest = headMemoryId firstOld
         _ <- changeResource local (State.version (snapshotState before) (PinResource digest)) (SetPin digest) >>= right
         after <- loadSnapshot repo >>= right
         assertBool "live pin did not restore residency" (digest `Set.member` activeObjects (snapshotCheckpoint after))
@@ -382,15 +386,15 @@ removalTests =
         after <- loadSnapshot repo >>= right
         evictedObjects (snapshotCheckpoint after) @?= Set.empty,
       testCase "a branch from an old ancestor restores copies that a deep collection retains" $ withRepository $ \root local repo -> do
-        old <- versions local
+        (firstOld, secondOld) <- versionsPair local
         ready <- publish repo
         _ <- collect repo (snapshotId ready) 2 >>= right
-        let fossil = headMemoryId (head old)
+        let fossil = headMemoryId firstOld
         evicted <- loadSnapshot repo >>= right
         evictedObjects (snapshotCheckpoint evicted) @?= Set.singleton fossil
         -- A peer replaces the first version, concurrent with the later ones.
         -- The first version is now one generation below a head, not two.
-        _ <- importConcurrent repo (Set.singleton (headEvent (head old))) (SetTopic topicName (headMemoryId (old !! 1)))
+        _ <- importConcurrent repo (Set.singleton (headEvent firstOld)) (SetTopic topicName (headMemoryId secondOld))
         after <- loadSnapshot repo >>= right
         assertBool "a retained ancestor stayed evicted" (fossil `Set.member` activeObjects (snapshotCheckpoint after))
         doesFileExist (objectPath root fossil) >>= (@?= True)
@@ -405,11 +409,11 @@ removalTests =
         after <- loadSnapshot repo >>= right
         evictedObjects (snapshotCheckpoint after) @?= Set.fromList (map headMemoryId old),
       testCase "a pending intermediate pin protects an already accepted payload" $ withRepository $ \_ local repo -> do
-        old <- versions local
+        (firstOld, _) <- versionsPair local
         published <- publish repo
         _ <- collect repo (snapshotId published) 1 >>= right
         before <- loadSnapshot repo >>= right
-        let digest = headMemoryId (head old); resource = PinResource digest
+        let digest = headMemoryId firstOld; resource = PinResource digest
         pinned <- changeResource local (State.version (snapshotState before) resource) (SetPin digest) >>= right
         cleared <- changeResource local (State.version (snapshotState pinned) resource) (ClearPin digest) >>= right
         pendingObjects (snapshotCheckpoint cleared) @?= Set.empty
