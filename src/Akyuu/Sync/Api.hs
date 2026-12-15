@@ -16,7 +16,7 @@ import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memBody))
 import Akyuu.NewMemory (NewMemory)
 import Akyuu.Refs (Name)
-import Akyuu.Sync.Context (ContextOptions (extraRefs, logOptions, wantedPlace, wantedTier))
+import Akyuu.Sync.Context (ContextOptions (extraRefs, logOptions, wantedCwd, wantedTier))
 import Akyuu.Sync.Context qualified as Context
 import Akyuu.Sync.Logs (LogPageOptions)
 import Akyuu.Sync.Logs qualified as Logs
@@ -26,7 +26,6 @@ import Akyuu.Sync.State (Version)
 import Akyuu.Sync.Topics (LocalReplica, TopicError (InvalidInput), TopicView)
 import Akyuu.Sync.Topics qualified as Topics
 import Akyuu.Sync.Types (Action, Resource)
-import Akyuu.Tier (Place (Place))
 import Control.Monad.Trans.Except (ExceptT (ExceptT), except, runExceptT)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.Bifunctor (first)
@@ -91,7 +90,7 @@ run settings local call = runExceptT $ case call of
     let wanted =
           options
             { wantedTier = fromMaybe (wantedTier options) tier,
-              wantedPlace = withDirectory cwd (wantedPlace options),
+              wantedCwd = maybe (wantedCwd options) Just cwd,
               extraRefs = refs,
               logOptions = pages
             }
@@ -127,10 +126,3 @@ run settings local call = runExceptT $ case call of
     context report@(Topics.TopicContext _ views) = (Topics.contextJSON report, T.concat (map Topics.renderView views))
     -- A value with no text of its own: its text is the JSON.
     payload value = pure (value, decodeUtf8 (BL.toStrict (encode value)))
-
--- | The place of a session in this directory, with the home directory of the
--- settings. No directory keeps the place of the settings.
-withDirectory :: Maybe Text -> Maybe Place -> Maybe Place
-withDirectory Nothing place = place
-withDirectory (Just directory) (Just (Place home _)) = Just (Place home directory)
-withDirectory (Just directory) Nothing = Just (Place "" directory)

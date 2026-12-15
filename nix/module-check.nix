@@ -38,6 +38,7 @@ let
     backup.enable = true;
     versioning = { enable = true; push = true; };
     serve.enable = true;
+    mcp.enable = true;
     embed = { enable = true; local.enable = true; model = "m"; };
   };
   # A profile of its own, with no embed.enable.
@@ -61,6 +62,8 @@ in
     persistent = (timer "akyuu-gc").Persistent;
   };
   serveRestarts = lib.optionalAttrs (c.systemd.user.services != { }) c.systemd.user.services.akyuu-serve.Service.Restart;
+  mcpRestarts = lib.optionalAttrs (c.systemd.user.services != { }) c.systemd.user.services.akyuu-mcp.Service.Restart;
+  mcpIsBackground = lib.optionalAttrs (c.launchd.agents != { }) (c.launchd.agents.akyuu-mcp.config ? ProcessType);
   # A timer and its service must have the same name, so that systemd pairs them.
   oneshot = lib.optionalAttrs (c.systemd.user.services != { }) c.systemd.user.services.akyuu-gc.Service.Type;
   hasConfigFile = c.xdg.configFile ? "akyuu/config.toml";

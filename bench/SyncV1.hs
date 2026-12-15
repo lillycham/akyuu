@@ -134,7 +134,7 @@ measure root samples wanted = do
   unless (maybe True (`elem` ["snapshot", "context", "search", "topic_replace", "archive", "commit_uncontended"]) wanted) (ioError (userError "Unknown benchmark operation."))
   local <- Topics.openLocal root >>= checked
   repo <- Repo.openRepository root >>= checked
-  let options = Context.ContextOptions (name "policy/memory") (name "policy/tiers") "always" Nothing [] Logs.defaultPageOptions
+  let options = Context.ContextOptions (name "policy/memory") (name "policy/tiers") "always" "" Nothing [] Logs.defaultPageOptions
       summary label values@(first : _) =
         let ordered = sort values
          in object ["operation" .= (label :: Text), "samples_ms" .= values, "first_ms" .= first, "median_ms" .= (ordered !! (length ordered `div` 2)), "max_ms" .= maximum values]

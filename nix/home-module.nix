@@ -85,6 +85,19 @@ let
       exec = [ "${cfg.package}/bin/akyuu" "--root" cfg.root "serve" "--port" (toString cfg.serve.port) ];
       at = null;
     };
+    mcp = {
+      enable = cfg.mcp.enable;
+      description = "akyuu MCP server (Streamable HTTP, 127.0.0.1)";
+      exec = [
+        "${cfg.package}/bin/akyuu"
+        "--root" cfg.root
+        "mcp"
+        "--http"
+        "--port" (toString cfg.mcp.port)
+        "--tool-set" cfg.mcp.toolSet
+      ];
+      at = null;
+    };
   };
 
   # A length of time as `akyuu gc` reads it: a whole number and a unit.
@@ -354,6 +367,16 @@ in
       enable = mkEnableOption "the read-only web UI, as a user service on 127.0.0.1";
       port = mkOption { type = types.port; default = 7420; description = "The port of the web UI."; };
     };
+
+    mcp = {
+      enable = mkEnableOption "the Streamable HTTP MCP server, as a user service on 127.0.0.1";
+      port = mkOption { type = types.port; default = 7421; description = "The port of the MCP HTTP server."; };
+      toolSet = mkOption {
+        type = types.enum [ "ordinary" "maintenance" "topic" "replicated" ];
+        default = "ordinary";
+        description = "The default tool set at /mcp (standard stores also expose /mcp/ordinary, /mcp/topic and /mcp/maintenance).";
+      };
+    };
   };
 
   config = mkIf cfg.enable (mkMerge [
@@ -384,11 +407,10 @@ in
           ProgramArguments = j.exec;
           StandardOutPath = "${logs}/akyuu-${name}.log";
           StandardErrorPath = "${logs}/akyuu-${name}.log";
-          ProcessType = "Background";
         }
         // (if j.at == null
           then { RunAtLoad = true; KeepAlive = true; }
-          else { StartCalendarInterval = calendar j.at.hour j.at.minute; LowPriorityIO = true; });
+          else { ProcessType = "Background"; StartCalendarInterval = calendar j.at.hour j.at.minute; LowPriorityIO = true; });
       }) jobs;
     })
 

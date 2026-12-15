@@ -523,9 +523,14 @@ be *\**, and *~* is the home directory).
 
 ## Agents and the web
 
-*mcp* [*--policy-ref* _name_] [*--tiers-ref* _name_] [*--tool-set* _set_]
+*mcp* [*--policy-ref* _name_] [*--tiers-ref* _name_] [*--tool-set* _set_] [*--http*] [*--port* _n_]
 	Serve the Model Context Protocol (JSON-RPC 2.0) on the standard input and
-	output until the input ends. The default tool set is *ordinary*: context,
+	output until the input ends, or over Streamable HTTP on 127.0.0.1 with
+	*--http* (default port 7421, or *--port* _n_; 0 picks a free port). Over
+	HTTP, /mcp serves the chosen tool set and standard stores also expose
+	/mcp/ordinary, /mcp/topic, and /mcp/maintenance on the same store;
+	callers should pass an absolute *cwd* to *context* and *note*. The default
+	tool set is *ordinary*: context,
 	search, get, log, unfold, note, add, amend, and supersede. Select
 	*--tool-set maintenance* for the full set, with raw object and ref tools.
 	Ordinary add requires a new ref. Ordinary add and supersede use the

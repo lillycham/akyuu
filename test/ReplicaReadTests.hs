@@ -13,7 +13,6 @@ import Akyuu.Sync.Search qualified as Search
 import Akyuu.Sync.Topics (TopicError (ConfigurationChanged, InvalidInput, LogChanged), TopicHead (headMemory, headMemoryId), TopicStatus (Conflicted, Resolved), TopicView (viewCheckpoint, viewHeads, viewName, viewStatus, viewVersion))
 import Akyuu.Sync.Topics qualified as Topics
 import Akyuu.Sync.Web qualified as Web
-import Akyuu.Tier (Place (Place))
 import Control.Monad (void)
 import Data.Aeson (Value (Array, Object, String))
 import Data.Aeson.Key qualified as Key
@@ -37,7 +36,7 @@ name :: Text -> Name
 name = either (error . show) id . mkName
 
 options :: Context.ContextOptions
-options = Context.ContextOptions (name "policy/memory") (name "policy/tiers") "always" Nothing [] Logs.defaultPageOptions
+options = Context.ContextOptions (name "policy/memory") (name "policy/tiers") "always" "" Nothing [] Logs.defaultPageOptions
 
 controls :: Topics.LocalReplica -> Text -> IO ()
 controls local manifest = do
@@ -119,7 +118,7 @@ contextTests =
       testCase "tier, place and extra refs retain order and deduplicate" $ withLocal $ \_ local -> do
         controls local "always: me/profile me/shared\nat ~/code: me/project me/shared\nbackground: me/other"
         mapM_ (\ref -> void (Topics.createTopic local (name ref) (newTopic ref) >>= right)) ["me/profile", "me/shared", "me/project", "me/extra"]
-        report <- Context.configuredContext local options {Context.wantedPlace = Just (Place "/home/test" "/home/test/code/app"), Context.extraRefs = [name "me/shared", name "me/extra"]} >>= right
+        report <- Context.configuredContext local options {Context.wantedHome = "/home/test", Context.wantedCwd = Just "/home/test/code/app", Context.extraRefs = [name "me/shared", name "me/extra"]} >>= right
         Context.contextReady report @?= True
         map viewName (Context.contextEntries report) @?= map name ["policy/memory", "policy/tiers", "me/profile", "me/shared", "me/project", "me/extra"]
         assertBool "mixed checkpoint context" (all ((== Context.contextCheckpoint report) . viewCheckpoint) (Context.contextEntries report)),

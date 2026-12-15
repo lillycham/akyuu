@@ -113,6 +113,7 @@ library
                    , Akyuu.Render
                    , Akyuu.Frontend
                    , Akyuu.MCP
+                   , Akyuu.MCP.Http
                    , Akyuu.Seed
                    , Akyuu.Source
                    , Akyuu.Web.Model
@@ -145,6 +146,7 @@ test-suite akyuu-test
                     , OpsTests
                     , CLITests
                     , MCPTests
+                    , MCPHttpTests
                     , QueryTests
                     , AmendTests
                     , CheckTests

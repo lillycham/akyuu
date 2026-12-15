@@ -2,7 +2,7 @@
 
 module ReplicaInterfaceTests (replicaInterfaceTests) where
 
-import Akyuu.CLI (BodySource (BodyText), Cli (cliCommand), Command (Mcp, Replica), MemoryArgs (MemoryArgs), Output (outBytes, outOk), ReplicaCommand (ReplicaRead, ReplicaReplace), parseCli, runReplicaCommand)
+import Akyuu.CLI (BodySource (BodyText), Cli (cliCommand), Command (Mcp, Replica), McpTransport (McpStdio), MemoryArgs (MemoryArgs), Output (outBytes, outOk), ReplicaCommand (ReplicaRead, ReplicaReplace), parseCli, runReplicaCommand)
 import Akyuu.MCP (CallError (BadArguments, UnknownTool), McpConfig (mcpAgent, mcpToolSet), ReplicaCall (TopicCreate), ToolCall, ToolSet (Ordinary, Replicated), defaultMcpConfig, handleMessage, parseToolCallFor, runReplicaTool, toolsFor)
 import Akyuu.Ops qualified as Ops
 import Akyuu.Sync.State (versionText)
@@ -42,7 +42,7 @@ replicaInterfaceTests =
           Success cli -> cliCommand cli @?= Replica True (ReplicaRead topicName)
           _ -> assertFailure "Replica read parse failed."
         case parseCli ["mcp", "--tool-set", "replicated"] of
-          Success cli -> cliCommand cli @?= Mcp Nothing Nothing Replicated
+          Success cli -> cliCommand cli @?= Mcp Nothing Nothing Replicated McpStdio
           _ -> assertFailure "Replicated MCP parse failed.",
       testCase "CLI returns conflicts as all heads, with no winner field" $ withLocal $ \root local -> do
         _ <- forkTopic False root local
