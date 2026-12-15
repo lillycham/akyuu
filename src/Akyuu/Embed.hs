@@ -93,7 +93,6 @@ import GHC.Float (castWord32ToFloat)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
 import System.IO (hClose, hSetBinaryMode)
-import System.Info (os)
 import System.Posix.Files (setFileMode)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess, signalProcessGroup)
 import System.Posix.Types (ProcessID)
@@ -316,9 +315,10 @@ runEmbedder e role t = do
       -- leave detached background children running (on success) or kill the
       -- process group (on failure), so its PID cannot be recycled before
       -- group cleanup signals are sent. Close inherited descriptors >= 3
-      -- inside the child (avoiding slow close_fds scanning on Darwin) so a
-      -- background worker cannot inherit store locks or temp handles into
-      -- the anchor or a persistent model server.
+      -- inside the child (avoiding slow close_fds scanning over high
+      -- RLIMIT_NOFILE on Darwin and Linux containers/CI) so a background
+      -- worker cannot inherit store locks or temp handles into the anchor
+      -- or a persistent model server.
       anchorScript =
         "if [ -d /dev/fd ]; then "
           <> "if (eval 'exec 10>&-') 2>/dev/null; then wide=1; else wide=; fi; "
@@ -332,12 +332,11 @@ runEmbedder e role t = do
             std_err = CreatePipe,
             env = Just (("AKYUU_EMBED_ROLE", role') : filter ((/= "AKYUU_EMBED_ROLE") . fst) (embEnv e)),
             -- Its own process group, so that a timeout stops the children too
-            -- (the curl of a script), not only the shell. On non-Darwin, let
-            -- process close inherited fds >= 3 (including >= 10 under dash);
-            -- on Darwin, close_fds scans the full descriptor limit slowly so
-            -- anchorScript closes /dev/fd/* in the child instead.
+            -- (the curl of a script), not only the shell. Keep close_fds False
+            -- because process scans up to RLIMIT_NOFILE (often 1M on Linux CI
+            -- and high on Darwin); anchorScript closes /dev/fd/* instead.
             create_group = True,
-            close_fds = os /= "darwin"
+            close_fds = False
           }
       input = encodeUtf8 (prefix <> T.take (embMaxChars e) t)
       parseExit bytes = case BC.readInt bytes of
