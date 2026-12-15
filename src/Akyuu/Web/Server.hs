@@ -31,6 +31,7 @@ module Akyuu.Web.Server
   ( defaultPort,
     serve,
     serveApplication,
+    loopbackPort,
     application,
     hostAllowed,
     toWebRequest,

@@ -10,6 +10,7 @@ module Akyuu.CLI
   ( -- * Commands
     Cli (..),
     Command (..),
+    McpTransport (..),
     ReplicaCommand (..),
     ReplicaResolution (..),
     ReplicaContextArgs (..),
@@ -51,6 +52,7 @@ import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Levels (LogView (Plain, Resolution, Todo), defaultKeep, defaultSize)
 import Akyuu.MCP qualified as MCP
+import Akyuu.MCP.Http qualified as McpHttp
 import Akyuu.Memory (renderMemory)
 import Akyuu.NewMemory (NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), checkField)
 import Akyuu.Ops (Embedding (Queued), Env (envConfig, envEmbedding, envStore), IdSpec, SearchMode (Fused, MeaningOnly, TextOnly), addMemory, addUnderRef, amendMemory, appendEpisode, compareMemories, dryRunGC, embedMissing, evalSearch, getMemory, initStore, listPinned, listRefValues, listReviewed, noteEpisode, parseDuration, parseIdSpec, pinMemory, policyRefOf, pruneEmbeddings, readLevels, readRef, reindexCache, resolveId, resolveRoot, reviewPair, runGC, setRefTo, sourcePointers, statusOf, summariseLog, supersedeMemory, tiersRefOf, unfoldMemory, unpinMemory, unreviewPair, verifyOk, verifyStore, withEnvConfig)
@@ -212,6 +214,14 @@ data ReplicaCommand i
   | ReplicaViz ReplicaContextArgs
   deriving (Eq, Show, Functor, Foldable, Traversable)
 
+-- | How @akyuu mcp@ serves the protocol.
+data McpTransport
+  = -- | JSON-RPC lines on stdin and stdout (default).
+    McpStdio
+  | -- | Streamable HTTP on @127.0.0.1@ at this port (0 means a free port).
+    McpHttp Int
+  deriving (Eq, Show)
+
 data Command i
   = -- | A replica command, and 'True' for @--json@: print structured JSON,
     -- also for an operation that fails. @serve@ and @viz@ have no @--json@.
@@ -281,9 +291,8 @@ data Command i
   | Verify
   | -- | Report what needs attention. See 'CheckArgs'.
     CheckStore CheckArgs
-  | -- | Serve MCP on stdin and stdout until stdin ends. The ref of the policy,
-    -- if one is given (@--policy-ref@).
-    Mcp (Maybe Name) (Maybe Name) MCP.ToolSet
+  | -- | Serve MCP on stdin/stdout or over Streamable HTTP.
+    Mcp (Maybe Name) (Maybe Name) MCP.ToolSet McpTransport
   | -- | Serve the web UI on 127.0.0.1 at this port, until the program is
     -- stopped. Port 0 is a free port.
     Serve Int
@@ -636,6 +645,11 @@ commandParser =
         <$> optional (option nameReader (long "policy-ref" <> metavar "NAME" <> help "The ref that holds the policy of this store. The default is $AKYUU_POLICY_REF, then policy/memory."))
         <*> optional (option nameReader (long "tiers-ref" <> metavar "NAME" <> help "The ref of the manifest of the tiers. The default is $AKYUU_TIERS_REF, then policy/tiers."))
         <*> option (eitherReader toolSetReader) (long "tool-set" <> metavar "ordinary|maintenance|topic|replicated" <> value MCP.Ordinary <> help "The default is ordinary. Topic exposes topic tools; replicated exposes experimental checkpoint tools.")
+        <*> mcpTransportP
+    mcpTransportP =
+      (\useHttp port -> if useHttp then McpHttp port else McpStdio)
+        <$> switch (long "http" <> help "Serve MCP over Streamable HTTP on 127.0.0.1 instead of stdio.")
+        <*> option portReader (long "port" <> short 'p' <> metavar "N" <> value McpHttp.defaultPort <> showDefault <> help "With --http, the port on 127.0.0.1. 0 means a free port.")
     toolSetReader "ordinary" = Right MCP.Ordinary
     toolSetReader "maintenance" = Right MCP.Maintenance
     toolSetReader "topic" = Right MCP.Topic
@@ -918,10 +932,10 @@ runCommand env c = runExceptT $ case c of
           | caJson a = BL.toStrict (encode (toJSON (map findingJSON fs))) <> "\n"
           | otherwise = encodeUtf8 (T.unlines (findingLines Id.render refs fs))
     pure (Output out (not (caStrict a && any ((== Problem) . findingSeverity) fs)) False)
-  Mcp givenPolicy givenTiers toolSet -> do
+  Mcp givenPolicy givenTiers toolSet transport -> do
     policy <- except (policyRefOf cfg givenPolicy)
     tiers <- except (tiersRefOf cfg givenTiers)
-    place <- liftIO (placeFor Nothing)
+    Place home dir <- liftIO (placeFor Nothing)
     -- Empty: the server takes the name of the client (MCP.clientAgent),
     -- unless the environment or the config file names an agent.
     let agent = configuredAgent cfg
@@ -932,12 +946,26 @@ runCommand env c = runExceptT $ case c of
         source
           | Config.sValue (Config.cfgSourceMcp cfg) = Just (Config.sValue (Config.cfgSourceRoots cfg))
           | otherwise = Nothing
-        mcpConfig = MCP.McpConfig (nameText policy) (nameText tiers) agent (Just place) toolSet related source (Just (Store.storeRoot (envStore env)))
-    liftIO $ withMcpTerm $ case Embed.embedderFromConfig cfg of
-      Nothing -> MCP.serve mcpConfig env
-      Just e ->
-        EmbedQueue.withEmbedQueue (Embed.vectorsPath (Store.storeRoot (envStore env))) e $ \q ->
-          MCP.serve mcpConfig env {envEmbedding = Queued q}
+        baseConfig = MCP.McpConfig (nameText policy) (nameText tiers) agent home (Just dir) toolSet related source (Just (Store.storeRoot (envStore env))) False
+    case transport of
+      McpStdio ->
+        liftIO $ withMcpTerm $ case Embed.embedderFromConfig cfg of
+          Nothing -> MCP.serve baseConfig env
+          Just e ->
+            EmbedQueue.withEmbedQueue (Embed.vectorsPath (Store.storeRoot (envStore env))) e $ \q ->
+              MCP.serve baseConfig env {envEmbedding = Queued q}
+      McpHttp port ->
+        let httpConfig = baseConfig {MCP.mcpCwd = Nothing, MCP.mcpHttp = True}
+         in liftIO $ case Embed.embedderFromConfig cfg of
+              Nothing -> McpHttp.serve httpConfig env port announceMcp
+              Just e ->
+                EmbedQueue.withEmbedQueueOptions
+                  McpHttp.defaultHttpEmbedCapacity
+                  EmbedQueue.defaultDrainTimeoutMicros
+                  EmbedQueue.defaultJoinTimeoutMicros
+                  (Embed.vectorsPath (Store.storeRoot (envStore env)))
+                  e
+                  $ \q -> McpHttp.serve httpConfig env {envEmbedding = Queued q} port announceMcp
     pure (Output BS.empty True False)
   Serve port -> do
     liftIO (Server.serve env port announce)
@@ -1086,8 +1114,8 @@ replicaSettings :: Config.Config -> ReplicaContextArgs -> ExceptT Topics.TopicEr
 replicaSettings cfg (ReplicaContextArgs policy tiers tier cwd extras pages) = do
   p <- except (first (Topics.InvalidInput . describe) (policyRefOf cfg policy))
   t <- except (first (Topics.InvalidInput . describe) (tiersRefOf cfg tiers))
-  place <- ExceptT (tryWith Topics.TopicIO (placeFor cwd))
-  pure (ReplicaContext.ContextOptions p t tier (Just place) extras pages)
+  Place home dir <- ExceptT (tryWith Topics.TopicIO (placeFor cwd))
+  pure (ReplicaContext.ContextOptions p t tier home (Just dir) extras pages)
 
 replicaWebAction :: Config.Config -> FilePath -> ReplicaContextArgs -> (Topics.LocalReplica -> ReplicaContext.ContextOptions -> ExceptT Topics.TopicError IO Output) -> IO (Either AkyuuError Output)
 replicaWebAction cfg root options action = do
@@ -1133,13 +1161,26 @@ runMain = do
             Replica json operation -> case traverse fullId operation of
               Left err -> pure (Left err)
               Right resolved -> runReplicaCommandWith cfg root json resolved
-            Mcp givenPolicy givenTiers MCP.Replicated -> runExceptT $ do
+            Mcp givenPolicy givenTiers MCP.Replicated transport -> runExceptT $ do
               policy <- except (policyRefOf cfg givenPolicy)
               tiers <- except (tiersRefOf cfg givenTiers)
               local <- ExceptT (first ReplicaFailed <$> Topics.openLocal root)
-              place <- liftIO (placeFor Nothing)
+              Place home dir <- liftIO (placeFor Nothing)
               let configured = configuredAgent cfg
-              liftIO (withMcpTerm (MCP.serveReplica (MCP.defaultMcpConfig {MCP.mcpAgent = configured, MCP.mcpPolicyRef = nameText policy, MCP.mcpTiersRef = nameText tiers, MCP.mcpPlace = Just place, MCP.mcpToolSet = MCP.Replicated, MCP.mcpRoot = Just root}) local))
+                  baseCfg =
+                    MCP.defaultMcpConfig
+                      { MCP.mcpAgent = configured,
+                        MCP.mcpPolicyRef = nameText policy,
+                        MCP.mcpTiersRef = nameText tiers,
+                        MCP.mcpHome = home,
+                        MCP.mcpCwd = Just dir,
+                        MCP.mcpToolSet = MCP.Replicated,
+                        MCP.mcpRoot = Just root
+                      }
+              case transport of
+                McpStdio -> liftIO (withMcpTerm (MCP.serveReplica baseCfg local))
+                McpHttp port ->
+                  liftIO (McpHttp.serveReplica baseCfg {MCP.mcpCwd = Nothing, MCP.mcpHttp = True} local port announceMcp)
               pure (Output BS.empty True False)
             -- seed makes the store, so it runs before withEnvConfig.
             Seed _ -> do
@@ -1244,6 +1285,13 @@ withMcpTerm action = do
       install = installHandler sigTERM (Catch onTerm) Nothing
       restore old = void (installHandler sigTERM old Nothing)
   catch (bracket install restore (const action)) (\McpTerm -> pure ())
+
+-- | Print the Streamable HTTP MCP URL to stdout and a status line to stderr.
+announceMcp :: Int -> IO ()
+announceMcp p = do
+  putStrLn ("http://127.0.0.1:" <> show p <> "/mcp")
+  hFlush stdout
+  hPutStrLn stderr ("akyuu mcp: ready on http://127.0.0.1:" <> show p <> "/mcp (127.0.0.1 only). Stop it with Ctrl-C.")
 
 -- | Where the command runs: the home directory, and the directory that was
 -- given or else the current one.

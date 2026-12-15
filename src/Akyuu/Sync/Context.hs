@@ -2,6 +2,7 @@
 -- remain data with diagnostics; their bodies are never interpreted as a manifest.
 module Akyuu.Sync.Context
   ( ContextOptions (..),
+    wantedPlace,
     ContextReport (..),
     configuredContext,
     configuredAt,
@@ -22,7 +23,7 @@ import Akyuu.Sync.Repository (Snapshot, snapshotId, snapshotState)
 import Akyuu.Sync.State (version)
 import Akyuu.Sync.Topics (LocalReplica, ResolutionGuard, TopicError (InvalidInput, LogChanged), TopicHead (headMemory), TopicStatus (Conflicted, LogTopic, Missing, Resolved, TypeConflicted), TopicView (viewHeads, viewName, viewStatus), captureSnapshot, describeError, renderView, topicNames, topicViewAt, viewJSON)
 import Akyuu.Sync.Types (Resource (RefResource))
-import Akyuu.Tier (Place, describeExpandError, describeTierError, parseManifest, tierNames)
+import Akyuu.Tier (Place (Place), describeExpandError, describeTierError, parseManifest, tierNames)
 import Akyuu.Tier qualified as Tier
 import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
@@ -37,11 +38,17 @@ data ContextOptions = ContextOptions
   { policyRef :: Name,
     manifestRef :: Name,
     wantedTier :: Text,
-    wantedPlace :: Maybe Place,
+    wantedHome :: Text,
+    wantedCwd :: Maybe Text,
     extraRefs :: [Name],
     logOptions :: LogPageOptions
   }
   deriving (Eq, Show)
+
+-- | The session place, pairing 'wantedHome' with 'wantedCwd' when a working
+-- directory is known.
+wantedPlace :: ContextOptions -> Maybe Place
+wantedPlace options = Place (wantedHome options) <$> wantedCwd options
 
 data ContextReport = ContextReport
   { contextCheckpoint :: CheckpointId,

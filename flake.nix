@@ -210,11 +210,12 @@
             mac = self.moduleEvals.aarch64-darwin;
             expect = what: ok: lib.assertMsg ok "module check failed: ${what}";
             ok =
-              expect "darwin has five agents and no timer" (mac.launchd == [ "akyuu-backup" "akyuu-embed" "akyuu-gc" "akyuu-serve" "akyuu-version" ] && mac.timers == [ ] && mac.services == [ ])
-              && expect "linux has five services, four timers and no agent" (linux.services == [ "akyuu-backup" "akyuu-embed" "akyuu-gc" "akyuu-serve" "akyuu-version" ] && linux.timers == [ "akyuu-backup" "akyuu-embed" "akyuu-gc" "akyuu-version" ] && linux.launchd == [ ])
+              expect "darwin has six agents and no timer" (mac.launchd == [ "akyuu-backup" "akyuu-embed" "akyuu-gc" "akyuu-mcp" "akyuu-serve" "akyuu-version" ] && mac.timers == [ ] && mac.services == [ ])
+              && expect "linux has six services, four timers and no agent" (linux.services == [ "akyuu-backup" "akyuu-embed" "akyuu-gc" "akyuu-mcp" "akyuu-serve" "akyuu-version" ] && linux.timers == [ "akyuu-backup" "akyuu-embed" "akyuu-gc" "akyuu-version" ] && linux.launchd == [ ])
               && expect "the timers are at the hours of the options" (linux.calendars.gc == "*-*-* 03:30:00" && linux.calendars.backup == "*-*-* 04:00:00" && linux.calendars.version == "*-*-* 04:15:00")
               && expect "a missed run is made up" linux.calendars.persistent
-              && expect "a daily job is a one-shot, the web view restarts" (linux.oneshot == "oneshot" && linux.serveRestarts == "on-failure")
+              && expect "a daily job is a one-shot, the web view and mcp restart" (linux.oneshot == "oneshot" && linux.serveRestarts == "on-failure" && linux.mcpRestarts == "on-failure")
+              && expect "mcp daemon is not throttled as Background on macOS" (!mac.mcpIsBackground)
               && expect "config.toml is written on both, and embed.env no more" (linux.hasConfigFile && mac.hasConfigFile && !linux.hasEmbedFile && !mac.hasEmbedFile)
               && expect "the older embed options make the profile default" (mac.settings.embed.profile == "default" && mac.settings.embed.profiles.default.key == "m" && mac.settings.embed.profiles.default.timeout == 60 && mac.settings.embed.profiles.default.args ? gguf)
               && expect "the root is in the file" (mac.settings.root == "/home/test/.local/share/akyuu")

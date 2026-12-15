@@ -152,6 +152,26 @@ args = ["--root", "ROOT", "mcp"]
 
 Follow the client's documentation using `AKYUU --root ROOT mcp`, and let the user know this guide hasn't been tested against that client.
 
+### Shared daemon over Streamable HTTP (optional)
+
+To run one long-lived `akyuu` process instead of spawning a stdio process per agent thread, start the Streamable HTTP server on loopback (or enable `programs.akyuu.mcp.enable = true;` in the home-manager module):
+
+```sh
+AKYUU --root ROOT mcp --http --port 7421
+```
+
+Then connect clients to `http://127.0.0.1:7421/mcp` (use `127.0.0.1`, not `localhost`, because Node clients may resolve `localhost` to `::1` first):
+
+- **Claude Code:** `claude mcp add --transport http --scope user akyuu http://127.0.0.1:7421/mcp`
+- **Codex (`~/.codex/config.toml`):**
+
+  ```toml
+  [mcp_servers.akyuu]
+  url = "http://127.0.0.1:7421/mcp"
+  ```
+
+Standard stores also expose `/mcp/ordinary`, `/mcp/topic`, and `/mcp/maintenance` on the same daemon. Because a shared daemon does not inherit per-client environment variables or working directories, configuration is read at startup (restart the daemon after changing `config.toml`), one daemon serves one store, disabling uses the `disabled` marker file (`akyuu disable`), and agents pass an absolute `cwd` to `context` and `note`.
+
 ## 5. Verify the installation
 
 ```sh

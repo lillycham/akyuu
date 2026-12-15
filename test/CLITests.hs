@@ -2,7 +2,7 @@
 
 module CLITests (cliTests) where
 
-import Akyuu.CLI (BodySource (BodyFile, BodyStdin, BodyText), Check (MustBeAt, MustBeNew, NoCheck), CheckArgs (CheckArgs, caJson, caKeepGenerations, caKinds, caOptions, caSeverity, caStrict), Cli (Cli, cliCommand, cliProfile), Command (Add, AddRef, Append, CheckStore, Compare, Context, GC, Get, Log, Mcp, Neighbours, Note, Pin, Pins, RefGet, RefList, RefSet, Reindex, Review, Reviews, Search, Serve, Summarise, Supersede, Unfold, Unpin, Unreview, Verify, Viz), GetTarget (ById, ByRef), MemoryArgs (MemoryArgs), Output (outBytes, outEndLine, outOk), parseCli, resolveCommand, runCommand, terminalBytes, withNewline)
+import Akyuu.CLI (BodySource (BodyFile, BodyStdin, BodyText), Check (MustBeAt, MustBeNew, NoCheck), CheckArgs (CheckArgs, caJson, caKeepGenerations, caKinds, caOptions, caSeverity, caStrict), Cli (Cli, cliCommand, cliProfile), Command (Add, AddRef, Append, CheckStore, Compare, Context, GC, Get, Log, Mcp, Neighbours, Note, Pin, Pins, RefGet, RefList, RefSet, Reindex, Review, Reviews, Search, Serve, Summarise, Supersede, Unfold, Unpin, Unreview, Verify, Viz), GetTarget (ById, ByRef), McpTransport (McpHttp, McpStdio), MemoryArgs (MemoryArgs), Output (outBytes, outEndLine, outOk), parseCli, resolveCommand, runCommand, terminalBytes, withNewline)
 import Akyuu.Check (FindingKind (Fork), Severity (Problem), defaultCheckOptions)
 import Akyuu.Check qualified as Check
 import Akyuu.Error (AkyuuError (NoSuchPrefix, StoreFailed))
@@ -143,13 +143,18 @@ parseCases =
         n <- name "team/how-we-remember"
         a <- parses ["mcp", "--policy-ref", "team/how-we-remember"]
         b <- parses ["mcp"]
-        (cliCommand a, cliCommand b) @?= (Mcp (Just n) Nothing Ordinary, Mcp Nothing Nothing Ordinary),
+        (cliCommand a, cliCommand b) @?= (Mcp (Just n) Nothing Ordinary McpStdio, Mcp Nothing Nothing Ordinary McpStdio),
       testCase "mcp selects maintenance explicitly" $ do
         a <- parses ["mcp", "--tool-set", "maintenance"]
-        cliCommand a @?= Mcp Nothing Nothing Maintenance,
+        cliCommand a @?= Mcp Nothing Nothing Maintenance McpStdio,
       testCase "mcp selects the topic tool set" $ do
         a <- parses ["mcp", "--tool-set", "topic"]
-        cliCommand a @?= Mcp Nothing Nothing Topic,
+        cliCommand a @?= Mcp Nothing Nothing Topic McpStdio,
+      testCase "mcp selects Streamable HTTP transport and port" $ do
+        a <- parses ["mcp", "--http"]
+        b <- parses ["mcp", "--http", "--port", "8123", "--tool-set", "topic"]
+        cliCommand a @?= Mcp Nothing Nothing Ordinary (McpHttp 7421)
+        cliCommand b @?= Mcp Nothing Nothing Topic (McpHttp 8123),
       testCase "mcp refuses an unknown tool set" $ do
         _ <- fails ["mcp", "--tool-set", "all"]
         pure (),
