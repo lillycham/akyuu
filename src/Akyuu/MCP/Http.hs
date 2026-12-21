@@ -34,7 +34,7 @@ module Akyuu.MCP.Http
   )
 where
 
-import Akyuu.MCP (McpConfig (mcpAgent, mcpCwd, mcpHttp, mcpToolSet), McpTool, ToolResult, ToolSet (Maintenance, Ordinary, Replicated, Topic), answerValue, httpSupportedVersions, logLine, maxRequestLine, runReplicaTool, runTool, sessionConfig)
+import Akyuu.MCP (McpConfig (mcpAgent, mcpCwd, mcpHttp, mcpToolSet), McpTool, ToolResult, ToolSet (Maintenance, Ordinary, Replicated, Topic), answerValue, httpSupportedVersions, logLine, maxRequestLine, parseErrorAnswer, runReplicaTool, runTool, sessionConfig)
 import Akyuu.NewMemory (checkField)
 import Akyuu.Ops (Env, releasing)
 import Akyuu.Sync.Topics qualified as Topics
@@ -191,7 +191,7 @@ application port routes run req respond
               Warp.pauseTimeout req
               case A.eitherDecodeStrict' body of
                 Left _ ->
-                  respond (jsonRpcResponse status400 [] (parseErrorBody "Parse error: the request body is not JSON."))
+                  respond (jsonRpcResponse status400 [] (parseErrorAnswer "the request body is not JSON"))
                 Right val -> handleParsed routeCfg val
 
     handleParsed routeCfg val = do
@@ -337,10 +337,6 @@ responseStatus (Object o)
     c == (-32700) || c == (-32600) =
       status400
 responseStatus _ = status200
-
-parseErrorBody :: Text -> Value
-parseErrorBody msg =
-  object ["jsonrpc" .= ("2.0" :: Text), "id" .= A.Null, "error" .= object ["code" .= (-32700 :: Int), "message" .= msg]]
 
 baseHeaders :: [Header]
 baseHeaders = [(fromString (BC.unpack k), v) | (k, v) <- securityHeaders]

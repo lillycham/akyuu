@@ -10,7 +10,7 @@ import Akyuu.GC (Policy (gracePeriod), defaultPolicy)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, Supersedes))
 import Akyuu.Id (IdParseError (BadHex), hashBytes, parse, render)
 import Akyuu.Levels (LogView (Resolution, Todo), defaultKeep, defaultSize)
-import Akyuu.MCP (CallError (BadArguments, UnknownTool), ContextArgs (ctxBudget, ctxCwd, ctxPage, ctxRefs, ctxTier), Draft (Draft), LogArgs (logFull, logLimit, logView), McpConfig (mcpAgent, mcpCwd, mcpHome, mcpPolicyRef), ReplicaCall, ReviewArgs (ReviewArgs), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSummarise, CallSupersede, CallUnfold), ToolResult (ToolResult), clientAgent, defaultMcpConfig, firstLine, handleLine, handleMessage, logArgs, maxRequestLine, noContextArgs, parseToolCallFor, runTool, supportedVersions)
+import Akyuu.MCP (CallError (BadArguments, UnknownTool), ContextArgs (ctxBudget, ctxCwd, ctxPage, ctxRefs, ctxTier), Draft (Draft), LogArgs (logFull, logLimit, logView), McpConfig (mcpAgent, mcpCwd, mcpHome, mcpPolicyRef), ReplicaCall, ReviewArgs (ReviewArgs), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSummarise, CallSupersede, CallUnfold), ToolResult (ToolResult), clientAgentValue, defaultMcpConfig, firstLine, decodeLine, handleMessage, logArgs, maxRequestLine, noContextArgs, parseToolCallFor, runTool, supportedVersions)
 import Akyuu.MCP qualified as MCP
 import Akyuu.Ops (IdSpec (Full, Prefix), NewMemory (newAboutRefs), SearchMode (Fused, TextOnly), runGC)
 import Akyuu.Query (SearchOptions (SearchOptions), defaultSearchOptions)
@@ -310,11 +310,11 @@ protocolCases =
       testCase "a batch (an array) gives -32600" $
         errCode (answer (A.toJSON [req (Number 1) "ping" (object [])])) @?= Just (Number (-32600)),
       testCase "a line that is not JSON gives -32700 with a null id" $ do
-        let r = runIdentity (handleLine defaultMcpConfig (pure . fake) "{not json")
+        let r = decodeLine "{not json" >>= either Just (const Nothing)
         errCode r @?= Just (Number (-32700))
         (r >>= at ["id"]) @?= Just Null,
       testCase "a blank line gives no answer" $
-        runIdentity (handleLine defaultMcpConfig (pure . fake) "  \r") @?= Nothing,
+        decodeLine "  \r" @?= Nothing,
       testCase "every answer is one line of JSON" $ do
         let r = answer (callReq "add" (object ["kind" .= ("fact" :: Text), "agent" .= ("a" :: Text), "body" .= ("two\nlines" :: Text)]))
         fmap (BL.elem 10 . A.encode) r @?= Just False,
@@ -516,7 +516,7 @@ runToolCases =
       testCase "runTool resolves a prefix, and says when no memory has it" $
         withOpsEnv $ \_ env -> do
           let cfg = defaultMcpConfig {MCP.mcpToolSet = MCP.Maintenance}
-              ask v = MCP.answerLine cfg (runTool cfg env) (BL.toStrict (A.encode v))
+              ask v = MCP.answerValue cfg (runTool cfg env) v
           ToolResult i False _ <- runTool cfg env (addMem (newMem "fact" "claude" Set.empty "one"))
           ToolResult j False _ <- runTool cfg env (addMem (newMem "fact" "claude" Set.empty "two"))
           let short = T.take 15 i
@@ -546,15 +546,15 @@ runToolCases =
             other -> assertFailure ("a short prefix: " <> show other),
       testCase "a notification with a bad prefix gets no answer" $
         withOpsEnv $ \_ env -> do
-          let note' = BL.toStrict (A.encode (object ["jsonrpc" .= ("2.0" :: Text), "method" .= ("tools/call" :: Text), "params" .= object ["name" .= ("get" :: Text), "arguments" .= object ["id" .= ("sha256-00000000" :: Text)]]]))
-          r <- MCP.answerLine defaultMcpConfig (runTool defaultMcpConfig env) note'
+          let note' = object ["jsonrpc" .= ("2.0" :: Text), "method" .= ("tools/call" :: Text), "params" .= object ["name" .= ("get" :: Text), "arguments" .= object ["id" .= ("sha256-00000000" :: Text)]]]
+          r <- MCP.answerValue defaultMcpConfig (runTool defaultMcpConfig env) note'
           r @?= Nothing,
       testCase "the name of the client becomes an agent name" $ do
-        let ini n = BL.toStrict (A.encode (req (Number 1) "initialize" (object ["clientInfo" .= object ["name" .= (n :: Text), "version" .= ("1" :: Text)]])))
-        clientAgent (ini "claude-code") @?= Just "claude-code"
-        clientAgent (ini "Claude Desktop") @?= Just "claude-desktop"
-        clientAgent (ini "") @?= Nothing
-        clientAgent "{not json" @?= Nothing,
+        let ini n = req (Number 1) "initialize" (object ["clientInfo" .= object ["name" .= (n :: Text), "version" .= ("1" :: Text)]])
+        clientAgentValue (ini "claude-code") @?= Just "claude-code"
+        clientAgentValue (ini "Claude Desktop") @?= Just "claude-desktop"
+        clientAgentValue (ini "") @?= Nothing
+        clientAgentValue (req (Number 1) "ping" (object [])) @?= Nothing,
       testCase "shortId cuts an id to 12 hex digits" $
         shortId (nid 1) @?= T.take 19 (render (nid 1)),
       testCase "lists cut memory ids, and keep a hash in a body whole" $
@@ -584,7 +584,7 @@ runToolCases =
           probes <- newIORef (0 :: Int)
           let cfg = defaultMcpConfig {MCP.mcpRoot = Just root}
               run c = modifyIORef' probes (+ 1) >> runTool cfg env c
-              ask v = MCP.answerLine cfg run (BL.toStrict (A.encode v))
+              ask v = MCP.answerValue cfg run v
               off = Just (String (T.pack Disabled.disabledMessage), Bool True)
           -- A prefix of an id that exists, one that no id has, and one that
           -- is too short to look up: each gives only the message.

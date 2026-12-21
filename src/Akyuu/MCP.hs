@@ -53,14 +53,13 @@ module Akyuu.MCP
     httpSupportedVersions,
     sessionConfig,
     handleMessage,
-    handleLine,
-    answerLine,
+    decodeLine,
+    parseErrorAnswer,
     answerValue,
     maxRequestLine,
     -- The reader of serve uses it; the tests call it on its own.
     firstLine,
     readLinesFrom,
-    clientAgent,
     clientAgentValue,
     logLine,
     serve,
@@ -1486,14 +1485,16 @@ handleMessage cfg run msg = case msg of
     argsOf (Just (Object a)) = Just a
     argsOf _ = Nothing
 
--- | Answer one line of input. A line that is not JSON gives @-32700@.
--- A blank line gives no answer.
-handleLine :: (Monad m, McpTool c) => McpConfig -> (c -> m ToolResult) -> BS.ByteString -> m (Maybe Value)
-handleLine cfg run line
-  | BC.all (`elem` (" \t\r" :: String)) line = pure Nothing
-  | otherwise = case A.eitherDecodeStrict line of
-      Left _ -> pure (Just (errorResponse Null parseError "Parse error: the line is not JSON."))
-      Right v -> handleMessage cfg run v
+-- | The message on one line of input. A blank line has none. For a line that
+-- is not JSON, 'Left' is the answer, with the code @-32700@.
+decodeLine :: BS.ByteString -> Maybe (Either Value Value)
+decodeLine line
+  | BC.all (`elem` (" \t\r" :: String)) line = Nothing
+  | otherwise = Just (first (const (parseErrorAnswer "the line is not JSON")) (A.eitherDecodeStrict line))
+
+-- | The answer to input that is not JSON, with the reason.
+parseErrorAnswer :: Text -> Value
+parseErrorAnswer why = errorResponse Null parseError ("Parse error: " <> why <> ".")
 
 -- | Apply @clientInfo.name@ from an @initialize@ message to an 'McpConfig'
 -- when no static agent is configured.
@@ -1515,12 +1516,6 @@ clientAgentValue (Object o)
     Right v <- checkField "agent" name =
       Just v
 clientAgentValue _ = Nothing
-
--- | The name of the client in an @initialize@ request (@clientInfo.name@),
--- made fit for the agent header: lower case, and spaces as hyphens. 'Nothing'
--- for any other line, or a name that is not valid.
-clientAgent :: BS.ByteString -> Maybe Text
-clientAgent line = A.decodeStrict line >>= clientAgentValue
 
 -- Reading requests -------------------------------------------------------
 
@@ -1596,44 +1591,31 @@ serveUsing cfg run = do
   hSetBuffering stdout (BlockBuffering Nothing)
   logLine "akyuu mcp: ready on stdio"
   cfgRef <- newIORef cfg
-  readLinesFrom maxRequestLine (BS.hGetSome stdin 65536) (serveLine cfgRef) (reply tooLongError)
+  readLinesFrom maxRequestLine (BS.hGetSome stdin 65536) (mapM_ (either reply (serveMessage cfgRef)) . decodeLine) (reply tooLongError)
   logLine "akyuu mcp: stdin closed, stopping"
   where
     tooLongError =
-      errorResponse Null parseError ("Parse error: a request is over " <> T.pack (show maxRequestLine) <> " bytes.")
+      parseErrorAnswer ("a request is over " <> T.pack (show maxRequestLine) <> " bytes")
 
-    -- One request line: decode JSON once, update client agent if needed, and
-    -- emit its answer as one line of JSON.
-    serveLine cfgRef line
-      | BC.all (`elem` (" \t\r" :: String)) line = pure ()
-      | otherwise = case A.eitherDecodeStrict line of
-          Left _ -> reply (errorResponse Null parseError "Parse error: the line is not JSON.")
-          Right val -> do
-            now0 <- readIORef cfgRef
-            let now = sessionConfig now0 val
-            when (now /= now0) (modifyIORef' cfgRef (const now))
-            answerValue now (run now) val >>= mapM_ reply
+    -- One message: take the agent from an initialize request, and answer.
+    serveMessage cfgRef val = do
+      now0 <- readIORef cfgRef
+      let now = sessionConfig now0 val
+      when (now /= now0) (modifyIORef' cfgRef (const now))
+      answerValue now (run now) val >>= mapM_ reply
 
     -- One protocol message on stdout, as one line, streamed via Builder.
     reply v = B.hPutBuilder stdout (A.fromEncoding (A.toEncoding v) <> B.char7 '\n') >> hFlush stdout
 
--- | The answer to one line of input, as 'serve' gives it: the line is
--- answered ('handleLine') with the second argument.
+-- | The answer to one message, as 'serve' gives it ('handleMessage').
 --
 -- When akyuu is turned off ("Akyuu.Disabled"), a @tools/call@ request gives
 -- the text of 'Disabled.disabledMessage' and nothing more. Its arguments are
 -- not checked and its id prefixes are not resolved: a resolution reads the
 -- store, and its errors would say which ids exist. Other messages
--- (@initialize@, @tools/list@, notifications, a line that is not JSON) get
--- their normal answers. A tool that throws an exception (a bug) gives an
--- error result, and the text goes to stderr.
-answerLine :: forall c. (McpTool c) => McpConfig -> (c -> IO ToolResult) -> BS.ByteString -> IO (Maybe Value)
-answerLine cfg run line
-  | BC.all (`elem` (" \t\r" :: String)) line = pure Nothing
-  | otherwise = case A.eitherDecodeStrict line of
-      Left _ -> pure (Just (errorResponse Null parseError "Parse error: the line is not JSON."))
-      Right val -> answerValue cfg run val
-
+-- (@initialize@, @tools/list@, notifications) get their normal answers. A tool
+-- that throws an exception (a bug) gives an error result, and the text goes to
+-- stderr.
 answerValue :: forall c. (McpTool c) => McpConfig -> (c -> IO ToolResult) -> Value -> IO (Maybe Value)
 answerValue cfg run val = do
   off <- Disabled.isDisabled (mcpRoot cfg)

@@ -936,7 +936,7 @@ runCommand env c = runExceptT $ case c of
     policy <- except (policyRefOf cfg givenPolicy)
     tiers <- except (tiersRefOf cfg givenTiers)
     Place home dir <- liftIO (placeFor Nothing)
-    -- Empty: the server takes the name of the client (MCP.clientAgent),
+    -- Empty: the server takes the name of the client (MCP.clientAgentValue),
     -- unless the environment or the config file names an agent.
     let agent = configuredAgent cfg
         related
@@ -1253,7 +1253,7 @@ unitDouble = do
 
 -- | The agent that the environment or the config file names, or empty when
 -- the setting is the default: then the MCP server takes the name of the
--- client ('MCP.clientAgent').
+-- client ('MCP.clientAgentValue').
 configuredAgent :: Config.Config -> Text
 configuredAgent cfg = case Config.cfgAgent cfg of
   Config.Sourced _ Config.Default -> ""
