@@ -40,7 +40,7 @@ data Inputs = Inputs
   }
 ```
 
-`Akyuu.Ops.checkStore :: Env -> CheckOptions -> IO (Either AkyuuError [Finding])` gathers these inputs—reading the graph via `GC.snapshot` and bodies from the SQLite cache with a store fallback for uncached objects—and runs `check`. The CLI, MCP server, and web UI all render the same `Finding` values. By default, roots retain the same number of ref generations as `akyuu gc`; `Akyuu.Ops.checkStoreWith` and `akyuu check --keep-generations N` override this so `check` and `gc` agree on liveness.
+`Akyuu.Ops.checkStore :: Env -> CheckOptions -> IO (Either AkyuuError [Finding])` gathers these inputs—reading the graph via `Snapshot.viewGraph` and the body of each current memory from the store—and runs `check`. The CLI, MCP server, and web UI all render the same `Finding` values. By default, roots retain the same number of ref generations as `akyuu gc`; `Akyuu.Ops.checkStoreWith` and `akyuu check --keep-generations N` override this so `check` and `gc` agree on liveness.
 
 Keeping detection pure makes it straightforward to unit-test each detector on small synthetic graphs and property-test determinism and ordering.
 
@@ -95,14 +95,14 @@ Served at `GET /api/check` and displayed in a "Check" tab alongside health infor
 
 ## Cache and performance
 
-Bodies are read from the existing SQLite FTS table (falling back to disk if needed), and shingles are computed on the fly. For 3,000 memories averaging 1 KB each (~3 MB of text), computing shingles takes only a few tens of milliseconds. If profiling ever shows that becoming a bottleneck, shingle hashes can be cached in a derived table keyed by `Id` (schema version 3)—since memories are immutable, those rows would never need invalidation.
+Bodies are read from the store, and shingles are computed on the fly. On a store of 1,543 memories, `check` takes about a third of a second, and most of that is the search for near-duplicates. If that ever becomes a bottleneck, shingle hashes can be cached in a derived table keyed by `Id` (schema version 3)—since memories are immutable, those rows would never need invalidation.
 
 ## Testing
 
 - Unit tests for each detector on small hand-built graphs, including negative cases (a `supersedes` chain isn't a duplicate; short text isn't a near-duplicate; a referenced head isn't unreferenced).
 - Property tests verifying that `check` is deterministic, sorted, and only references valid graph nodes or dangling targets.
 - Integration tests against `seed --demo`, which includes a fork, superseded memory, pruned target, garbage, near-duplicate pair, and stale link.
-- A CLI smoke test in `test/smoke-cli.sh` and a regression test reproducing the 2026-10-11 store issues in miniature.
+- A CLI smoke test in `test/smoke-cli.sh` (part of `nix flake check`) and a regression test reproducing the 2026-10-11 store issues in miniature.
 
 ## Notes and open questions
 

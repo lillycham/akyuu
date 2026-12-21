@@ -356,10 +356,11 @@ the repository's existing full-inventory checkpoint validation.
 
 The default is page 1, 20 entries and 10 recent whole episodes. CLI options
 are `--log-page`, `--log-limit` and `--log-keep`. MCP uses `log_page`,
-`log_limit` and `log_keep`. Later pages require the first response checkpoint
-through CLI `--checkpoint` or MCP `log_checkpoint`. A changed checkpoint
-refuses continuation; restart at page one. This avoids silent skips or
-duplicates after concurrent writes. Summary coverage remains deterministic.
+`log_limit` and `log_keep`. Later pages require the log version of the first
+response through CLI `--log-version` or MCP `log_version`. A write to the log
+or its levels changes that version and refuses continuation; restart at page
+one. A write to another topic does not. This avoids silent skips or duplicates
+after concurrent writes. Summary coverage remains deterministic.
 
 The live browser uses `/api/view` with `log_page`, `log_limit`, `log_keep`
 and `checkpoint`. It reads exact evidence through `/api/source` with a
