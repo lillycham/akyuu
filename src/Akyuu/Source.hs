@@ -70,7 +70,7 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (IOException, finally, try)
+import Control.Exception (IOException, try)
 import Control.Monad (guard)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.Aeson (Value (Array, Number, Object, String), decodeStrict)
@@ -94,7 +94,8 @@ import System.Directory (doesDirectoryExist, getFileSize, listDirectory, pathIsS
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (isAbsolute, splitDirectories, takeFileName, (</>))
 import System.IO (hClose)
-import System.Process (CreateProcess (std_err, std_in, std_out), StdStream (CreatePipe), createProcess, proc, waitForProcess)
+import System.IO.Error (isDoesNotExistError)
+import System.Process (CreateProcess (std_err, std_in, std_out), StdStream (CreatePipe), proc, waitForProcess, withCreateProcess)
 
 -- The pointer --------------------------------------------------------------
 
@@ -566,24 +567,33 @@ loadBytes :: Located -> IO (Either Text ByteString)
 loadBytes (Located path Live _) = do
   r <- try (B.readFile path) :: IO (Either IOException ByteString)
   pure (either (\e -> Left ("cannot read " <> T.pack path <> ": " <> T.pack (show e))) Right r)
-loadBytes (Located path (Archived _) _) = do
-  r <- try run :: IO (Either IOException (ExitCode, ByteString, ByteString))
+loadBytes (Located path (Archived _) _) =
+  runFilter "zstd" ["-d", "-c", "-q", "--", path] "" "to read an archived file" ("cannot decompress " <> T.pack path)
+
+-- | The output of a command that reads these bytes on stdin. The last two
+-- texts complete the errors: what the command is needed for, and what failed.
+-- If the caller is cancelled, the command is stopped.
+runFilter :: FilePath -> [String] -> ByteString -> Text -> Text -> IO (Either Text ByteString)
+runFilter command args input purpose failed = do
+  r <- try (withCreateProcess (proc command args) {std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe} talk)
   pure $ case r of
-    Left _ -> Left "zstd is not on the PATH, and it is needed to read an archived file"
+    Left e
+      | isDoesNotExistError e -> Left (T.pack command <> " is not on the PATH, and it is needed " <> purpose)
+      | otherwise -> Left (failed <> ": " <> T.pack (show e))
     Right (ExitSuccess, out, _) -> Right out
-    Right (_, _, err) -> Left ("cannot decompress " <> T.pack path <> ": " <> T.strip (decodeUtf8Lenient err))
+    Right (_, _, err) -> Left (failed <> ": " <> T.strip (decodeUtf8Lenient err))
   where
-    run = do
-      (_, Just out, Just err, ph) <- createProcess (proc "zstd" ["-d", "-c", "-q", "--", path]) {std_out = CreatePipe, std_err = CreatePipe}
-      ( do
-          errVar <- newEmptyMVar
-          _ <- forkIO (B.hGetContents err >>= putMVar errVar)
-          bytes <- B.hGetContents out
-          msg <- takeMVar errVar
-          code <- waitForProcess ph
-          pure (code, bytes, msg)
-        )
-        `finally` (ignoring (hClose out) >> ignoring (hClose err))
+    talk (Just hin) (Just out) (Just err) ph = do
+      -- The input goes in from another thread: it can be longer than a pipe
+      -- holds, and the output and stderr must be read at the same time.
+      _ <- forkIO (ignoring (B.hPut hin input) >> ignoring (hClose hin))
+      errVar <- newEmptyMVar
+      _ <- forkIO ((try (B.hGetContents err) :: IO (Either IOException ByteString)) >>= putMVar errVar . either (const "") id)
+      bytes <- B.hGetContents out
+      msg <- takeMVar errVar
+      code <- waitForProcess ph
+      pure (code, bytes, msg)
+    talk _ _ _ _ = ioError (userError "no pipes")
     ignoring act = () <$ (try act :: IO (Either IOException ()))
 
 -- Hash of a span ---------------------------------------------------------------
@@ -599,29 +609,7 @@ type Stripper = ByteString -> IO (Either Text ByteString)
 -- | The strip rule, by running @engi strip@. If @engi@ is not on the PATH, the
 -- answer says so.
 engiStrip :: Stripper
-engiStrip bytes = do
-  r <- try run :: IO (Either IOException (ExitCode, ByteString, ByteString))
-  pure $ case r of
-    Left _ -> Left "engi is not on the PATH, and it is needed to apply the strip rule"
-    Right (ExitSuccess, out, _) -> Right out
-    Right (_, _, err) -> Left ("engi strip failed: " <> T.strip (decodeUtf8Lenient err))
-  where
-    run = do
-      (Just hin, Just out, Just err, ph) <-
-        createProcess (proc "engi" ["strip"]) {std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
-      ( do
-          -- The input goes in from another thread: a span can be longer than a pipe
-          -- holds, and the output and stderr must be read at the same time.
-          _ <- forkIO (ignoring (B.hPut hin bytes) >> ignoring (hClose hin))
-          errVar <- newEmptyMVar
-          _ <- forkIO (B.hGetContents err >>= putMVar errVar)
-          o <- B.hGetContents out
-          e <- takeMVar errVar
-          code <- waitForProcess ph
-          pure (code, o, e)
-        )
-        `finally` (ignoring (hClose hin) >> ignoring (hClose out) >> ignoring (hClose err))
-    ignoring act = () <$ (try act :: IO (Either IOException ()))
+engiStrip bytes = runFilter "engi" ["strip"] bytes "to apply the strip rule" "engi strip failed"
 
 -- | The id of the record on a line: the @uuid@ of Claude Code, the @ordinal@ of
 -- Codex, the @id@ of an omp entry. It is the id that 'recordId' gives, for any
