@@ -87,6 +87,16 @@ sec_robust() {
   ak gc --dry-run
   need_rc 0
 
+  t O08 "non-ASCII arguments are stored and searched as UTF-8 in the C locale"
+  use_root robust-locale
+  ake LC_ALL=C LANG=C "$bin" add --kind fact --agent tester --ref me/locale --body "Zürich, 日本語 🐰"
+  need_rc 0
+  ak get --ref me/locale
+  need_out_has "Zürich, 日本語 🐰"
+  ake LC_ALL=C LANG=C "$bin" search Zürich
+  need_rc 0
+  need_out_has "日本語"
+
   xt O07 "control characters in a memory do not reach the terminal raw through get and search" \
     "get, search, context and the MCP results print ESC and BEL bytes as they are, so a memory can change the terminal title, clear the screen or hide text"
   use_root robust-ansi
