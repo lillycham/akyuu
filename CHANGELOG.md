@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- A search by meaning, a recall of a topic and `akyuu check` are faster. On a
+  store of 1,543 memories, a fused search takes 50 ms (80 ms before) and
+  `check` takes 341 ms (624 ms before). The results are the same.
+
 ### Fixed
 
 - `akyuu replica sync` no longer saves the tip of a branch that belongs to
