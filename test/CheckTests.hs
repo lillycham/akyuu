@@ -154,7 +154,11 @@ duplicateCases =
         kinds (build [(a, []), (b, []), (c, [(Supersedes, a)])]) [(a, "same"), (b, "same"), (c, "other")] [b, c] @?= [],
       testCase "three copies are one finding" $
         run (build [(a, []), (b, []), (c, [])]) [(a, "x y"), (b, "x y"), (c, "X  Y")] [a, b, c]
-          @?= [(DuplicateBody, [a, b, c])]
+          @?= [(DuplicateBody, [a, b, c])],
+      testCase "two copies in one line do not hide a third copy outside it" $
+        -- b and c replace a. d has the same text and no link to them.
+        filter ((== DuplicateBody) . fst) (run (build [(a, []), (b, [(Supersedes, a)]), (c, [(Supersedes, a)]), (d, [])]) [(a, "old"), (b, "x y"), (c, "x y"), (d, "x y")] [b, c, d])
+          @?= [(DuplicateBody, [b, c, d])]
     ]
 
 nearCases :: TestTree

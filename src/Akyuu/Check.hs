@@ -393,10 +393,10 @@ outs i g = [(k, t) | (Out, k, t) <- Set.toList (Graph.neighbours i g)]
 ins :: Id -> Graph -> [(EdgeType, Id)]
 ins i g = [(k, s) | (In, k, s) <- Set.toList (Graph.neighbours i g)]
 
--- | Do two or more memories belong to one line of versions? They do if one
--- replaces another, or if they have an older memory in common.
+-- | Do these memories all belong to one line of versions? Two memories do if
+-- one replaces the other, or if they have an older memory in common.
 sameLine :: Graph -> Set Id -> Bool
-sameLine g is = any shared pairs
+sameLine g is = all shared pairs
   where
     pairs = [(a, b) | (a : rest) <- tails (Set.toAscList is), b <- rest]
     shared (a, b) =
