@@ -6,7 +6,7 @@
 -- it is free and it cannot change the store.
 --
 -- The I/O part reads the inputs ('readRoots', 'snapshot') and does the work
--- ('sweep', 'sweepAndSync'). 'collect' is one whole run, under the lock of
+-- ('sweep'). 'collect' is one whole run, under the lock of
 -- GC. 'dryRun' is the same run up to the plan, and it writes nothing.
 --
 -- = Which way liveness flows
@@ -63,13 +63,6 @@ module Akyuu.GC
     allRoots,
     readRoots,
 
-    -- * Pins
-    pinPath,
-    pin,
-    pinWith,
-    unpin,
-    listPins,
-
     -- * The plan
     plan,
 
@@ -80,8 +73,6 @@ module Akyuu.GC
     explainAll,
 
     -- * Inputs from disk
-    extendGraph,
-    snapshot,
     recheck,
 
     -- * Errors
@@ -93,25 +84,12 @@ module Akyuu.GC
     -- * Sweep
     SweepReport (..),
     sweep,
-    sweepAndSync,
 
     -- * A whole run
     RunReport (..),
     collect,
     dryRun,
     withGCLock,
-
-    -- * Tombstones
-    Tombstone (..),
-    TombstoneParseError (..),
-    renderTombstone,
-    parseTombstone,
-    tombstonePath,
-    lookupTombstone,
-    listTombstones,
-
-    -- * Trash
-    listTrash,
   )
 where
 
@@ -121,15 +99,14 @@ import Akyuu.Fs (ifMissing, tryWith)
 import Akyuu.Graph (EdgeType, Graph, nodes, predecessors, reachable, retains, successors)
 import Akyuu.Id (Id)
 import Akyuu.Mutation (Mutation, withMutation)
-import Akyuu.Pins (PinError (PinIO, PinLocked), pinPath)
+import Akyuu.Pins (PinError (PinIO, PinLocked))
 import Akyuu.Pins qualified as Pins
 import Akyuu.Refs (RefError (NoSuchRef), Refs, getRef, listRefs, openRefs, retained)
 import Akyuu.Snapshot (SnapshotError (SnapshotCache, SnapshotIO, SnapshotStore))
 import Akyuu.Snapshot qualified as Snapshot
 import Akyuu.Store (Store, StoreError (NotFound), objectPath, storeRoot, trashPath)
 import Akyuu.Store qualified as Store
-import Akyuu.Tombstone (Tombstone (Tombstone, prunedAt), TombstoneError (TombstoneCorrupt, TombstoneIO), TombstoneParseError (BadTombstone, TombstoneNotUtf8), parseTombstone, renderTombstone, tombstonePath, trashId, writeTombstone)
-import Akyuu.Tombstone qualified as Tombstone
+import Akyuu.Tombstone (Tombstone (Tombstone), TombstoneError (TombstoneCorrupt, TombstoneIO), TombstoneParseError, trashId, writeTombstone)
 import Control.Exception (IOException)
 import Control.Monad (unless)
 import Control.Monad.IO.Class (liftIO)
@@ -143,8 +120,6 @@ import Data.Set qualified as Set
 import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime, nominalDay)
 import System.Directory (doesFileExist, getModificationTime, listDirectory, removeFile, setModificationTime)
 import System.FilePath ((</>))
-
--- Liveness -------------------------------------------------------------
 
 -- Policy ---------------------------------------------------------------
 
@@ -256,19 +231,6 @@ readRefRoots n rs = runExceptT $ do
 fromPinError :: PinError -> GCError
 fromPinError (PinIO e) = GCIO e
 fromPinError PinLocked = GCLocked
-
--- | Pin an object, so that GC keeps it and what it retains. Pinning an object
--- twice is the same as once. The object does not have to be in the store.
-pin :: Store -> Id -> IO (Either GCError ())
-pin s i = first fromPinError <$> Pins.pin s i
-
--- | Pin under the mutation lock of a compound operation.
-pinWith :: Mutation -> Store -> Id -> IO (Either GCError ())
-pinWith held s i = first fromPinError <$> Pins.pinWith held s i
-
--- | Remove a pin. If the object is not pinned, the function does nothing.
-unpin :: Store -> Id -> IO (Either GCError ())
-unpin s i = first fromPinError <$> Pins.unpin s i
 
 -- | All the pins. See 'Akyuu.Pins.listPins'.
 listPins :: Store -> IO (Either GCError (Set Id))
@@ -548,7 +510,7 @@ data SweepReport = SweepReport
 -- its old time, and phase 2 of a later run can delete it early. It was
 -- garbage, so this is safe, but the time to undo is shorter.
 --
--- This function does not tell the cache. Use 'sweepAndSync'.
+-- This function does not tell the cache. 'collect' does.
 sweep :: Store -> Policy -> UTCTime -> Set Id -> IO (Either GCError SweepReport)
 sweep s p t doomed = withGCLock s $ \held -> runExceptT $ do
   safe <- ExceptT (validateSweep s p t doomed)
@@ -604,18 +566,11 @@ purge s p t = tryIO $ do
           pure (Just i)
         _ -> pure Nothing
 
--- | 'sweep', then 'Akyuu.Cache.sync', so that the cache forgets the swept
--- objects. GC does not call 'Akyuu.Cache.forget' itself. Both steps run
--- under the lock of GC.
+-- | Sweep, then 'Akyuu.Cache.sync', so that the cache forgets the swept
+-- objects. The caller holds the lock.
 --
 -- The sync runs also if the sweep fails, because a sweep that stops in the
 -- middle can still have moved some objects. The first error is the result.
-sweepAndSync :: Cache -> Store -> Policy -> UTCTime -> Set Id -> IO (Either GCError (SweepReport, SyncReport))
-sweepAndSync c s p t doomed = withGCLock s $ \held -> runExceptT $ do
-  safe <- ExceptT (validateSweep s p t doomed)
-  ExceptT (sweepAndSyncUnlocked held c s p t safe)
-
--- | 'sweepAndSync' without the lock. The caller holds it.
 sweepAndSyncUnlocked :: Mutation -> Cache -> Store -> Policy -> UTCTime -> Set Id -> IO (Either GCError (SweepReport, SyncReport))
 sweepAndSyncUnlocked held c s p t doomed = do
   r <- sweepUnlocked held s p t doomed
@@ -682,14 +637,3 @@ fromTombstoneError :: TombstoneError -> GCError
 fromTombstoneError (TombstoneIO e) = GCIO e
 fromTombstoneError (TombstoneCorrupt i e) = CorruptTombstone i e
 
--- | Read the tombstone of an object. See 'Akyuu.Tombstone.lookupTombstone'.
-lookupTombstone :: Store -> Id -> IO (Either GCError (Maybe Tombstone))
-lookupTombstone s i = first fromTombstoneError <$> Tombstone.lookupTombstone s i
-
--- | All the tombstones, sorted by 'Id'. See 'Akyuu.Tombstone.listTombstones'.
-listTombstones :: Store -> IO (Either GCError [(Id, Tombstone)])
-listTombstones s = first fromTombstoneError <$> Tombstone.listTombstones s
-
--- | The objects in @trash@, sorted by 'Id'. See 'Akyuu.Tombstone.listTrash'.
-listTrash :: Store -> IO (Either GCError [(Id, UTCTime)])
-listTrash s = first fromTombstoneError <$> Tombstone.listTrash s

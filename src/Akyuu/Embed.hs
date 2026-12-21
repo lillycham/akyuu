@@ -35,7 +35,6 @@ module Akyuu.Embed
     Embedder (..),
     Role (..),
     embedderFromConfig,
-    loadEmbedder,
     fingerprint,
     runEmbedder,
     chunksFor,
@@ -43,8 +42,6 @@ module Akyuu.Embed
     embedText,
     embedOptional,
     embedOptionalWith,
-    embedOptionalFromConfig,
-    embedChunksOptional,
     embedChunksOptionalStatus,
 
     -- * The table
@@ -63,7 +60,7 @@ module Akyuu.Embed
 where
 
 import Akyuu.Anchor (closeInherited, whileParentLives)
-import Akyuu.Config (Config (cfgEmbed), EmbedSettings (esArgs, esCommand, esCommandEnv, esDocumentPrefix, esKey, esMaxChars, esMin, esProfile, esQueryPrefix, esTimeout), loadConfig)
+import Akyuu.Config (Config (cfgEmbed), EmbedSettings (esArgs, esCommand, esCommandEnv, esDocumentPrefix, esKey, esMaxChars, esMin, esProfile, esQueryPrefix, esTimeout))
 import Akyuu.Fs (ignoreIO, tryAs, tryWith)
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
@@ -286,12 +283,6 @@ embedderFromConfig = fmap fromSettings . cfgEmbed
           embProfile = esProfile s
         }
 
--- | Load the config file and the environment, and give their embedder. 'Nothing' if search
--- by meaning is off, or if the config cannot be read (the commands that need
--- the config say why).
-loadEmbedder :: IO (Maybe Embedder)
-loadEmbedder = either (const Nothing) embedderFromConfig <$> loadConfig
-
 -- | What makes the vectors of a key what they are: the command, its
 -- arguments and the prefixes. Two embedders with one key and two
 -- fingerprints make vectors that should not be compared. The hashes of Nix
@@ -428,11 +419,8 @@ embedOptional path e i body = do
   void (embedChunksSince start path e i (chunksFor e body))
 
 -- | Best-effort vectors for pre-split chunks, with the deadline starting now.
-embedChunksOptional :: FilePath -> Embedder -> Id -> [Text] -> IO ()
-embedChunksOptional path e i chunks = void (embedChunksOptionalStatus path e i chunks)
-
--- | Like 'embedChunksOptional', returning 'True' when vectors were persisted
--- and 'False' on timeout, command failure, or SQLite contention/error.
+-- 'True' when vectors were persisted, and 'False' on timeout, command failure,
+-- or SQLite contention/error.
 embedChunksOptionalStatus :: FilePath -> Embedder -> Id -> [Text] -> IO Bool
 embedChunksOptionalStatus path e i chunks = do
   start <- getMonotonicTimeNSec
@@ -442,15 +430,6 @@ embedChunksOptionalStatus path e i chunks = do
 embedOptionalWith :: FilePath -> Config -> Id -> Text -> IO ()
 embedOptionalWith path cfg i body =
   forM_ (embedderFromConfig cfg) $ \e -> embedOptional path e i body
-
--- | Load configuration within the optional operation's five-second deadline.
--- Once known, a shorter configured timeout is measured from the same start.
-embedOptionalFromConfig :: FilePath -> Id -> Text -> IO ()
-embedOptionalFromConfig path i body = do
-  start <- getMonotonicTimeNSec
-  void $ timeout (5000000 - 2 * cleanupWait) $ do
-    me <- loadEmbedder
-    forM_ me $ \e -> void (embedChunksSince start path e i (chunksFor e body))
 
 embedChunksSince :: Word64 -> FilePath -> Embedder -> Id -> [Text] -> IO Bool
 embedChunksSince start path e i chunks = do

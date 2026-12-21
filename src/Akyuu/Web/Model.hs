@@ -50,7 +50,7 @@ where
 
 import Akyuu.Cache (Correction (AddedByMeaning, MeaningUnavailable, PrefixOf, SpelledAs), Summary (sumAgent, sumCreated, sumFirstLine, sumKind))
 import Akyuu.Error (AkyuuError (RefFailed), describe, describeParse)
-import Akyuu.GC (Observed (now, storedAt), Policy (gracePeriod, keepGenerations, trashTTL), Reason (HeldByPin, HeldByRef, HeldByTemp, IsYoung, RetainedBy), Roots (rootPins, rootRefs, rootTemps), Tombstone (prunedAt), Why (whyIsNode, whyLive, whyPath, whyReasons))
+import Akyuu.GC (Observed (now, storedAt), Policy (gracePeriod, keepGenerations, trashTTL), Reason (HeldByPin, HeldByRef, HeldByTemp, IsYoung, RetainedBy), Roots (rootPins, rootRefs, rootTemps), Why (whyIsNode, whyLive, whyPath, whyReasons))
 import Akyuu.Graph (Dir (In, Out), EdgeType, Graph)
 import Akyuu.Graph qualified as Graph
 import Akyuu.Id (Id)
@@ -59,6 +59,7 @@ import Akyuu.Memory (Memory (memAgent, memBody, memCreated, memKind), edgeToHead
 import Akyuu.Ops (VerifyReport (badRefs, checkedObjects, corruptObjects, missingTargets, prunedTargets, refsToMissing, trashedTargets, unreadableObjects), verifyOk)
 import Akyuu.Query (Match (matchId, matchSnippet, matchSupersededBy), Neighbour (neighbourDir, neighbourId, neighbourKind), RefLink (linkDir, linkId, linkRef), SearchResult (context, corrections, matches))
 import Akyuu.Refs (Name, Ref (current, history), RefError, nameText)
+import Akyuu.Tombstone (Tombstone (prunedAt))
 import Data.Aeson (KeyValue ((.=)), Value (String), object)
 import Data.Aeson qualified as A
 import Data.List (sortOn)
@@ -109,7 +110,7 @@ data NodeStatus
 -- | The facts that 'graphView' needs. "Akyuu.Web.Read" fills them.
 data GraphData = GraphData
   { -- | The graph of the cache, with the objects of the store that the
-    -- cache does not have yet (see 'Akyuu.GC.snapshot').
+    -- cache does not have yet (see 'Akyuu.Snapshot.viewSnapshot').
     gdGraph :: Graph,
     -- | A summary of each memory that the graph has.
     gdSummaries :: Map Id Summary,

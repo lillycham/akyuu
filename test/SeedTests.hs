@@ -6,16 +6,20 @@ module SeedTests (seedTests, withDemo) where
 
 import Akyuu.Cache (cachedIds, closeCache, openCache)
 import Akyuu.Error (AkyuuError (BadInput))
-import Akyuu.GC (Tombstone, defaultPolicy)
+import Akyuu.GC (defaultPolicy)
 import Akyuu.GC qualified as GC
 import Akyuu.Graph qualified as Graph
 import Akyuu.Id (Id, render)
 import Akyuu.Memory (Memory (memAboutRefs))
 import Akyuu.Ops (Env (envCache, envRefs, envStore), VerifyReport (corruptObjects, missingTargets, prunedTargets), getMemory, verifyStore, withEnv)
+import Akyuu.Pins qualified as Pins
 import Akyuu.Refs (nameText, openRefs)
 import Akyuu.Seed (Demo (demoFork, demoGarbage, demoMissing, demoPinned, demoPruned, demoRefs, demoRetained, demoStored, demoTrashed, demoYoung), checkEmptyRoot, seedDemo)
+import Akyuu.Snapshot qualified as Snapshot
 import Akyuu.Store (openStore)
 import Akyuu.Store qualified as Store
+import Akyuu.Tombstone (Tombstone)
+import Akyuu.Tombstone qualified as Tombstone
 import Akyuu.Web.Api (WebRequest (WebRequest), WebResponse (resBody, resStatus), route, runEndpoint)
 import Akyuu.Web.Read (readBundle)
 import Control.Monad (forM_)
@@ -126,17 +130,17 @@ demoCases =
         withDemo $ \_ d env -> do
           let s = envStore env
           Store.exists s (demoPruned d) >>= (@?= Right False)
-          t <- right =<< GC.lookupTombstone s (demoPruned d)
+          t <- right =<< Tombstone.lookupTombstone s (demoPruned d)
           assertBool "no tombstone" (maybe False (const True) (t :: Maybe Tombstone)),
       testCase "the trashed memory is in trash and not in the store" $
         withDemo $ \_ d env -> do
           let s = envStore env
           Store.exists s (demoTrashed d) >>= (@?= Right False)
-          tr <- right =<< GC.listTrash s
+          tr <- right =<< Tombstone.listTrash s
           map fst tr @?= [demoTrashed d],
       testCase "the pin is there" $
         withDemo $ \_ d env ->
-          GC.listPins (envStore env) >>= (@?= Right (Set.singleton (demoPinned d))),
+          Pins.listPins (envStore env) >>= (@?= Right (Set.singleton (demoPinned d))),
       testCase "a GC plan now has exactly the garbage" $
         withDemo $ \_ d env -> do
           p <- right =<< GC.dryRun (envCache env) (envStore env) (envRefs env) defaultPolicy Set.empty
@@ -149,7 +153,7 @@ demoCases =
           corruptObjects v @?= [],
       testCase "the fork has two heads that supersede one memory" $
         withDemo $ \_ d env -> do
-          (g, _) <- right =<< GC.snapshot (envCache env) (envStore env)
+          (g, _) <- right =<< Snapshot.snapshot (envCache env) (envStore env)
           let (o, a, b) = demoFork d
           Graph.predecessors Graph.Supersedes o g @?= Set.fromList [a, b]
           assertBool "both are heads" (Set.fromList [a, b] `Set.isSubsetOf` Graph.heads g),
@@ -254,6 +258,6 @@ viewCases =
             other -> assertFailure (show other),
       testCase "the demo files exist where the layout says" $
         withDemo $ \root d env -> do
-          doesFileExist (GC.tombstonePath (envStore env) (demoPruned d)) >>= (@?= True)
+          doesFileExist (Tombstone.tombstonePath (envStore env) (demoPruned d)) >>= (@?= True)
           doesFileExist (root </> "pins" </> T.unpack (render (demoPinned d))) >>= (@?= True)
     ]

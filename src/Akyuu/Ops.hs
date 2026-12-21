@@ -89,8 +89,6 @@ module Akyuu.Ops
     initStore,
     policyRefOf,
     tiersRefOf,
-    resolvePolicyRef,
-    resolveTiersRef,
 
     -- * Status
     StatusReport (..),
@@ -1510,23 +1508,3 @@ refFromLoadedConfig :: (Config.Config -> Config.Sourced Text) -> Config.Config -
 refFromLoadedConfig _ _ (Just n) = Right n
 refFromLoadedConfig get c Nothing = let t = Config.sValue (get c) in first (BadName t) (Refs.mkName t)
 
--- | The ref of the policy of the store: the given name, then the variable
--- @AKYUU_POLICY_REF@, then @policy-ref@ of the config file, then
--- @policy/memory@ (see "Akyuu.Config").
-resolvePolicyRef :: Maybe Name -> IO (Either AkyuuError Name)
-resolvePolicyRef = refFromConfig Config.cfgPolicyRef
-
--- | The ref of the manifest of the tiers: the given name, then the variable
--- @AKYUU_TIERS_REF@, then @tiers-ref@ of the config file, then
--- @policy/tiers@.
-resolveTiersRef :: Maybe Name -> IO (Either AkyuuError Name)
-resolveTiersRef = refFromConfig Config.cfgTiersRef
-
--- | A ref name from an option, else from the config.
-refFromConfig :: (Config.Config -> Config.Sourced Text) -> Maybe Name -> IO (Either AkyuuError Name)
-refFromConfig _ (Just n) = pure (Right n)
-refFromConfig get Nothing = do
-  rc <- Config.loadConfig
-  pure $ case rc of
-    Left e -> Left (BadConfig (Config.describeConfigError e))
-    Right c -> refFromLoadedConfig get c Nothing

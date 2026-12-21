@@ -5,15 +5,15 @@ module WebTests (webTests, at, atKey, strings, treeOf) where
 import Akyuu.Cache (Summary (Summary, sumCreated), cachedIds)
 import Akyuu.Cache qualified as Cache
 import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadId, BadIdSpec, BadInput, CacheFailed, NoSuchPrefix, Pruned, StoreFailed), describe)
-import Akyuu.GC (Tombstone (Tombstone))
-import Akyuu.GC qualified as GC
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, singleton)
 import Akyuu.Id (Id, IdParseError (BadLength), hashBytes, render)
 import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), addMemory, setRefTo, supersedeMemory)
 import Akyuu.Query (SearchOptions (searchHops, searchLimit), defaultSearchOptions)
+import Akyuu.Pins qualified as Pins
 import Akyuu.Refs (Expected (MustBeAbsent), mkName)
 import Akyuu.Store (StoreError (NotFound))
 import Akyuu.Store qualified as Store
+import Akyuu.Tombstone (Tombstone (Tombstone))
 import Akyuu.Web.Api (Endpoint (CheckEndpoint, ExplainEndpoint, GraphEndpoint, MemoryEndpoint, PageEndpoint, PagesEndpoint, PlanEndpoint, RefsEndpoint, SearchEndpoint, StatsEndpoint, TrashEndpoint, VerifyEndpoint), RouteError (BadParam), WebRequest (WebRequest, reqQuery), WebResponse (resBody, resHeaders, resStatus), parseEndpoint, route, runEndpoint)
 import Akyuu.Web.Model (GraphData (GraphData, gdAboutRefs, gdCached, gdGraph, gdStore, gdSummaries, gdTombstones), GraphEdge (geDst, geSrc), GraphNode (gnId, gnInStore, gnStatus), GraphView (gvEdges, gvNodes, gvSeeds, gvTotalEdges, gvTotalNodes, gvTruncated), NodeStatus (HeadNode, MissingTarget, PrunedTarget, SupersededNode), Window (Window, winAll, winFocus, winHops, winLimit), defaultWindow, graphView, graphViewJSON, selectWindow)
 import Akyuu.Web.Page (dataMarker, fontsMarker, indexPage, scriptSafeJSON, vizPage)
@@ -400,7 +400,7 @@ smallStore env = do
   _ <- right =<< setRefTo env n MustBeAbsent v1
   v2 <- right =<< supersedeMemory env n (Just v1) (note "Lilly prefers Haskell and Nix." [])
   about <- right =<< addMemory env (note "The flake pins nixpkgs." [Edge About v2, Edge DerivedFrom (nid 7)])
-  right =<< GC.pin (envStore env) about
+  right =<< Pins.pin (envStore env) about
   _ <- right =<< Cache.sync (envCache env) (envStore env)
   pure (v1, v2, about)
 

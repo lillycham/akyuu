@@ -12,7 +12,7 @@
 -- * several kinds and agents, and refs with history.
 --
 -- It uses the functions of the library: 'Akyuu.Store.add',
--- 'Akyuu.Supersede.supersedeFrom', 'Akyuu.Refs.setRef', 'Akyuu.GC.pin' and
+-- 'Akyuu.Supersede.supersedeFrom', 'Akyuu.Refs.setRef', 'Akyuu.Pins.pin' and
 -- 'Akyuu.GC.sweep'. To make old objects without a wait, it gives them a
 -- @created@ time in the past and sets their file time to it. The prune uses
 -- 'Akyuu.GC.sweep' with a policy whose trash time is 0, and a run time one
@@ -26,13 +26,14 @@ module Akyuu.Seed
 where
 
 import Akyuu.Cache qualified as Cache
-import Akyuu.Error (AkyuuError (BadInput, BadName, CacheFailed, GCFailed, RefFailed, StoreFailed), fromBuild, fromSupersede)
+import Akyuu.Error (AkyuuError (BadInput, BadName, CacheFailed, RefFailed, StoreFailed), fromBuild, fromSupersede, gc, pins)
 import Akyuu.GC (Policy (trashTTL), defaultPolicy)
 import Akyuu.GC qualified as GC
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes))
 import Akyuu.Id (Id, hashBytes, render)
 import Akyuu.NewMemory (NewMemory (NewMemory), buildMemory)
 import Akyuu.Ops (Env (envCache, envRefs, envStore), withEnv)
+import Akyuu.Pins qualified as Pins
 import Akyuu.Refs (Expected (MustBeAbsent), Name, mkName)
 import Akyuu.Refs qualified as Refs
 import Akyuu.Store qualified as Store
@@ -228,7 +229,7 @@ fill now env = do
 
   -- A decision that only a pin keeps.
   p1 <- old (day 6) "decision" "me" [] "Decision: the store is plain text. It never uses a binary format."
-  withExceptT GCFailed (ExceptT (GC.pin s p1))
+  pins (Pins.pin s p1)
 
   -- An edge to an object that was never stored.
   let never = hashBytes "This memory was never stored."
@@ -257,10 +258,10 @@ fill now env = do
   -- Delete t0: move it to trash, then delete it from trash. The second run
   -- uses a trash time of 0, one second later, so it leaves a tombstone now.
   let prune = defaultPolicy {trashTTL = 0}
-  _ <- withExceptT GCFailed (ExceptT (GC.sweep s prune now (Set.singleton t0)))
-  _ <- withExceptT GCFailed (ExceptT (GC.sweep s prune (addUTCTime 1 now) Set.empty))
+  _ <- gc (GC.sweep s prune now (Set.singleton t0))
+  _ <- gc (GC.sweep s prune (addUTCTime 1 now) Set.empty)
   -- Move t2 to trash, with the default trash time of seven days.
-  _ <- withExceptT GCFailed (ExceptT (GC.sweep s defaultPolicy now (Set.singleton t2)))
+  _ <- gc (GC.sweep s defaultPolicy now (Set.singleton t2))
 
   _ <- withExceptT CacheFailed (ExceptT (Cache.sync (envCache env) s))
   stored <- withExceptT StoreFailed (ExceptT (Store.list s))

@@ -2,13 +2,16 @@
 
 module GCTests (gcTests) where
 
-import Akyuu.Cache (Cache, cachedIds, closeCache, openCache)
-import Akyuu.GC (GCError (CorruptTombstone, GCLocked, GCRefs), Observed (Observed), Policy (Policy, gracePeriod, keepGenerations, trashTTL), Reason (HeldByPin, HeldByRef, HeldByTemp, IsYoung, RetainedBy), Roots (Roots, rootPins, rootRefs, rootTemps), RunReport (planned, swept), SweepReport (SweepReport, deleted, trashed), Tombstone (Tombstone), TombstoneParseError (BadTombstone, TombstoneNotUtf8), Why (Why, whyIsNode, whyLive, whyPath, whyReasons), allRoots, collect, defaultPolicy, dryRun, explain, explainAll, listPins, listTombstones, listTrash, lookupTombstone, parseTombstone, pin, pinPath, plan, readRoots, recheck, renderTombstone, snapshot, sweep, sweepAndSync, tombstonePath, unpin, withGCLock)
+import Akyuu.Cache (Cache, cachedIds, closeCache, openCache, sync)
+import Akyuu.GC (GCError (GCLocked, GCRefs), Observed (Observed), Policy (Policy, gracePeriod, keepGenerations, trashTTL), Reason (HeldByPin, HeldByRef, HeldByTemp, IsYoung, RetainedBy), Roots (Roots, rootPins, rootRefs, rootTemps), RunReport (planned, swept), SweepReport (SweepReport, deleted, trashed), Why (Why, whyIsNode, whyLive, whyPath, whyReasons), allRoots, collect, defaultPolicy, dryRun, explain, explainAll, plan, readRoots, recheck, sweep, withGCLock)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph, nodes, reachable, retains, singleton, successors)
 import Akyuu.Id (Id)
 import Akyuu.Memory (Memory)
+import Akyuu.Pins (listPins, pin, pinPath, unpin)
 import Akyuu.Refs (Expected (Unchecked), RefError (CorruptRef), Refs, mkName, openRefs, refPath, setRef)
 import Akyuu.Store (Store, add, objectPath, openStore, trashPath)
+import Akyuu.Snapshot (snapshot)
+import Akyuu.Tombstone (Tombstone (Tombstone), TombstoneError (TombstoneCorrupt), TombstoneParseError (BadTombstone, TombstoneNotUtf8), listTombstones, listTrash, lookupTombstone, parseTombstone, renderTombstone, tombstonePath)
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (bracket)
@@ -320,7 +323,7 @@ tombstoneTests =
         withEnv $ \s _ _ dir -> do
           createDirectoryIfMissing True (dir </> "tombstones")
           BS.writeFile (tombstonePath s a) "junk"
-          lookupTombstone s a >>= (@?= Left (CorruptTombstone a (BadTombstone "junk")))
+          lookupTombstone s a >>= (@?= Left (TombstoneCorrupt a (BadTombstone "junk")))
     ]
 
 -- Listings -------------------------------------------------------------
@@ -353,7 +356,7 @@ listingTests =
         withEnv $ \s _ _ dir -> do
           createDirectoryIfMissing True (dir </> "tombstones")
           BS.writeFile (tombstonePath s a) "junk"
-          listTombstones s >>= (@?= Left (CorruptTombstone a (BadTombstone "junk")))
+          listTombstones s >>= (@?= Left (TombstoneCorrupt a (BadTombstone "junk")))
     ]
 
 -- Pins -----------------------------------------------------------------
@@ -501,15 +504,7 @@ sweepTests =
       testCase "sweep skips an object that is not in the store" $
         withEnv $ \s _ _ _ -> do
           t <- later
-          sweep s zeroGen t (Set.singleton a) >>= (@?= Right (SweepReport [] [])),
-      testCase "sweepAndSync makes the cache forget the swept objects" $
-        withEnv $ \s rs cache _ -> do
-          (i, j) <- supersededPair s rs
-          t <- later
-          _ <- gcOnce s rs cache zeroGen t
-          ids <- right =<< cachedIds cache
-          ids @?= Set.singleton j
-          Set.member i ids @?= False
+          sweep s zeroGen t (Set.singleton a) >>= (@?= Right (SweepReport [] []))
     ]
 
 -- A whole run ----------------------------------------------------------
@@ -710,7 +705,8 @@ gcOnce s rs cache p t = do
   (g, ages) <- right =<< snapshot cache s
   r <- right =<< readRoots p rs s
   let doomed = plan p (Observed t ages) r g
-  (rep, _) <- right =<< sweepAndSync cache s p t doomed
+  rep <- right =<< sweep s p t doomed
+  _ <- right =<< sync cache s
   pure (doomed, rep)
 
 -- Every file under a directory, with its content, in order. The cache files

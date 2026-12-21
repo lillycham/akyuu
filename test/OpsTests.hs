@@ -6,7 +6,7 @@ import Akyuu.Amend (Edit (Append, Replace))
 import Akyuu.Cache qualified as Cache
 import Akyuu.Check qualified as Check
 import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadField, BadIdSpec, BadInput, GCFailed, NoRoot, NoSuchPrefix, Pruned, RefFailed, RootMissing, StoreFailed), describe, fromSupersede)
-import Akyuu.GC (Policy (gracePeriod, keepGenerations, trashTTL), Tombstone (Tombstone), defaultPolicy)
+import Akyuu.GC (Policy (gracePeriod, keepGenerations, trashTTL), defaultPolicy)
 import Akyuu.GC qualified as GC
 import Akyuu.Graph (Dir (In, Out), Edge (Edge), EdgeType (About, Refines, Supersedes))
 import Akyuu.Id (Id, render)
@@ -23,6 +23,7 @@ import Akyuu.Refs qualified as Refs
 import Akyuu.Store (StoreError (NotFound), objectPath)
 import Akyuu.Store qualified as Store
 import Akyuu.Supersede (SupersedeError (SupersedeRef, SupersedeStore))
+import Akyuu.Tombstone (Tombstone (Tombstone))
 import Akyuu.Web.Model qualified as Web
 import Akyuu.Web.Read qualified as Web
 import Control.Concurrent (forkIO)
@@ -292,8 +293,8 @@ opCases =
           let p = defaultPolicy {gracePeriod = 0, trashTTL = 0, keepGenerations = 0}
               doomed = Set.singleton v1
           -- The first run moves v1 to trash. The second one deletes it.
-          _ <- right =<< GC.sweepAndSync (envCache env) (envStore env) p (addUTCTime 2 now) doomed
-          _ <- right =<< GC.sweepAndSync (envCache env) (envStore env) p (addUTCTime 4 now) Set.empty
+          _ <- right =<< GC.sweep (envStore env) p (addUTCTime 2 now) doomed
+          _ <- right =<< GC.sweep (envStore env) p (addUTCTime 4 now) Set.empty
           r <- getMemory env v1
           case r of
             Left e@(Pruned i _ newer) -> do

@@ -5,7 +5,7 @@
 -- 'Akyuu.Cache.sync'. The health view shows the drift between the cache and
 -- the store, and a sync would hide it. The graph comes from the cache and
 -- from the objects of the store that the cache does not have yet, as in
--- 'Akyuu.GC.snapshot', so a stale cache does not hide a new memory.
+-- 'Akyuu.Snapshot.viewSnapshot', so a stale cache does not hide a new memory.
 --
 -- The search is the one exception to "the store is the truth": the text
 -- index is in the cache, so a memory that the cache does not have yet is not
