@@ -7,6 +7,11 @@
 # they test the web view and versioning, and skip those checks if the tool is
 # missing.
 
+# A Nix build exports a variable with the name out. If it stays exported, each
+# command that a check runs gets the last output in its environment, and Linux
+# refuses to start a command when that is large.
+unset out err rc
+
 n_pass=0
 n_fail=0
 n_xfail=0
