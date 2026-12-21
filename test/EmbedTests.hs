@@ -3,7 +3,7 @@
 module EmbedTests (embedTests) where
 
 import Akyuu.Config (Config (cfgEmbed), EmbedSettings (esCommand, esCommandEnv, esKey, esQueryPrefix), loadConfigWithEnv)
-import Akyuu.Embed (Embedder (Embedder, embArgs, embDocumentPrefix, embMaxChars, embQueryPrefix, embTimeout), Role (Document, QueryText), chunkText, closeVectors, cosine, decodeVector, encodeVector, fingerprint, fuse, loadVectors, openVectors, parseVector, pruneVectors, putVectors, putVectorsWithFingerprint, rankBySimilarity, recordFingerprint, runEmbedder, storedFingerprint)
+import Akyuu.Embed (Embedder (Embedder, embArgs, embDocumentPrefix, embMaxChars, embQueryPrefix, embTimeout), Role (Document, QueryText), Vector, chunkText, closeVectors, cosine, decodeVector, encodeVector, fingerprint, fuse, loadVectors, openVectors, parseVector, pruneVectors, putVectors, putVectorsWithFingerprint, rankBySimilarity, recordFingerprint, runEmbedder, storedFingerprint)
 import Akyuu.Embed qualified
 import Akyuu.EmbedQueue (offer, settleSmall, withEmbedQueue, withEmbedQueueOptions)
 import Akyuu.Fs (ignoreIO)
@@ -23,6 +23,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (diffUTCTime, getCurrentTime)
+import Data.Vector.Unboxed qualified as V
 import Database.SQLite.Simple (execute_, withConnection)
 import OpsTests (note, withOpsEnv)
 import Support (nid, right, withTempDir)
@@ -54,26 +55,26 @@ pureCases =
   testGroup
     "vectors"
     [ testCase "cosine of the same direction is 1, of a right angle 0, of nothing 0" $ do
-        abs (cosine [1, 2, 3] [2, 4, 6] - 1) < 1e-9 @?= True
-        cosine [1, 0] [0, 1] @?= 0
-        cosine [0, 0] [1, 1] @?= 0
-        cosine [1, 0] [1, 0, 0] @?= 0,
+        abs (cosine (vec [1, 2, 3]) (vec [2, 4, 6]) - 1) < 1e-9 @?= True
+        cosine (vec [1, 0]) (vec [0, 1]) @?= 0
+        cosine (vec [0, 0]) (vec [1, 1]) @?= 0
+        cosine (vec [1, 0]) (vec [1, 0, 0]) @?= 0,
       testCase "a vector survives encode and decode" $
-        decodeVector (encodeVector [0.5, -1.25, 3, 1e-3]) @?= Just [0.5, -1.25, 3, 1e-3],
+        decodeVector (encodeVector (vec [0.5, -1.25, 3, 1e-3])) @?= Just (vec [0.5, -1.25, 3, 1e-3]),
       testCase "bytes of the wrong length are no vector" $
         decodeVector "abc" @?= Nothing,
       testCase "four output shapes are read" $ do
-        parseVector "[1, 2.5]" @?= Right [1, 2.5]
-        parseVector "{\"embedding\": [1, 2]}" @?= Right [1, 2]
-        parseVector "{\"embeddings\": [[3, 4]]}" @?= Right [3, 4]
-        parseVector "{\"data\": [{\"embedding\": [5, 6], \"index\": 0}], \"model\": \"m\"}" @?= Right [5, 6],
+        parseVector "[1, 2.5]" @?= Right (vec [1, 2.5])
+        parseVector "{\"embedding\": [1, 2]}" @?= Right (vec [1, 2])
+        parseVector "{\"embeddings\": [[3, 4]]}" @?= Right (vec [3, 4])
+        parseVector "{\"data\": [{\"embedding\": [5, 6], \"index\": 0}], \"model\": \"m\"}" @?= Right (vec [5, 6]),
       testCase "output that is not a vector is an error" $ do
         assertBool "not json" (isLeft (parseVector "hello"))
         assertBool "empty" (isLeft (parseVector "[]"))
         assertBool "words" (isLeft (parseVector "[\"a\"]"))
         assertBool "object" (isLeft (parseVector "{\"x\": 1}")),
       testCase "similarity ranks the nearest first and leaves out other lengths" $
-        map fst (rankBySimilarity [1, 0] [(nid 1, [0, 1]), (nid 2, [1, 0.1]), (nid 3, [1, 0, 0])]) @?= [nid 2, nid 1],
+        map fst (rankBySimilarity (vec [1, 0]) [(nid 1, vec [0, 1]), (nid 2, vec [1, 0.1]), (nid 3, vec [1, 0, 0])]) @?= [nid 2, nid 1],
       testCase "fusion puts what both lists have first" $
         fuse [[nid 1, nid 2, nid 3], [nid 3, nid 4, nid 1]] @?= [nid 1, nid 3, nid 2, nid 4]
     ]
@@ -103,8 +104,11 @@ fake :: Text -> IO Embedder
 fake c = (\env -> Embedder c "fake" 5 4000 "" "" Nothing [] env "test") <$> getEnvironment
 
 -- Run a fake command.
-runFake :: Text -> Role -> Text -> IO (Either Text [Float])
+runFake :: Text -> Role -> Text -> IO (Either Text Vector)
 runFake c role t = fake c >>= \e -> runEmbedder e role t
+
+vec :: [Float] -> Vector
+vec = V.fromList
 
 commandCases :: TestTree
 commandCases =
@@ -112,15 +116,15 @@ commandCases =
     "the command"
     [ testCase "the text goes in on stdin, the role goes in the environment" $ do
         r <- runFake "if [ \"$AKYUU_EMBED_ROLE\" = query ]; then echo '[9]'; else printf '[%s]' $(wc -c); fi" Document "abcd"
-        r @?= Right [4]
+        r @?= Right (vec [4])
         q <- runFake "if [ \"$AKYUU_EMBED_ROLE\" = query ]; then echo '[9]'; fi" QueryText "x"
-        q @?= Right [9],
+        q @?= Right (vec [9]),
       testCase "akyuu puts the prefix of the role before the text" $ do
         e <- (\x -> x {embQueryPrefix = "q: ", embDocumentPrefix = "document: "}) <$> fake "printf '[%s]' $(wc -c)"
         d <- runEmbedder e Document "abcd"
-        d @?= Right [14]
+        d @?= Right (vec [14])
         q <- runEmbedder e QueryText "abcd"
-        q @?= Right [7],
+        q @?= Right (vec [7]),
       testCase "a failing command is a Left, not an exception" $ do
         r <- runFake "exit 3" Document "x"
         assertBool "left" (isLeft r)
@@ -156,7 +160,7 @@ commandCases =
                 pure ()
           e <- fake command
           bracket_ (pure ()) cleanup $ do
-            runEmbedder e Document "x" >>= (@?= Right [1])
+            runEmbedder e Document "x" >>= (@?= Right (vec [1]))
             awaitFile alive
             readFile alive >>= (@?= "alive"),
       testCase "a failed command still stops its detached-stdio background children" $
@@ -226,7 +230,7 @@ commandCases =
           flip finally (ignoreIO (hClose rHandle) >> ignoreIO (closeFd wFd)) $
             bracket_ (pure ()) cleanup $ do
               r <- runEmbedder e Document "x"
-              r @?= Right [1]
+              r @?= Right (vec [1])
               awaitFile ready
               -- Close parent's write end. If the detached child inherited wFd,
               -- reading rHandle would block instead of seeing EOF immediately.
@@ -251,21 +255,21 @@ tableCases =
     [ testCase "a vector is kept for its model only" $
         withOpsEnv $ \dir _ -> do
           vs <- right =<< openVectors (dir </> "embeddings.sqlite")
-          putVectors vs "m1" (nid 1) [[1, 2]]
-          putVectors vs "m2" (nid 1) [[3]]
-          putVectors vs "m1" (nid 1) [[5, 6], [7, 8]]
-          loadVectors vs "m1" >>= (@?= [(nid 1, [5, 6]), (nid 1, [7, 8])])
-          loadVectors vs "m2" >>= (@?= [(nid 1, [3])])
+          putVectors vs "m1" (nid 1) [vec [1, 2]]
+          putVectors vs "m2" (nid 1) [vec [3]]
+          putVectors vs "m1" (nid 1) [vec [5, 6], vec [7, 8]]
+          loadVectors vs "m1" >>= (@?= [(nid 1, vec [5, 6]), (nid 1, vec [7, 8])])
+          loadVectors vs "m2" >>= (@?= [(nid 1, vec [3])])
           closeVectors vs,
       testCase "prune removes other models and memories that are gone" $
         withOpsEnv $ \dir _ -> do
           vs <- right =<< openVectors (dir </> "embeddings.sqlite")
-          putVectors vs "m1" (nid 1) [[1]]
-          putVectors vs "m1" (nid 2) [[1]]
-          putVectors vs "m2" (nid 1) [[1]]
+          putVectors vs "m1" (nid 1) [vec [1]]
+          putVectors vs "m1" (nid 2) [vec [1]]
+          putVectors vs "m2" (nid 1) [vec [1]]
           n <- pruneVectors vs "m1" (Set.singleton (nid 1))
           n @?= 2
-          loadVectors vs "m1" >>= (@?= [(nid 1, [1])])
+          loadVectors vs "m1" >>= (@?= [(nid 1, vec [1])])
           loadVectors vs "m2" >>= (@?= [])
           closeVectors vs,
       testCase "the first fingerprint of a key stays, and prune keeps only the key in use" $
@@ -283,8 +287,8 @@ tableCases =
       testCase "putVectorsWithFingerprint writes chunks and fingerprint atomically" $
         withOpsEnv $ \dir _ -> do
           vs <- right =<< openVectors (dir </> "embeddings.sqlite")
-          putVectorsWithFingerprint vs "m1" "fp-atomic" (nid 1) [[1, 2], [3, 4]]
-          loadVectors vs "m1" >>= (@?= [(nid 1, [1, 2]), (nid 1, [3, 4])])
+          putVectorsWithFingerprint vs "m1" "fp-atomic" (nid 1) [vec [1, 2], vec [3, 4]]
+          loadVectors vs "m1" >>= (@?= [(nid 1, vec [1, 2]), (nid 1, vec [3, 4])])
           storedFingerprint vs "m1" >>= (@?= Just "fp-atomic")
           closeVectors vs
     ]
@@ -302,7 +306,7 @@ chunkCases =
       testCase "a paragraph longer than a chunk is cut" $
         chunkText 4 "abcdefghij" @?= ["abcd", "efgh", "ij"],
       testCase "the best chunk of a memory gives its rank, and it appears once" $
-        rankBySimilarity [1, 0] [(nid 1, [0, 1]), (nid 1, [1, 0]), (nid 2, [1, 1])] @?= [(nid 1, 1), (nid 2, cosine [1, 0] [1, 1])]
+        rankBySimilarity (vec [1, 0]) [(nid 1, vec [0, 1]), (nid 1, vec [1, 0]), (nid 2, vec [1, 1])] @?= [(nid 1, 1), (nid 2, cosine (vec [1, 0]) (vec [1, 1]))]
     ]
 
 -- Shell paths in these tests can contain spaces or apostrophes.
@@ -355,7 +359,7 @@ optionalCases =
             loadVectors vs "fake" >>= (@?= []),
       testCase "explicit embedding retains a separate timeout for each chunk" $ do
         e <- (\x -> x {embTimeout = 1, embMaxChars = 4}) <$> fake "cat >/dev/null; sleep 0.4; echo '[1]'"
-        Akyuu.Embed.embedText e Document "abcdefghijkl" >>= (@?= Right [[1], [1], [1]]),
+        Akyuu.Embed.embedText e Document "abcdefghijkl" >>= (@?= Right [vec [1], vec [1], vec [1]]),
       testCase "vector write contention cannot add a SQLite busy wait to the deadline" $
         withTempDir $ \dir -> do
           let path = dir </> "embeddings.sqlite"
@@ -395,7 +399,7 @@ queueCases =
             accepted <- offer q (nid 7) "hello world"
             accepted @?= True
           bracket (right =<< openVectors vecPath) closeVectors $ \vs ->
-            loadVectors vs "fake" >>= (@?= [(nid 7, [1, 2])]),
+            loadVectors vs "fake" >>= (@?= [(nid 7, vec [1, 2])]),
       testCase "settleSmall skips waiting when backlog exceeds threshold" $
         withTempDir $ \dir -> do
           let vecPath = dir </> "embeddings.sqlite"

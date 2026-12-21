@@ -54,7 +54,7 @@ module Akyuu.Related
   )
 where
 
-import Akyuu.Embed (Vector, cosine)
+import Akyuu.Embed (Vector, cosine, cosineWithNorms, norm)
 import Akyuu.Refs (Name, nameText)
 import Data.Char (isAlphaNum)
 import Data.List (find, sortOn)
@@ -65,6 +65,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Vector.Unboxed qualified as V
 
 -- Input ----------------------------------------------------------------
 
@@ -103,15 +104,15 @@ topicVector :: [Vector] -> Maybe Vector
 topicVector chunks = case mapMaybe unit chunks of
   [] -> Nothing
   us@(u : _) ->
-    let same = filter ((== length u) . length) us
-     in Just (map (/ fromIntegral (length same)) (foldr1 (zipWith (+)) same))
+    let same = filter ((== V.length u) . V.length) us
+     in Just (V.map (/ fromIntegral (length same)) (foldr1 (V.zipWith (+)) same))
 
 unit :: Vector -> Maybe Vector
 unit v
-  | norm == 0 = Nothing
-  | otherwise = Just (map (/ realToFrac norm) v)
+  | n == 0 = Nothing
+  | otherwise = Just (V.map (/ realToFrac n) v)
   where
-    norm = sqrt (sum [realToFrac x * realToFrac x | x <- v]) :: Double
+    n = norm v
 
 -- Ranking --------------------------------------------------------------
 
@@ -121,28 +122,22 @@ unit v
 data Stats = Stats Double Double
 
 -- | The mean and the spread of the cosine of every pair of topics that have
--- a vector. Each vector's length and norm are computed once. Welford's
+-- a vector. The norm of each vector is computed once. Welford's
 -- recurrence avoids retaining the quadratic list of pair similarities.
 similarityStats :: [Topic] -> Stats
 similarityStats topics = case pairs prepared (0, 0, 0) of
   (0, _, _) -> Stats 0 0
   (n, m, m2) -> Stats m (sqrt (max 0 (m2 / n)))
   where
-    prepared = [(v, length v, sqrt (foldl' sumSq 0 v)) | Just v <- map rtVector topics]
-    sumSq s x = s + realToFrac x * realToFrac x
+    prepared = [(v, norm v) | Just v <- map rtVector topics]
     pairs [] acc = acc
     pairs (u : rest) acc = pairs rest (foldl' (sample u) acc rest)
     sample u (!n, !m, !m2) v =
-      let !x = pairCosine u v
+      let !x = cosineWithNorms u v
           !n' = n + 1
           !delta = x - m
           !m' = m + delta / n'
        in (n', m', m2 + delta * (x - m'))
-    pairCosine (a, la, na) (b, lb, nb)
-      | la /= lb || na == 0 || nb == 0 = 0
-      | otherwise = dot 0 a b / (na * nb)
-    dot !s (a : as) (b : bs) = dot (s + realToFrac a * realToFrac b) as bs
-    dot !s _ _ = s
 
 -- | The cosine in units of the spread. With no spread, nothing stands out.
 zScore :: Stats -> Double -> Double

@@ -55,6 +55,7 @@ library
                  , network
                  , process
                  , streaming-commons
+                 , vector
                  , wai
                  , warp
 
@@ -203,6 +204,7 @@ test-suite akyuu-test
                     , text
                     , time
                     , unix
+                    , vector
 
 benchmark akyuu-sync-bench
     import:           shared

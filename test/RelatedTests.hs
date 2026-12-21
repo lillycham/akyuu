@@ -2,13 +2,13 @@
 
 module RelatedTests (relatedTests) where
 
-import Akyuu.Embed (Vector)
 import Akyuu.Refs (Name, mkName, nameText)
 import Akyuu.Related (Config (Config), Reason (Linked, Mentioned, SimilarText), Related (relName, relReason, relScore), Topic (Topic, rtLinks, rtName, rtText), defaultConfig, mentions, relatedLimit, relatedTo, similarityStats, topicVector)
 import Control.Monad (forM)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Vector.Unboxed qualified as V
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, testCase, (@?=))
 import Test.Tasty.QuickCheck (Gen, choose, conjoin, forAll, oneof, shuffle, sublistOf, testProperty, vectorOf, (===))
@@ -31,8 +31,8 @@ name :: Text -> Name
 name = either (error . show) id . mkName
 
 -- A topic with a vector (or none), the topics its memory links to, and a text.
-topic :: Text -> Maybe Vector -> [Text] -> Text -> Topic
-topic n v links = Topic (name n) v (Set.fromList (map name links))
+topic :: Text -> Maybe [Float] -> [Text] -> Text -> Topic
+topic n v links = Topic (name n) (V.fromList <$> v) (Set.fromList (map name links))
 
 -- Change one topic of a list.
 adjust :: Text -> (Topic -> Topic) -> [Topic] -> [Topic]
@@ -268,19 +268,22 @@ siblingCases =
 
 -- The vector of a topic ---------------------------------------------------
 
+meanOf :: [[Float]] -> Maybe [Float]
+meanOf = fmap V.toList . topicVector . map V.fromList
+
 vectorCases :: TestTree
 vectorCases =
   testGroup
     "topicVector"
     [ testCase "it is the mean of the unit vectors of the chunks" $
-        topicVector [[2, 0], [0, 3]] @?= Just [0.5, 0.5],
+        meanOf [[2, 0], [0, 3]] @?= Just [0.5, 0.5],
       testCase "no chunk gives nothing" $
-        topicVector [] @?= Nothing,
+        meanOf [] @?= Nothing,
       testCase "a chunk of zeros is left out" $ do
-        topicVector [[0, 0]] @?= Nothing
-        topicVector [[0, 0], [3, 0]] @?= Just [1, 0],
+        meanOf [[0, 0]] @?= Nothing
+        meanOf [[0, 0], [3, 0]] @?= Just [1, 0],
       testCase "a chunk of another length is left out" $
-        topicVector [[1, 0], [0, 1, 0]] @?= Just [1, 0]
+        meanOf [[1, 0], [0, 1, 0]] @?= Just [1, 0]
     ]
 
 -- Properties ------------------------------------------------------------------
@@ -294,7 +297,7 @@ genTopics = do
     v <- oneof [pure Nothing, Just <$> vectorOf 3 (choose (-1, 1))]
     links <- Set.fromList <$> sublistOf ns
     said <- sublistOf ns
-    pure (Topic nm v links (T.unwords (map nameText said)))
+    pure (Topic nm (V.fromList <$> v) links (T.unwords (map nameText said)))
 
 propertyCases :: TestTree
 propertyCases =

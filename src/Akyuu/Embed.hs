@@ -21,6 +21,8 @@ module Akyuu.Embed
   ( -- * Vectors
     Vector,
     cosine,
+    cosineWithNorms,
+    norm,
     encodeVector,
     decodeVector,
     parseVector,
@@ -77,6 +79,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Builder (floatLE, toLazyByteString)
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
+import Data.ByteString.Unsafe qualified as BS
 import Data.Char (isAlphaNum)
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
@@ -87,10 +90,11 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
+import Data.Vector.Unboxed qualified as V
 import Data.Word (Word64)
 import Database.SQLite.Simple (Connection, Only (Only), SQLError, close, execute, execute_, open, query, query_, withImmediateTransaction)
 import GHC.Clock (getMonotonicTimeNSec)
-import GHC.Float (castWord32ToFloat)
+import GHC.Float (castWord32ToFloat, float2Double)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
 import System.IO (hClose, hSetBinaryMode)
@@ -100,37 +104,53 @@ import System.Posix.Types (ProcessID)
 import System.Process (CreateProcess (close_fds, create_group, env, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe), createProcess, getPid, getProcessExitCode, proc)
 import System.Timeout (timeout)
 
--- | A vector of one model.
-type Vector = [Float]
+-- | A vector of one model, unboxed: a search reads every number of every
+-- vector of the store.
+type Vector = V.Vector Float
 
 -- Pure parts -----------------------------------------------------------
 
 -- | The cosine similarity of two vectors, from -1 to 1. A zero vector, and
 -- vectors of two lengths, give 0. This function is pure.
 cosine :: Vector -> Vector -> Double
-cosine a b
-  | length a /= length b || na == 0 || nb == 0 = 0
-  | otherwise = dot / (sqrt na * sqrt nb)
+cosine a b = cosineWithNorms (a, norm a) (b, norm b)
+
+-- | 'cosine' of two vectors with their lengths ('norm'), for a caller that
+-- compares one vector with many.
+cosineWithNorms :: (Vector, Double) -> (Vector, Double) -> Double
+cosineWithNorms (a, na) (b, nb)
+  | V.length a /= V.length b || na == 0 || nb == 0 = 0
+  | otherwise = dot a b / (na * nb)
+
+-- | The length of a vector as a direction in space.
+norm :: Vector -> Double
+norm v = sqrt (dot v v)
+
+-- The sum is in Double: the error of a Float sum grows with the length. This
+-- is the inner loop of a search, and a fold over 'V.zipWith' is much slower.
+dot :: Vector -> Vector -> Double
+dot a b = go 0 0
   where
-    dot = foldl' (+) 0 (zipWith (\x y -> realToFrac x * realToFrac y) a b)
-    na = sumSq a
-    nb = sumSq b
-    sumSq = foldl' (\s x -> s + realToFrac x * realToFrac x) (0 :: Double)
+    n = min (V.length a) (V.length b)
+    go :: Int -> Double -> Double
+    go !i !s
+      | i >= n = s
+      | otherwise = go (i + 1) (s + float2Double (V.unsafeIndex a i) * float2Double (V.unsafeIndex b i))
 
 -- | A vector as bytes: 4 bytes for each number, little-endian IEEE 754.
 encodeVector :: Vector -> ByteString
-encodeVector = BL.toStrict . toLazyByteString . foldMap floatLE
+encodeVector = BL.toStrict . toLazyByteString . foldMap floatLE . V.toList
 
 -- | The inverse of 'encodeVector'. 'Nothing' if the length is not a multiple
 -- of 4.
 decodeVector :: ByteString -> Maybe Vector
 decodeVector bs
   | BS.length bs `mod` 4 /= 0 = Nothing
-  | otherwise = Just (go (BS.unpack bs))
+  | otherwise = Just (V.generate (BS.length bs `div` 4) number)
   where
-    go (a : b : c : d : rest) = castWord32ToFloat (w a 0 .|. w b 8 .|. w c 16 .|. w d 24) : go rest
-    go _ = []
-    w x s = fromIntegral x `shiftL` s
+    number n = castWord32ToFloat (byte 0 .|. byte 1 .|. byte 2 .|. byte 3)
+      where
+        byte k = fromIntegral (BS.unsafeIndex bs (4 * n + k)) `shiftL` (8 * k)
 
 -- | Read the output of a command. Four shapes are accepted, so that the
 -- answer of a model server can be used as it is:
@@ -147,7 +167,7 @@ parseVector bs = case A.eitherDecodeStrict bs of
   Right v -> maybe (Left "The embedding command printed JSON that has no vector.") nonEmpty (find' v)
   where
     nonEmpty [] = Left "The embedding command printed an empty vector."
-    nonEmpty xs = Right xs
+    nonEmpty xs = Right (V.fromList xs)
     find' v = case v of
       Array xs | all isNum xs -> nums xs
       Object o ->
@@ -174,16 +194,10 @@ parseVector bs = case A.eitherDecodeStrict bs of
 -- appears once, with the best of them.
 rankBySimilarity :: Vector -> [(Id, Vector)] -> [(Id, Double)]
 rankBySimilarity q vs =
-  sortOn (\(i, s) -> (Down s, i)) (Map.toList (Map.fromListWith max [(i, sim v) | (i, v) <- vs, length v == lq]))
+  sortOn (\(i, s) -> (Down s, i)) (Map.toList (Map.fromListWith max [(i, sim v) | (i, v) <- vs, V.length v == V.length q]))
   where
-    lq = length q
-    nq = sqrt (foldl' (\s x -> s + realToFrac x * realToFrac x) (0 :: Double) q)
-    sim v
-      | nq == 0 || nv == 0 = 0
-      | otherwise = dot / (nq * sqrt nv)
-      where
-        dot = foldl' (+) 0 (zipWith (\x y -> realToFrac x * realToFrac y) q v)
-        nv = foldl' (\s x -> s + realToFrac x * realToFrac x) (0 :: Double) v
+    query' = (q, norm q)
+    sim v = cosineWithNorms query' (v, norm v)
 
 -- | The most chunks of one memory that get a vector. A longer memory is
 -- embedded from its start: that is its first 'maxChunks' chunks.
@@ -525,7 +539,7 @@ insertChunks :: Connection -> Text -> Id -> [Vector] -> IO ()
 insertChunks c model i vs = do
   execute c "DELETE FROM chunks WHERE id = ? AND model = ?" (Id.render i, model)
   forM_ (zip [0 :: Int ..] vs) $ \(k, v) ->
-    execute c "INSERT INTO chunks (id, model, chunk, dim, vec) VALUES (?, ?, ?, ?, ?)" (Id.render i, model, k, length v, encodeVector v)
+    execute c "INSERT INTO chunks (id, model, chunk, dim, vec) VALUES (?, ?, ?, ?, ?)" (Id.render i, model, k, V.length v, encodeVector v)
 
 -- | Remove the vectors of other models, and of memories that are not in the
 -- set (GC deleted them). Returns the number of rows removed.
