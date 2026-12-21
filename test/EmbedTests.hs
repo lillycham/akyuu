@@ -31,7 +31,7 @@ import System.Directory (doesFileExist)
 import System.Environment (getEnvironment)
 import System.FilePath ((</>))
 import System.IO (hClose)
-import System.Posix.IO (closeFd, createPipe, fdToHandle)
+import System.Posix.IO (createPipe, fdToHandle)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
@@ -227,14 +227,17 @@ commandCases =
           e <- fake command
           (rFd, wFd) <- createPipe
           rHandle <- fdToHandle rFd
-          flip finally (ignoreIO (hClose rHandle) >> ignoreIO (closeFd wFd)) $
+          -- A handle, because it is closed twice. Another test can own the
+          -- number of a closed descriptor.
+          wHandle <- fdToHandle wFd
+          flip finally (ignoreIO (hClose rHandle) >> ignoreIO (hClose wHandle)) $
             bracket_ (pure ()) cleanup $ do
               r <- runEmbedder e Document "x"
               r @?= Right (vec [1])
               awaitFile ready
-              -- Close parent's write end. If the detached child inherited wFd,
+              -- Close parent's write end. If the detached child inherited it,
               -- reading rHandle would block instead of seeing EOF immediately.
-              closeFd wFd
+              hClose wHandle
               got <- timeout 1000000 (BS.hGetSome rHandle 16)
               got @?= Just BS.empty,
       testCase "the fingerprint leaves out the hashes of Nix store paths" $ do
