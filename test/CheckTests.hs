@@ -134,6 +134,12 @@ forkCases =
         kinds (build [(a, []), (b, [(Supersedes, a)]), (c, [(Supersedes, b)])]) [] [c] @?= [],
       testCase "a fork of a deleted memory is found" $
         kinds (build [(b, [(Supersedes, a)]), (c, [(Supersedes, a)])]) [] [b, c] @?= [Fork],
+      testCase "a fork is reported where the lines part, and not for each older version" $
+        run (build [(a, []), (b, [(Supersedes, a)]), (c, [(Supersedes, b)]), (d, [(Supersedes, c)]), (e, [(Supersedes, c)])]) [] [d, e]
+          @?= [(Fork, [c])],
+      testCase "a line that parts twice is reported at both places" $
+        run (build [(a, []), (b, [(Supersedes, a)]), (c, [(Supersedes, a)]), (d, [(Supersedes, c)]), (e, [(Supersedes, c)])]) [] [b, d, e]
+          @?= [(Fork, [a]), (Fork, [c])],
       testCase "a fork that one later memory joins is not a fork any more" $
         kinds (build [(a, []), (b, [(Supersedes, a)]), (c, [(Supersedes, a)]), (d, [(Supersedes, b), (Supersedes, c)])]) [] [d] @?= []
     ]

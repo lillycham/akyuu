@@ -219,7 +219,8 @@ missingRefs hs links values =
     n `Map.notMember` values
   ]
 
--- | Two or more heads that replace the same memory.
+-- | Two or more heads that replace the same memory. Only the memory where
+-- the lines part is reported, not each older version of it.
 forks :: Graph -> [Finding]
 forks g =
   [ Finding
@@ -233,12 +234,11 @@ forks g =
             <> render x
             <> " and none replaces another. Say which one is right."
       }
-  | x <- Set.toAscList replaced,
+  | x <- Set.toAscList (Graph.nodes g <> Graph.dangling g),
+    Set.size (Graph.predecessors Supersedes x g) >= 2,
     let hs = resolve x g,
     Set.size hs >= 2
   ]
-  where
-    replaced = Set.filter (not . Set.null . flip (Graph.predecessors Supersedes) g) (Graph.nodes g <> Graph.dangling g)
 
 -- | Heads with the same normalised text, outside one line of versions.
 duplicates :: Graph -> Set Id -> Map Id Text -> [Finding]
