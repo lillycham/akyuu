@@ -271,7 +271,7 @@ nearDuplicates o g hs bodies =
         findingWhy =
           T.pack (printf "These memories share %d%% of their text. Is one a copy of the other?" (round (100 * s) :: Int))
       }
-  | ((a, b), _) <- Map.toAscList candidates,
+  | (a, b) <- Set.toAscList candidates,
     Just sa <- [Map.lookup a sets],
     Just sb <- [Map.lookup b sets],
     let s = jaccard sa sb,
@@ -285,16 +285,20 @@ nearDuplicates o g hs bodies =
     sets = Map.mapMaybe (\t -> if length (T.words t) >= minWords o then Just (shingles t) else Nothing) norm
     -- An inverted index. A triple in more than a tenth of the memories says
     -- nothing, so it makes no pairs.
-    index = Map.fromListWith (flip (<>)) [(s, [i]) | (i, ss) <- Map.toAscList sets, s <- Set.toList ss]
+    index = Map.fromListWith (flip (<>)) [(s, [(i, Set.size ss)]) | (i, ss) <- Map.toAscList sets, s <- Set.toList ss]
     cap = max 5 (Map.size sets `div` 10)
     candidates =
-      Map.fromList
-        [ ((a, b), ())
+      Set.fromList
+        [ (a, b)
         | is <- Map.elems index,
           length is <= cap,
-          (a : rest) <- tails is,
-          b <- rest
+          ((a, na) : rest) <- tails is,
+          (b, nb) <- rest,
+          closeSizes na nb
         ]
+    -- The common part is at most the smaller set, and the union is at least
+    -- the larger one. Sets of very different sizes cannot reach the threshold.
+    closeSizes m n = fromIntegral (min m n) / fromIntegral (max m n) >= nearThreshold o
 
 -- | Heads that nothing keeps: no ref, no pin, and no retaining link.
 unreferenced :: Graph -> Set Id -> Roots -> [Finding]
@@ -428,9 +432,10 @@ shingles t = case T.words t of
 jaccard :: (Ord a) => Set a -> Set a -> Double
 jaccard a b
   | u == 0 = 0
-  | otherwise = fromIntegral (Set.size (a `Set.intersection` b)) / fromIntegral u
+  | otherwise = fromIntegral common / fromIntegral u
   where
-    u = Set.size (a `Set.union` b)
+    common = Set.size (a `Set.intersection` b)
+    u = Set.size a + Set.size b - common
 
 -- | The name of a kind, as the command line and the JSON write it:
 -- @stale-link@, @fork@, @duplicate-body@, @near-duplicate@, @unreferenced@, @hub@,

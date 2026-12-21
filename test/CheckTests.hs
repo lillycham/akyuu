@@ -7,6 +7,7 @@ import Akyuu.GC (Roots (Roots, rootPins, rootRefs, rootTemps))
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph, singleton)
 import Akyuu.Id (Id)
 import Akyuu.Refs (Name, mkName)
+import Data.List (tails)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -14,7 +15,7 @@ import Data.Text qualified as T
 import Support (nid)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
-import Test.Tasty.QuickCheck (testProperty, (===))
+import Test.Tasty.QuickCheck (choose, classify, forAll, testProperty, vectorOf, (===))
 
 checkTests :: TestTree
 checkTests =
@@ -342,5 +343,18 @@ properties =
             g = foldMap (\i -> build [(i, [(About, nid ((fromEnum (show i /= "")) + 1))])]) ids
             bodies = Map.fromList [(i, sentence) | i <- ids]
          in check defaultCheckOptions (inputs g bodies (held ids) Set.empty)
-              === check defaultCheckOptions (inputs g bodies (held (reverse ids)) Set.empty)
+              === check defaultCheckOptions (inputs g bodies (held (reverse ids)) Set.empty),
+      testProperty "near duplicates are the pairs over the threshold, whatever their sizes" $
+        -- Texts that start alike and end apart, so the sizes and the common
+        -- parts vary round the threshold.
+        forAll (vectorOf 5 ((,) <$> choose (5, 40) <*> choose (0, 8))) $ \sizes ->
+          let word :: Int -> Text
+              word k = "w" <> T.pack (show k)
+              text tag (n, extra) = T.unwords (map word ([1 .. n] <> [100 * tag + k | k <- [1 .. extra]]))
+              ids = [nid k | k <- [0 .. 4]]
+              bodies = Map.fromList (zip ids (zipWith text [1 ..] sizes))
+              g = build [(i, []) | i <- ids]
+              found = [findingIds x | x <- check defaultCheckOptions (inputs g bodies (held ids) Set.empty), findingKind x == NearDuplicate]
+              pairs = [[x, y] | (x : rest) <- tails ids, y <- rest, let bx = bodies Map.! x; by = bodies Map.! y, bx /= by, jaccard (shingles bx) (shingles by) >= 0.8]
+           in classify (not (null pairs)) "has near duplicates" (found === pairs)
     ]
