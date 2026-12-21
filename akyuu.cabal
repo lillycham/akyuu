@@ -115,7 +115,16 @@ library
                    , Akyuu.Render
                    , Akyuu.Frontend
                    , Akyuu.MCP
+                   , Akyuu.MCP.Args
+                   , Akyuu.MCP.Call
+                   , Akyuu.MCP.Config
                    , Akyuu.MCP.Http
+                   , Akyuu.MCP.Protocol
+                   , Akyuu.MCP.Replica
+                   , Akyuu.MCP.Run
+                   , Akyuu.MCP.Stdio
+                   , Akyuu.MCP.Tool
+                   , Akyuu.MCP.Tools
                    , Akyuu.Seed
                    , Akyuu.Source
                    , Akyuu.Web.Model
