@@ -11,7 +11,7 @@ import Akyuu.Sync.Process (Deadline, deadline)
 import Akyuu.Sync.Repository (RepositoryError, acknowledgePublished, archiveIncoming, archiveSnapshot, importState, initialise, loadSnapshot, openRepository, openSnapshot, snapshotCheckpoint, snapshotId, snapshotState)
 import Akyuu.Sync.State (ResourceState (RefTypeConflict, TopicHeads), State, events, interpret, merge, storeId)
 import Akyuu.Sync.Topics (TopicError (StorageError), describeError, initialiseLocal)
-import Akyuu.Sync.Types (resourceOf)
+import Akyuu.Sync.Types (StoreId, resourceOf)
 import Control.Exception (IOException, displayException)
 import Control.Monad (forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
@@ -97,7 +97,10 @@ configure root remote branch = withSync root $ do
   exists <- liftIO (doesFileExist (root </> "SYNC"))
   when exists $ do
     previous <- readSettings root
-    unless (previous == chosen) (throwE (SyncInvalid "This replica already has a different sync target."))
+    -- Without a cursor, no sync has accepted a commit of the old target, so a
+    -- wrong target can still be corrected.
+    cursor <- readTip root
+    unless (previous == chosen || cursor == Nothing) (throwE (SyncInvalid "This replica already has a different sync target."))
   end <- liftIO (deadline 60)
   transport (prepare end (root </> "transport.git"))
   liftIO (atomicWrite (root </> "SYNC") (BL.toStrict (encode (settingsJSON chosen))))
@@ -138,11 +141,14 @@ fetchTip end root (Settings remote branch) = do
 -- | Read and verify the complete bundle of a fetched tip, then save the tip as
 -- the cursor. The cursor therefore always names a verified commit. The tree
 -- of the earlier cursor must be a part of the new one: its listing is enough,
--- because that commit was verified when it became the cursor.
-verifyTip :: Deadline -> FilePath -> Maybe Text -> Text -> Work Bundle
-verifyTip end root old tip = do
+-- because that commit was verified when it became the cursor. A commit of
+-- another store never becomes the cursor: every later sync would then take the
+-- right history for a rewritten one.
+verifyTip :: Deadline -> FilePath -> StoreId -> Maybe Text -> Text -> Work Bundle
+verifyTip end root store old tip = do
   let gitRoot = root </> "transport.git"
   bundle <- transport (readBundle end gitRoot tip)
+  unless (storeId (bundleState bundle) == store) (throwE (SyncInvalid "The remote belongs to a different memory store."))
   forM_ old $ \previous -> when (previous /= tip) $ do
     (accepted, _) <- transport (listInventory end gitRoot previous)
     unless (accepted `within` bundleInventory bundle) (throwE RemoteRewritten)
@@ -176,8 +182,7 @@ runSyncWith hook seconds root preview = withSync root $ do
       -- If the tip is still that commit and the local checkpoint holds all
       -- that its tree names, there is nothing to read or import.
       let current = old == tip && maybe True ((`within` inventoryOf (snapshotCheckpoint before)) . fst) listed
-      incoming <- if current then pure Nothing else traverse (verifyTip end root old) tip
-      forM_ incoming $ \bundle -> unless (storeId (bundleState bundle) == storeId (snapshotState before)) (throwE (SyncInvalid "The remote belongs to a different memory store."))
+      incoming <- if current then pure Nothing else traverse (verifyTip end root (storeId (snapshotState before)) old) tip
       if preview
         then do
           combined <- maybe (pure (snapshotState before)) (either (const (throwE (SyncInvalid "The remote history cannot merge."))) pure . merge (snapshotState before) . bundleState) incoming
@@ -230,7 +235,7 @@ runSyncWith hook seconds root preview = withSync root $ do
                       remember root published
                       finish repo key published False
                     else do
-                      receipt <- traverse (verifyTip end root cursor) published
+                      receipt <- traverse (verifyTip end root (storeId (snapshotState before)) cursor) published
                       unless (maybe False ((mine `within`) . bundleInventory) receipt) (throwE PublicationUnconfirmed)
                       finish repo key published (maybe False (not . (`within` mine) . bundleInventory) receipt)
     finish repo key tip more = do

@@ -8,10 +8,10 @@ import Akyuu.Sync.Checkpoint (pendingEvents, pendingObjects)
 import Akyuu.Sync.Git qualified as Git
 import Akyuu.Sync.Process (deadline, runGit)
 import Akyuu.Sync.Repository (loadSnapshot, openRepository, snapshotCheckpoint, verifyRepository)
-import Akyuu.Sync.Run (SyncError (RemoteRewritten), SyncPoint (AfterFetch, AfterPush, BeforePush, JoinImported, JoinRegistered), configure, joinReplica, joinReplicaWith, runSync, runSyncWith)
+import Akyuu.Sync.Run (SyncError (RemoteRewritten, SyncInvalid), SyncPoint (AfterFetch, AfterPush, BeforePush, JoinImported, JoinRegistered), configure, joinReplica, joinReplicaWith, runSync, runSyncWith)
 import Akyuu.Sync.State qualified as State
 import Akyuu.Sync.Topics (LocalReplica, TopicError (NeedsResolution), TopicHead (headMemoryId), TopicStatus (Conflicted, Resolved), TopicView (viewHeads, viewStatus, viewVersion), createTopic, initialiseLocal, openLocal, readTopic, replaceTopic, selectTopicGuarded)
-import Control.Monad (void, when)
+import Control.Monad (forM_, void, when)
 import Data.Aeson (Value (Bool, Object))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
@@ -252,6 +252,22 @@ transportTests =
         _ <- runGit end Nothing ["--git-dir", remote, "update-ref", "refs/heads/akyuu-sync-v1", T.unpack original] "" 128 >>= right
         runSync b False >>= (@?= Left RemoteRewritten)
         loadSnapshot repo >>= (@?= Right before),
+      testCase "a branch of another store never becomes the cursor, and the target can be corrected" $ withPeers $ \remote _ _ _ _ -> withTempDir $ \base -> do
+        let c = base </> "c"
+            own = base </> "own.git"
+            branch = "akyuu-sync-v1"
+        end <- deadline 60
+        Git.prepare end own >>= right
+        local <- initialiseLocal c "c" >>= right
+        _ <- createTopic local topicName (newTopic "another store") >>= right
+        configure c (T.pack remote) branch >>= right
+        forM_ [True, False] $ \preview -> do
+          runSync c preview >>= (@?= Left (SyncInvalid "The remote belongs to a different memory store."))
+          doesFileExist (c </> "SYNC-TIP") >>= (@?= False)
+        configure c (T.pack own) branch >>= right
+        _ <- runSync c False >>= right
+        doesFileExist (c </> "SYNC-TIP") >>= (@?= True)
+        configure c (T.pack remote) branch >>= (@?= Left (SyncInvalid "This replica already has a different sync target.")),
       testCase "a descendant that removes archive entries is rejected" $ withPeers $ \remote _ _ b _ -> do
         end <- deadline 60
         current <- Git.fetch end (b </> "transport.git") (T.pack remote) "refs/heads/akyuu-sync-v1" >>= right >>= maybe (assertFailure "Missing tip") pure
