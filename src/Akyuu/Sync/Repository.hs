@@ -18,7 +18,6 @@ module Akyuu.Sync.Repository
     verifyRepository,
     commitLocal,
     commitLocalFrom,
-    commitLocalChecked,
     commitLocalCheckedFrom,
     commitLocalWith,
     importState,
@@ -370,14 +369,8 @@ commitLocalFrom :: Repository -> (Snapshot, Pack) -> Version -> Event -> [(Id, B
 commitLocalFrom repo preloaded expected event payloads =
   transactFrom (const (pure ())) repo (Just preloaded) payloads (first InvalidState . State.applyLocal expected event)
 
--- | Check read dependencies under the target's mutation lock.
-commitLocalChecked :: Repository -> Version -> Event -> [(Id, ByteString)] -> [(Resource, Version)] -> IO (Either RepositoryError Snapshot)
-commitLocalChecked repo expected event payloads checks = transact (const (pure ())) repo payloads $ \state -> do
-  traverse_ (\(resource, token) -> unless (State.version state resource == token) (Left (InvalidState (StaleDependency resource)))) checks
-  first InvalidState (State.applyLocal expected event state)
-
--- | Like 'commitLocalChecked', reusing a caller-loaded @(Snapshot, Pack)@ on
--- the first attempt.
+-- | Like 'commitLocalFrom', and check these read dependencies under the
+-- target's mutation lock.
 commitLocalCheckedFrom :: Repository -> (Snapshot, Pack) -> Version -> Event -> [(Id, ByteString)] -> [(Resource, Version)] -> IO (Either RepositoryError Snapshot)
 commitLocalCheckedFrom repo preloaded expected event payloads checks = transactFrom (const (pure ())) repo (Just preloaded) payloads $ \state -> do
   traverse_ (\(resource, token) -> unless (State.version state resource == token) (Left (InvalidState (StaleDependency resource)))) checks
@@ -497,24 +490,15 @@ verifyIncoming store eventBytes payloads = runExceptT $ do
   validatePayloads state (Map.map snd memories)
   pure state
 
+-- | The checks of 'validateAdded', for a whole inventory that is in memory.
 validatePayloads :: State -> Map Id Memory -> ExceptT RepositoryError IO ()
-validatePayloads state memories = do
-  traverse_ (\digest -> unless (Map.member digest memories) (throwE (MissingPayload digest))) (concatMap (actionPayloads . Event.eventAction) (Map.elems (State.events state)))
-  traverse_ checkMemory (Map.toAscList memories)
-  traverse_ checkLog (Map.toAscList (State.events state))
+validatePayloads state memories = validateAdded memoryOf state (Map.keysSet memories) (State.events state) memories
   where
-    checkLog (eventId, event) = case Event.eventAction event of
-      AppendLog _ digest -> case Map.lookup digest memories of
-        Nothing -> throwE (MissingPayload digest)
-        Just memory -> do
-          let linked = Set.fromList [target edge | edge <- Set.toList (memEdges memory), kind edge == Follows]
-              parents = [value | parent <- Set.toList (Event.eventParents event), Just previous <- [Map.lookup parent (State.events state)], value <- actionPayloads (Event.eventAction previous)]
-          traverse_ (\parent -> unless (parent `Set.member` linked) (throwE (MissingLogPredecessor eventId parent))) parents
-      _ -> pure ()
-    checkMemory (digest, memory) = traverse_ (checkEdge digest) (Set.toAscList (memEdges memory))
-    checkEdge source edge = when (retains (kind edge) && Map.notMember (target edge) memories) (throwE (MissingRetainedTarget source (target edge)))
+    memoryOf digest = maybe (throwE (MissingPayload digest)) pure (Map.lookup digest memories)
 
--- | The checks of 'validatePayloads', for the part that a transaction adds.
+-- | Check that each payload of the new events is there, that each retaining edge
+-- has its target, and that each log episode follows the ones before it. The new
+-- events and payloads are the part that a transaction adds.
 -- Old events and payloads keep the checks that they passed at entry, and the
 -- inventory only grows, so their links stay satisfied.
 validateAdded :: (Id -> ExceptT RepositoryError IO Memory) -> State -> Set.Set Id -> Map EventId Event -> Map Id Memory -> ExceptT RepositoryError IO ()
