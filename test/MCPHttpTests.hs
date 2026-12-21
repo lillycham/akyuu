@@ -3,7 +3,7 @@
 module MCPHttpTests (mcpHttpTests) where
 
 import Akyuu.Config (loadConfigWithEnv)
-import Akyuu.MCP (McpConfig (mcpAgent, mcpCwd, mcpHome, mcpHttp, mcpToolSet), ToolCall, ToolResult (ToolResult), ToolSet (Replicated), defaultMcpConfig, maxRequestLine, runTool)
+import Akyuu.MCP (McpConfig (mcpAgent, mcpHome, mcpToolSet, mcpTransport), ToolCall, ToolResult (ToolResult), ToolSet (Replicated), Transport (Http), defaultMcpConfig, maxRequestLine, runTool)
 import Akyuu.MCP.Http (Session (Session), application, decodeSessionId, encodeSessionId, routesFor, serialised)
 import Akyuu.Ops (Env (envConfig), IdSpec, releasing)
 import Control.Concurrent (forkIO, threadDelay)
@@ -276,7 +276,7 @@ storeCases =
     "store integration and concurrency"
     [ testCase "HOME is preserved for ~ tier rules when default cwd is Nothing, and relative cwd is rejected" $
         withOpsEnv $ \_ env -> do
-          let baseCfg = defaultMcpConfig {mcpHome = "/h", mcpCwd = Nothing, mcpHttp = True, mcpAgent = ""}
+          let baseCfg = defaultMcpConfig {mcpHome = "/h", mcpTransport = Http, mcpAgent = ""}
           lock <- newMVar ()
           let app = application 7421 (routesFor baseCfg) (serialised lock (\now -> runTool now env))
               call name args = do
@@ -313,7 +313,7 @@ storeCases =
           at ["result", "isError"] v4 @?= Just (Bool False),
       testCase "concurrent HTTP tool calls are serialised safely on one Env" $
         withOpsEnv $ \_ env -> do
-          let baseCfg = defaultMcpConfig {mcpHome = "/h", mcpCwd = Nothing, mcpHttp = True}
+          let baseCfg = defaultMcpConfig {mcpHome = "/h", mcpTransport = Http}
           lock <- newMVar ()
           let app = application 7421 (routesFor baseCfg) (serialised lock (\now -> runTool now env))
           dones <- forM ([1 .. 8] :: [Int]) $ \n -> do
@@ -333,7 +333,7 @@ storeCases =
               release = dir </> "release"
               -- Stores vectors at once, and holds the vector of a query.
               command = "[ \"$AKYUU_EMBED_ROLE\" = document ] || { touch " <> started <> "; while ! [ -e " <> release <> " ]; do sleep 0.02; done; }; echo '[1,0]'"
-              baseCfg = defaultMcpConfig {mcpHome = "/h", mcpCwd = Nothing, mcpHttp = True}
+              baseCfg = defaultMcpConfig {mcpHome = "/h", mcpTransport = Http}
           path <- getEnv "PATH"
           cfg <- right =<< loadConfigWithEnv Nothing [("AKYUU_CONFIG", "/dev/null"), ("PATH", path), ("AKYUU_EMBED_COMMAND", command), ("AKYUU_EMBED_MODEL", "held")]
           lock <- newMVar ()

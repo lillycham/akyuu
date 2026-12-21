@@ -8,7 +8,7 @@ where
 
 import Akyuu.Id qualified as Id
 import Akyuu.MCP.Args (Args, CallError (BadArguments), agentArg, asBool, asInt, asList, asText, atLeast, boolSchema, finish, fullIdArg, hasPresent, idSchema, memoryArg, memoryProps, optional', parseId, parseName, plainEdges, refArg, refSchema, required, stringSchema)
-import Akyuu.MCP.Config (McpConfig (mcpCwd, mcpHome, mcpHttp, mcpPolicyRef, mcpTiersRef), isAbsoluteOrTilde)
+import Akyuu.MCP.Config (McpConfig (mcpHome, mcpPolicyRef, mcpTiersRef), isAbsoluteOrTilde, overHttp, sessionCwd)
 import Akyuu.MCP.Tool (Tool (Tool), ToolResult (ToolResult))
 import Akyuu.Refs (mkName)
 import Akyuu.Sync.Api (ReplicaCall (ConfiguredContext, LogAppend, LogLevels, LogRead, LogResolution, LogSummarise, LogTodo, LogUnfold, ResourceRead, ResourceWrite, TopicConflicts, TopicContext, TopicCreate, TopicRead, TopicReplace, TopicResolve, TopicResolveLog, TopicSearch))
@@ -148,7 +148,7 @@ versionArg args = do
 runReplicaTool :: McpConfig -> Topics.LocalReplica -> ReplicaCall -> IO ToolResult
 runReplicaTool cfg local operation = case operation of
   ConfiguredContext _ (Just d) _ _
-    | mcpHttp cfg && not (isAbsoluteOrTilde d) ->
+    | overHttp cfg && not (isAbsoluteOrTilde d) ->
         pure (failure (Topics.InvalidInput "cwd must be an absolute path (starting with '/' or '~')."))
   _ -> either failure (structured False . fst) <$> Api.run (pure settings) local operation
   where
@@ -159,4 +159,4 @@ runReplicaTool cfg local operation = case operation of
     settings = do
       policy <- first (const (Topics.InvalidInput "Invalid configured policy ref.")) (mkName (mcpPolicyRef cfg))
       manifest <- first (const (Topics.InvalidInput "Invalid configured tier ref.")) (mkName (mcpTiersRef cfg))
-      pure (ReplicaContext.ContextOptions policy manifest defaultTier (mcpHome cfg) (mcpCwd cfg) [] ReplicaLogs.defaultPageOptions)
+      pure (ReplicaContext.ContextOptions policy manifest defaultTier (mcpHome cfg) (sessionCwd cfg) [] ReplicaLogs.defaultPageOptions)

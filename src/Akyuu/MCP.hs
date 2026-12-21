@@ -40,6 +40,7 @@ module Akyuu.MCP
 
     -- * Protocol
     McpConfig (..),
+    Transport (..),
     defaultMcpConfig,
     supportedVersions,
     httpSupportedVersions,
@@ -61,7 +62,7 @@ where
 
 import Akyuu.MCP.Args (CallError (..), Draft (..))
 import Akyuu.MCP.Call (ContextArgs (..), LogArgs (..), RememberArgs (..), ReplaceArgs (..), ReviewArgs (..), ToolCall (..), logArgs, noContextArgs)
-import Akyuu.MCP.Config (McpConfig (..), ToolSet (..), defaultMcpConfig)
+import Akyuu.MCP.Config (McpConfig (..), ToolSet (..), Transport (..), defaultMcpConfig)
 import Akyuu.MCP.Protocol (McpTool (..), answerValue, clientAgentValue, decodeLine, handleMessage, httpSupportedVersions, logLine, maxRequestLine, parseErrorAnswer, parseToolCallFor, sessionConfig, supportedVersions, toolsFor, toolsForConfig)
 import Akyuu.MCP.Replica (runReplicaTool)
 import Akyuu.MCP.Run (runTool)

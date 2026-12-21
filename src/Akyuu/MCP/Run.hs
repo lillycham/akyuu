@@ -16,7 +16,7 @@ import Akyuu.Id qualified as Id
 import Akyuu.Levels (LogView (Plain))
 import Akyuu.MCP.Args (finish)
 import Akyuu.MCP.Call (ContextArgs (ctxBudget, ctxCwd, ctxPage, ctxRefs, ctxTier), LogArgs (logFull, logLimit, logRef, logSince, logView), RememberArgs (remAbout, remKind, remText, remTopic), ReplaceArgs (repAbout, repText, repTopic, repVersion), ReviewArgs (reviewA, reviewAgent, reviewB, reviewNote), ToolCall (CallAdd, CallAddRef, CallAddTo, CallAmend, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRecallQuery, CallRecallTopic, CallRefGet, CallRefList, CallRefSet, CallRemember, CallReplace, CallReview, CallRevise, CallSearch, CallSourceShow, CallSummarise, CallSupersede, CallUnfold))
-import Akyuu.MCP.Config (McpConfig (mcpCwd, mcpHome, mcpHttp, mcpRelated, mcpSource, mcpTiersRef, mcpToolSet), ToolSet (Topic), defaultAuthor, isAbsoluteOrTilde)
+import Akyuu.MCP.Config (McpConfig (mcpHome, mcpRelated, mcpSource, mcpTiersRef, mcpToolSet), ToolSet (Topic), defaultAuthor, isAbsoluteOrTilde, overHttp, sessionCwd)
 import Akyuu.MCP.Tool (ToolResult, textResult)
 import Akyuu.Memory (Memory (memBody))
 import Akyuu.NewMemory (NewMemory (newAgent))
@@ -88,7 +88,7 @@ runResolved cfg env c = case c of
     Left err -> pure (Left err)
     Right p ->
       let addHint ls =
-            if mcpHttp cfg && ctxCwd a == Nothing && mcpCwd cfg == Nothing
+            if overHttp cfg && ctxCwd a == Nothing
               then ls <> ["", "(No cwd was given, so directory-specific project refs were not included. Pass cwd to include them.)"]
               else ls
        in fmap (lines' "" . addHint . contextLines (ctxBudget a) (ctxPage a)) <$> contextOf env manifest (ctxTier a) p (ctxRefs a)
@@ -136,6 +136,6 @@ runResolved cfg env c = case c of
     -- The place of the session: the directory that the caller gave, with the
     -- home directory of the server, or else where the server runs.
     placeOf (Just d)
-      | mcpHttp cfg && not (isAbsoluteOrTilde d) = Left (BadInput "cwd must be an absolute path (starting with '/' or '~').")
+      | overHttp cfg && not (isAbsoluteOrTilde d) = Left (BadInput "cwd must be an absolute path (starting with '/' or '~').")
       | otherwise = Right (Just (Place (mcpHome cfg) d))
-    placeOf Nothing = Right (Place (mcpHome cfg) <$> mcpCwd cfg)
+    placeOf Nothing = Right (Place (mcpHome cfg) <$> sessionCwd cfg)

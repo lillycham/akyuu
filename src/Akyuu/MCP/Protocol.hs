@@ -31,7 +31,7 @@ where
 import Akyuu.Disabled qualified as Disabled
 import Akyuu.MCP.Args (Args, CallError (BadArguments, UnknownTool), asText)
 import Akyuu.MCP.Call (ToolCall)
-import Akyuu.MCP.Config (McpConfig (mcpAgent, mcpHttp, mcpPolicyRef, mcpRoot, mcpSource, mcpToolSet), ToolSet (Replicated, Topic), defaultAuthor, defaultMcpConfig)
+import Akyuu.MCP.Config (McpConfig (mcpAgent, mcpPolicyRef, mcpRoot, mcpSource, mcpToolSet), ToolSet (Replicated, Topic), defaultAuthor, defaultMcpConfig, overHttp)
 import Akyuu.MCP.Replica (replicaTools)
 import Akyuu.MCP.Tool (Tool (toolName, toolParse), ToolResult (resultIsError, resultStructured, resultText), checkArgNames, textResult, toolValue)
 import Akyuu.MCP.Tools (legacyTools, sourceShowTool)
@@ -66,10 +66,10 @@ class McpTool c where
 instance McpTool (ToolCall IdSpec) where
   toolsOf cfg = case mcpToolSet cfg of
     Replicated -> []
-    set -> legacyTools (mcpHttp cfg) (defaultAuthor cfg) set <> [sourceShowTool | Just _ <- [mcpSource cfg]]
+    set -> legacyTools (overHttp cfg) (defaultAuthor cfg) set <> [sourceShowTool | Just _ <- [mcpSource cfg]]
 
 instance McpTool ReplicaCall where
-  toolsOf cfg = [t | mcpToolSet cfg == Replicated, t <- replicaTools (mcpHttp cfg) (defaultAuthor cfg)]
+  toolsOf cfg = [t | mcpToolSet cfg == Replicated, t <- replicaTools (overHttp cfg) (defaultAuthor cfg)]
 
 -- | The tools of a set, for @tools/list@, without @source_show@.
 toolsFor :: ToolSet -> [Value]
@@ -130,7 +130,7 @@ initializeResult cfg asked =
   where
     instructions = baseInstructions <> httpNote
     httpNote
-      | not (mcpHttp cfg) = ""
+      | not (overHttp cfg) = ""
       | mcpToolSet cfg == Replicated = " Pass cwd, the absolute path of your working directory, to configured_context."
       | otherwise = " Pass cwd, the absolute path of your working directory, to context and note."
     baseInstructions = case mcpToolSet cfg of
@@ -155,7 +155,7 @@ initializeResult cfg asked =
           <> mcpPolicyRef cfg
           <> ", it says how this store is used for memory. \
              \At the start of work, call the tool context: it returns the memories that every session needs."
-    versions = if mcpHttp cfg then httpSupportedVersions else supportedVersions
+    versions = if overHttp cfg then httpSupportedVersions else supportedVersions
     version = case asked of
       Just v | v `elem` versions -> v
       _ -> head' versions

@@ -934,39 +934,25 @@ runCommand env c = runExceptT $ case c of
           | otherwise = encodeUtf8 (T.unlines (findingLines Id.render refs fs))
     pure (Output out (not (caStrict a && any ((== Problem) . findingSeverity) fs)) False)
   Mcp givenPolicy givenTiers toolSet transport -> do
-    policy <- except (policyRefOf cfg givenPolicy)
-    tiers <- except (tiersRefOf cfg givenTiers)
-    Place home dir <- liftIO (placeFor Nothing)
-    -- Empty: the server takes the name of the client (MCP.clientAgentValue),
-    -- unless the environment or the config file names an agent.
-    let agent = configuredAgent cfg
-        related
-          | Config.sValue (Config.cfgRelated cfg) = Just (Related.Config (Config.sValue (Config.cfgParallel cfg)))
-          | otherwise = Nothing
-        -- The tool that shows a session is offered only if the config turns it on.
-        source
-          | Config.sValue (Config.cfgSourceMcp cfg) = Just (Config.sValue (Config.cfgSourceRoots cfg))
-          | otherwise = Nothing
-        baseConfig = MCP.McpConfig (nameText policy) (nameText tiers) agent home (Just dir) toolSet related source (Just (Store.storeRoot (envStore env))) False
+    server <- ExceptT (serverConfig cfg (Store.storeRoot (envStore env)) givenPolicy givenTiers toolSet transport)
     case transport of
       McpStdio ->
         liftIO $ withMcpTerm $ case Embed.embedderFromConfig cfg of
-          Nothing -> MCP.serve baseConfig env
+          Nothing -> MCP.serve server env
           Just e ->
             EmbedQueue.withEmbedQueue (Embed.vectorsPath (Store.storeRoot (envStore env))) e $ \q ->
-              MCP.serve baseConfig env {envEmbedding = Queued q}
+              MCP.serve server env {envEmbedding = Queued q}
       McpHttp port ->
-        let httpConfig = baseConfig {MCP.mcpCwd = Nothing, MCP.mcpHttp = True}
-         in liftIO $ case Embed.embedderFromConfig cfg of
-              Nothing -> McpHttp.serve httpConfig env port announceMcp
-              Just e ->
-                EmbedQueue.withEmbedQueueOptions
-                  McpHttp.defaultHttpEmbedCapacity
-                  EmbedQueue.defaultDrainTimeoutMicros
-                  EmbedQueue.defaultJoinTimeoutMicros
-                  (Embed.vectorsPath (Store.storeRoot (envStore env)))
-                  e
-                  $ \q -> McpHttp.serve httpConfig env {envEmbedding = Queued q} port announceMcp
+        liftIO $ case Embed.embedderFromConfig cfg of
+          Nothing -> McpHttp.serve server env port announceMcp
+          Just e ->
+            EmbedQueue.withEmbedQueueOptions
+              McpHttp.defaultHttpEmbedCapacity
+              EmbedQueue.defaultDrainTimeoutMicros
+              EmbedQueue.defaultJoinTimeoutMicros
+              (Embed.vectorsPath (Store.storeRoot (envStore env)))
+              e
+              $ \q -> McpHttp.serve server env {envEmbedding = Queued q} port announceMcp
     pure (Output BS.empty True False)
   Serve port -> do
     liftIO (Server.serve env port announce)
@@ -1179,25 +1165,11 @@ runMain = do
               Left err -> pure (Left err)
               Right resolved -> runReplicaCommandWith cfg root json resolved
             Mcp givenPolicy givenTiers MCP.Replicated transport -> runExceptT $ do
-              policy <- except (policyRefOf cfg givenPolicy)
-              tiers <- except (tiersRefOf cfg givenTiers)
+              server <- ExceptT (serverConfig cfg root givenPolicy givenTiers MCP.Replicated transport)
               local <- ExceptT (first ReplicaFailed <$> Topics.openLocal root)
-              Place home dir <- liftIO (placeFor Nothing)
-              let configured = configuredAgent cfg
-                  baseCfg =
-                    MCP.defaultMcpConfig
-                      { MCP.mcpAgent = configured,
-                        MCP.mcpPolicyRef = nameText policy,
-                        MCP.mcpTiersRef = nameText tiers,
-                        MCP.mcpHome = home,
-                        MCP.mcpCwd = Just dir,
-                        MCP.mcpToolSet = MCP.Replicated,
-                        MCP.mcpRoot = Just root
-                      }
-              case transport of
-                McpStdio -> liftIO (withMcpTerm (MCP.serveReplica baseCfg local))
-                McpHttp port ->
-                  liftIO (McpHttp.serveReplica baseCfg {MCP.mcpCwd = Nothing, MCP.mcpHttp = True} local port announceMcp)
+              liftIO $ case transport of
+                McpStdio -> withMcpTerm (MCP.serveReplica server local)
+                McpHttp port -> McpHttp.serveReplica server local port announceMcp
               pure (Output BS.empty True False)
             -- seed makes the store, so it runs before withEnvConfig.
             Seed _ -> do
@@ -1267,6 +1239,33 @@ unitDouble :: ReadM Double
 unitDouble = do
   x <- auto
   if x >= 0 && x <= 1 then pure x else readerError "the number must be from 0 to 1"
+
+-- | The settings of an MCP server for the store or the replica at a root, from
+-- the config and the options of the command.
+serverConfig :: Config.Config -> FilePath -> Maybe Name -> Maybe Name -> MCP.ToolSet -> McpTransport -> IO (Either AkyuuError MCP.McpConfig)
+serverConfig cfg root givenPolicy givenTiers toolSet transport = runExceptT $ do
+  policy <- except (policyRefOf cfg givenPolicy)
+  tiers <- except (tiersRefOf cfg givenTiers)
+  Place home dir <- liftIO (placeFor Nothing)
+  pure
+    MCP.McpConfig
+      { MCP.mcpPolicyRef = nameText policy,
+        MCP.mcpTiersRef = nameText tiers,
+        -- Empty: the server takes the name of the client, unless the
+        -- environment or the config file names an agent.
+        MCP.mcpAgent = configuredAgent cfg,
+        MCP.mcpHome = home,
+        MCP.mcpTransport = case transport of
+          McpStdio -> MCP.Stdio (Just dir)
+          McpHttp _ -> MCP.Http,
+        MCP.mcpToolSet = toolSet,
+        MCP.mcpRelated = if on Config.cfgRelated then Just (Related.Config (Config.sValue (Config.cfgParallel cfg))) else Nothing,
+        -- The tool that shows a session is offered only if the config turns it on.
+        MCP.mcpSource = if on Config.cfgSourceMcp then Just (Config.sValue (Config.cfgSourceRoots cfg)) else Nothing,
+        MCP.mcpRoot = Just root
+      }
+  where
+    on get = Config.sValue (get cfg)
 
 -- | The agent that the environment or the config file names, or empty when
 -- the setting is the default: then the MCP server takes the name of the
