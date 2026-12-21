@@ -2,6 +2,7 @@
 -- cleanup, including when Git exits before a descendant closes its pipes.
 module Akyuu.Sync.Process (Deadline, deadline, remaining, runGit, ProcessError (..), describeProcessError) where
 
+import Akyuu.Anchor (closeInherited, killOwnGroup, whileParentLives)
 import Akyuu.Fs (ifMissing, ignoreIO, tryWith)
 import Control.Concurrent (forkIO, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (bracket, finally, mask, mask_)
@@ -20,7 +21,7 @@ import System.Directory (doesDirectoryExist, getFileSize, getTemporaryDirectory,
 import System.Environment (getEnvironment)
 import System.FilePath ((</>))
 import System.IO (hClose, hSetBinaryMode, openBinaryTempFile)
-import System.Posix.Signals (sigKILL, sigTERM, signalProcessGroup)
+import System.Posix.Signals (sigKILL, sigTERM, signalProcess, signalProcessGroup)
 import System.Process (CreateProcess (close_fds, create_group, env, std_err, std_in, std_out), StdStream (CreatePipe), createProcess, getPid, getProcessExitCode, proc, waitForProcess)
 import System.Timeout (timeout)
 
@@ -66,13 +67,13 @@ runGit end watched args input limit = do
       let environment =
             [(key, value) | (key, value) <- inherited, not ("GIT_" `prefix` key), key `notElem` ["BASH_ENV", "ENV", "LC_ALL"]]
               <> [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_SSH_COMMAND", "ssh -oBatchMode=yes"), ("LC_ALL", "C")]
-          -- Enumerate open descriptors in the child. process.close_fds scans
-          -- the full descriptor limit on Darwin, which can cost seconds for
-          -- each tiny Git call. Kernel descriptor names contain digits only.
-          -- Some shells (dash) cannot name a descriptor above 9 in a redirection:
-          -- there `exec 10>&-` runs a program named 10 and ends the shell. A
-          -- subshell probe finds this; such a shell closes only 3 to 9.
-          script = "if (eval 'exec 10>&-') 2>/dev/null; then wide=1; else wide=; fi; for path in /dev/fd/*; do fd=${path##*/}; case $fd in ''|*[!0-9]*|0|1|2) continue;; esac; case $wide:$fd in :??*) continue;; esac; eval \"exec $fd>&-\"; done; status=$1; shift; \"$@\"; result=$?; exec 1>&- 2>&-; printf '%s\\n' \"$result\" > \"$status\"; while :; do sleep 1; done"
+          -- If the parent is gone, nobody else stops a descendant that Git
+          -- left behind, so the anchor kills the group that it leads.
+          script =
+            closeInherited
+              <> "status=$1; shift; \"$@\"; result=$?; exec 1>&- 2>&-; printf '%s\\n' \"$result\" > \"$status\"; "
+              <> whileParentLives
+              <> killOwnGroup
           command =
             (proc "sh" (["-c", script, "akyuu-git", status, "git", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "transfer.fsckObjects=true", "-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=always", "-c", "fetch.unpackLimit=0"] <> args))
               { std_in = CreatePipe,
@@ -118,7 +119,9 @@ runGit end watched args input limit = do
                           Left _ -> pure ()
                           Right () -> threadDelay 10000 >> go (n - 1)
                   finishKill = do
-                    forM_ pid (\group -> ignoreIO (signalProcessGroup sigKILL group))
+                    -- The anchor also gets its own signal: if its group was
+                    -- not made, the group signal reaches nothing.
+                    forM_ pid (\group -> ignoreIO (signalProcessGroup sigKILL group) >> ignoreIO (signalProcess sigKILL group))
                     void (timeout 2000000 (waitForProcess ph))
                     -- Re-signal until ESRCH so a descendant forked mid-killpg
                     -- cannot survive and hold the output pipe open.

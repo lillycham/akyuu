@@ -60,6 +60,7 @@ module Akyuu.Embed
   )
 where
 
+import Akyuu.Anchor (closeInherited, whileParentLives)
 import Akyuu.Config (Config (cfgEmbed), EmbedSettings (esArgs, esCommand, esCommandEnv, esDocumentPrefix, esKey, esMaxChars, esMin, esProfile, esQueryPrefix, esTimeout), loadConfig)
 import Akyuu.Fs (ignoreIO, tryAs, tryWith)
 import Akyuu.Id (Id)
@@ -314,17 +315,12 @@ runEmbedder e role t = do
       -- Keep an anchor shell alive and unreaped until we decide whether to
       -- leave detached background children running (on success) or kill the
       -- process group (on failure), so its PID cannot be recycled before
-      -- group cleanup signals are sent. Close inherited descriptors >= 3
-      -- inside the child (avoiding slow close_fds scanning over high
-      -- RLIMIT_NOFILE on Darwin and Linux containers/CI) so a background
-      -- worker cannot inherit store locks or temp handles into the anchor
-      -- or a persistent model server.
+      -- group cleanup signals are sent. If this process is killed first, the
+      -- anchor ends without a signal to the group, for the same reason.
       anchorScript =
-        "if [ -d /dev/fd ]; then "
-          <> "if (eval 'exec 10>&-') 2>/dev/null; then wide=1; else wide=; fi; "
-          <> "for path in /dev/fd/*; do fd=${path##*/}; case $fd in ''|*[!0-9]*|0|1|2) continue;; esac; case $wide:$fd in :??*) continue;; esac; eval \"exec $fd>&-\" 2>/dev/null || true; done; "
-          <> "fi; "
-          <> "cmd=$1; shift; (eval -- \"$cmd\") 2>/dev/null; code=$?; exec 0<&- 1>&-; printf '%s\\n' \"$code\" >&2; exec 2>&-; exec sleep 86400"
+        closeInherited
+          <> "cmd=$1; shift; (eval -- \"$cmd\") 2>/dev/null; code=$?; exec 0<&- 1>&-; printf '%s\\n' \"$code\" >&2; exec 2>&-; "
+          <> whileParentLives
       proc' =
         (proc "sh" ["-c", anchorScript, "akyuu-embed", T.unpack (embCommand e)])
           { std_in = CreatePipe,
@@ -562,13 +558,14 @@ stopAnchor mp ph = mask_ $ do
 
 -- | Stop the shell and its children, even if they ignore TERM. Keep the group
 -- leader unreaped until after KILL so its PID cannot be recycled before the
--- final signal is sent.
+-- final signal is sent. The shell also gets its own signal: if its group was
+-- not made, the group signal reaches nothing.
 stopGroup :: Maybe ProcessID -> ProcessHandle -> IO ()
 stopGroup mp ph = mask_ $ do
   forM_ mp $ \p -> do
     ignoreIO (signalProcessGroup sigTERM p)
     threadDelay cleanupWait
-      `finally` ignoreIO (signalProcessGroup sigKILL p)
+      `finally` (ignoreIO (signalProcessGroup sigKILL p) >> ignoreIO (signalProcess sigKILL p))
   void (timeout cleanupWait (waitForExit ph))
 
 cleanupWait :: Int

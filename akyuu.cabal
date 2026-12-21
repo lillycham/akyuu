@@ -59,6 +59,7 @@ library
                  , warp
 
     exposed-modules: Akyuu.Id
+                   , Akyuu.Anchor
                    , Akyuu.Config
                    , Akyuu.Fs
                    , Akyuu.Graph

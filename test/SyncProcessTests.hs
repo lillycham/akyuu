@@ -2,6 +2,7 @@
 
 module SyncProcessTests (syncProcessTests) where
 
+import Akyuu.Anchor (killOwnGroup, whileParentLives)
 import Akyuu.Sync.Process (ProcessError (GitFailed, GitOutputLimit, GitProcessIO, GitStorageLimit, GitTimeout), deadline, runGit)
 import Control.Concurrent (forkIO, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (finally)
@@ -10,11 +11,11 @@ import Data.ByteString.Char8 qualified as BC
 import Support (withTempDir)
 import System.Directory (createDirectory, doesFileExist, findExecutable)
 import System.Environment (getEnv, getEnvironment, getExecutablePath, lookupEnv)
-import System.Exit (ExitCode (ExitSuccess))
+import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FileLock (SharedExclusive (Exclusive), lockFile, unlockFile, withTryFileLock)
 import System.FilePath ((</>))
 import System.Posix.Files (setFileMode)
-import System.Process (CreateProcess (close_fds, env), proc, readCreateProcessWithExitCode)
+import System.Process (CreateProcess (close_fds, create_group, env), proc, readCreateProcessWithExitCode, readProcess)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase, (@?=))
@@ -95,7 +96,19 @@ syncProcessTests =
         available <- withTryFileLock (root </> "probe.lock") Exclusive (const (pure True))
         available @?= Just True
         result <- timeout 6000000 (takeMVar done)
-        result @?= Just (Right "")
+        result @?= Just (Right ""),
+      testCase "an anchor waits for its parent, and ends when the parent is gone" $ withTempDir $ \root -> do
+        -- The outer shell is the parent. It leaves the anchor behind.
+        let anchor = whileParentLives <> "touch \"$0/ended\""
+            script = "sh -c \"$1\" \"$0\" >/dev/null & sleep 1.5; [ -e \"$0/ended\" ] && echo early; exit 0"
+            ended = doesFileExist (root </> "ended") >>= \there -> if there then pure () else threadDelay 20000 >> ended
+        readProcess "sh" ["-c", script, root, anchor] "" >>= (@?= "")
+        timeout 5000000 ended >>= (@?= Just ()),
+      testCase "an anchor kills only a group that it leads" $ do
+        -- The inner shell is in the group of the outer one, which must live.
+        readProcess "sh" ["-c", "sh -c \"$1\"; echo alive", "sh", killOwnGroup] "" >>= (@?= "alive\n")
+        (code, out, _) <- readCreateProcessWithExitCode (proc "sh" ["-c", "sleep 30 & " <> killOwnGroup <> "echo alive"]) {create_group = True} ""
+        (code, out) @?= (ExitFailure (-9), "")
     ]
   where
     scenario name script action = testCase name (isolated name script action)
