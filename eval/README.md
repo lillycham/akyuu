@@ -106,7 +106,6 @@ Fill out `report-template.md` and return it. Keep it concrete (exact commands, o
 
 Checks marked `xt` are expected failures tracking behaviours that look like bugs or open design questions. If a behaviour is decided to be intentional, remove its `xt` marker so the check pins it as a regression test:
 
-- **G09:** `verify` exits 1 (`missing`) for IDs moved to `trash/` by GC when a live memory still has a `supersedes` edge to them, clearing only after the 7-day trash TTL expires.
 - **V10:** `docs/format.md` permits dangling edge targets and `add` accepts them, yet `verify` exits 1 (`missing`) until GC collects the memory—meaning a typo in an ID breaks `verify`.
 - **O07:** `get`, `search`, `context`, and MCP results pass terminal control characters (`ESC`, `BEL`) through verbatim, allowing a memory to alter terminal titles, clear the screen, or obscure text.
 

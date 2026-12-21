@@ -94,8 +94,7 @@ sec_gc() {
   need_rc 0
   need_out_has "moved 0 objects"
 
-  xt G09 "verify does not report a problem for ids that gc moved to the trash" \
-    "verify exits 1 and says 'missing' for each id that GC moved to the trash, if a kept memory has a supersedes edge to it. The report is clean again only after the trash is deleted (--trash-ttl, 7 days) and the id is a tombstone."
+  t G09 "verify does not report a problem for ids that gc moved to the trash"
   ak verify
   need_rc 0
 

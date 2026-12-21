@@ -10,7 +10,7 @@ You will need Nix with flakes enabled:
 nix develop            # GHC, cabal, ormolu, and check dependencies
 cabal build all
 cabal test             # unit tests
-nix flake check        # unit tests, shell checks, and module checks
+nix flake check        # unit tests, eval/ and smoke checks, and module checks
 ormolu -i $(git ls-files '*.hs')  # formatter (verified by nix flake check)
 ```
 

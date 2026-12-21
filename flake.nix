@@ -169,6 +169,27 @@
             node ${./test/check-routing.js} ${./web/index.html} "$PWD/demo.html"
             touch $out
           '';
+        # The commands, the MCP server and the web view from a shell, as a
+        # person or an agent uses them. A check that needs a tool that is not
+        # here prints SKIP.
+        eval = pkgs.runCommand "akyuu-eval-check"
+          {
+            nativeBuildInputs = [ (akyuuFor pkgs) (backupFor pkgs) (versionFor pkgs) pkgs.bash pkgs.coreutils pkgs.curl pkgs.flock pkgs.git pkgs.gnugrep pkgs.jq pkgs.lsof pkgs.nodejs pkgs.zstd ];
+            src = ./.;
+            __darwinAllowLocalNetworking = true;
+          }
+          ''
+            export HOME=$PWD
+            cp -r $src/eval $src/test $src/web .
+            chmod -R u+w eval test web
+            patchShebangs eval test
+            akyuu=${akyuuFor pkgs}/bin/akyuu
+            bash eval/checks.sh --bin "$akyuu"
+            for script in cli mcp web routing; do
+              bash test/smoke-$script.sh "$akyuu" > smoke.log 2>&1 || { cat smoke.log; exit 1; }
+            done
+            touch $out
+          '';
         # Live model identity, concurrent startup and failed/stale state, using
         # fake servers only: this check never fetches or loads model weights.
         embed-llama = pkgs.runCommand "akyuu-embed-llama-check"

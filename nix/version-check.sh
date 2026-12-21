@@ -24,8 +24,11 @@ echo x > "$root/store/.DS_Store"
 echo x > "$root/refs/.tmp-1"
 mkdir -p "$root/trash"
 echo x > "$root/trash/sha256-0.md"
-akyuu-version 2> /dev/null > /dev/null || true
-! git -C "$root" ls-files | grep -E 'cache|\.lock|trash|DS_Store|\.tmp' > /dev/null
+akyuu-version 2> /dev/null > /dev/null
+if git -C "$root" ls-files | grep -E 'cache|\.lock|trash|DS_Store|\.tmp'; then
+  echo "the commit has a file that is not a part of the store" >&2
+  exit 1
+fi
 
 # A run with no change makes no commit.
 before=$(git -C "$root" rev-parse HEAD)
