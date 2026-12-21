@@ -32,7 +32,7 @@ module Akyuu.Sync.Topics
 where
 
 import Akyuu.Fs (atomicWrite, ifMissing, tryWith)
-import Akyuu.Graph (Edge (Edge, kind, target), EdgeType (Follows, Supersedes))
+import Akyuu.Graph (Edge (Edge, kind, target), EdgeType (DerivedFrom, Follows, Supersedes))
 import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memEdges, memKind), describeParse, edgeToHeader, memoryId, renderMemory)
@@ -292,6 +292,10 @@ appendLogChecked local@(LocalReplica repo replica) name expected input checks = 
   unless (viewStatus view `elem` [Missing, LogTopic]) (throwE (NeedsResolution view))
   when (T.null (T.strip (newBody input))) (throwE (InvalidInput "An episode body must not be blank."))
   when (any ((== Follows) . kind) (Set.toList (newEdges input))) (throwE (InvalidInput "Log append supplies the follows edges. Do not supply them yourself."))
+  -- A reader takes one derived_from edge of an episode without follows for the
+  -- link of an older log ('Akyuu.Episode.previous').
+  when (null (viewHeads view) && length (filter ((== DerivedFrom) . kind) (Set.toList (newEdges input))) == 1) $
+    throwE (InvalidInput "The first episode of a log cannot have exactly one derived_from edge: older logs link their episodes that way. Give it in the next episode, or use about or refines.")
   let state = snapshotState snapshot
   traverse_ (\target -> when (interpret state (RefResource target) == Absent) (throwE (InvalidInput ("The linked topic " <> nameText target <> " does not exist.")))) (Set.toList (newAboutRefs input))
   (nonce, now) <- liftIO freshEventData

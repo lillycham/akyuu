@@ -162,6 +162,20 @@ replicaLogTests =
         _ <- append local "b"
         now <- readTopic local logName >>= right
         appendLog local logName (viewVersion before) (newTopic "lost") >>= (@?= Left (StaleTopic now)),
+      testCase "the first episode cannot take one piece of evidence for the episode before it" $ withLocal $ \_ local -> do
+        facts <- traverse (\n -> right (mkName n) >>= \name -> createTopic local name (newTopic ("fact " <> n)) >>= right >>= fmap headMemoryId . onlyHead) ["me/one", "me/two"]
+        let from ids = (newTopic "episode") {newEdges = Set.fromList (map (Edge DerivedFrom) ids)}
+            appended new = do
+              view <- readTopic local logName >>= right
+              appendLog local logName (viewVersion view) new
+        refused <- appended (from (take 1 facts))
+        case refused of
+          Left (InvalidInput why) -> assertBool (T.unpack why) ("exactly one derived_from" `T.isInfixOf` why)
+          other -> assertFailure (show other)
+        first <- appended (from facts) >>= right >>= fmap headMemoryId . onlyHead
+        second <- appended (from (take 1 facts)) >>= right >>= fmap headMemoryId . onlyHead
+        history <- readLog local logName 10 >>= right
+        map fst (logEntries history) @?= [second, first],
       testCase "topics cannot be appended as logs" $ withLocal $ \_ local -> do
         view <- createTopic local logName (newTopic "topic") >>= right
         appendLog local logName (viewVersion view) (newTopic "episode") >>= (@?= Left (NeedsResolution view)),
