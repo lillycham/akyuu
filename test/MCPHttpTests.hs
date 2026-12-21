@@ -2,11 +2,12 @@
 
 module MCPHttpTests (mcpHttpTests) where
 
+import Akyuu.Config (loadConfigWithEnv)
 import Akyuu.MCP (McpConfig (mcpAgent, mcpCwd, mcpHome, mcpHttp, mcpToolSet), ToolCall, ToolResult (ToolResult), ToolSet (Replicated), defaultMcpConfig, maxRequestLine, runTool)
 import Akyuu.MCP.Http (Session (Session), application, decodeSessionId, encodeSessionId, routesFor, serialised)
-import Akyuu.Ops (IdSpec)
-import Control.Concurrent (forkIO)
-import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar)
+import Akyuu.Ops (Env (envConfig), IdSpec, releasing)
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryReadMVar)
 import Control.Monad (forM, forM_)
 import Data.Aeson (Value (Array, Bool, Number, Object, String), object, (.=))
 import Data.Aeson qualified as A
@@ -26,6 +27,11 @@ import Network.Wai (RequestBodyLength (ChunkedBody, KnownLength), defaultRequest
 import Network.Wai qualified as Wai
 import Network.Wai.Internal (Response (ResponseBuilder), ResponseReceived (ResponseReceived))
 import OpsTests (withOpsEnv)
+import Support (right)
+import System.Directory (doesFileExist)
+import System.Environment (getEnv)
+import System.FilePath ((</>))
+import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
@@ -326,5 +332,31 @@ storeCases =
               putMVar mv (rrStatus r, at ["result", "isError"] v)
             pure mv
           results <- mapM takeMVar dones
-          forM_ results $ \res -> res @?= (200, Just (Bool False))
+          forM_ results $ \res -> res @?= (200, Just (Bool False)),
+      testCase "a search that waits for the embedding command does not hold up other calls" $
+        withOpsEnv $ \dir env -> do
+          let started = dir </> "started"
+              release = dir </> "release"
+              -- Stores vectors at once, and holds the vector of a query.
+              command = "[ \"$AKYUU_EMBED_ROLE\" = document ] || { touch " <> started <> "; while ! [ -e " <> release <> " ]; do sleep 0.02; done; }; echo '[1,0]'"
+              baseCfg = defaultMcpConfig {mcpHome = "/h", mcpCwd = Nothing, mcpHttp = True}
+          path <- getEnv "PATH"
+          cfg <- right =<< loadConfigWithEnv Nothing [("AKYUU_CONFIG", "/dev/null"), ("PATH", path), ("AKYUU_EMBED_COMMAND", command), ("AKYUU_EMBED_MODEL", "held")]
+          lock <- newMVar ()
+          let app = application 7421 (routesFor baseCfg) (serialised lock (\now -> runTool now (releasing lock env {envConfig = cfg})))
+              call name args = do
+                r <- runApp app "POST" ["mcp"] stdHeaders (rpc 1 "tools/call" (object ["name" .= (name :: Text), "arguments" .= args]))
+                at ["result", "isError"] <$> decodeBody r
+              add n = call "add" (object ["ref" .= ("me/" <> n :: Text), "kind" .= ("fact" :: Text), "body" .= n])
+              waitFor file = doesFileExist file >>= \there -> if there then pure () else threadDelay 10000 >> waitFor file
+          add "one" >>= (@?= Just (Bool False))
+          found <- newEmptyMVar
+          _ <- forkIO (call "search" (object ["query" .= ("one" :: Text)]) >>= putMVar found)
+          timeout 10000000 (waitFor started) >>= (@?= Just ())
+          timeout 10000000 (add "two") >>= (@?= Just (Just (Bool False)))
+          tryReadMVar found >>= (@?= Nothing)
+          writeFile release ""
+          timeout 10000000 (takeMVar found) >>= (@?= Just (Just (Bool False)))
+          -- The search took the lock back and gave it up once.
+          tryReadMVar lock >>= (@?= Just ())
     ]

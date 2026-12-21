@@ -13,6 +13,7 @@ module Akyuu.Ops
   ( -- * The environment
     Embedding (..),
     Env (..),
+    releasing,
     resolveRoot,
     withEnv,
     withEnvConfig,
@@ -148,7 +149,8 @@ import Akyuu.Tombstone qualified as Tombstone
 import Akyuu.Topic (Entry (Entry))
 import Akyuu.Topic qualified as Topic
 import Control.Concurrent (threadDelay)
-import Control.Exception (bracket, finally)
+import Control.Concurrent.MVar (MVar, putMVar, takeMVar)
+import Control.Exception (bracket, bracket_, finally, uninterruptibleMask_)
 import Control.Monad (filterM, forM, forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), except, runExceptT, throwE, withExceptT)
@@ -185,8 +187,19 @@ data Env = Env
     envCache :: Cache,
     envConfig :: Config.Config,
     envEmbedding :: Embedding,
-    envShingles :: IORef (Map.Map Id (Set Text))
+    envShingles :: IORef (Map.Map Id (Set Text)),
+    -- | How to run a slow step that does not touch the store, the refs or the
+    -- cache: the embedding command. A server that holds a lock for each call
+    -- lets go of it here ('releasing').
+    envOutside :: forall a. IO a -> IO a
   }
+
+-- | An 'Env' for a caller that holds this lock during each call. The embedding
+-- command then runs without the lock, so a slow model does not stop the calls
+-- of other clients. A write of another client can come in between, which a
+-- search permits: it reads the vectors before the command, and the cache after.
+releasing :: MVar () -> Env -> Env
+releasing lock env = env {envOutside = bracket_ (putMVar lock ()) (uninterruptibleMask_ (takeMVar lock))}
 
 -- | Choose the root directory of the store. This function is pure.
 --
@@ -228,7 +241,7 @@ withEnvConfig root cfg act = do
             rs <- withExceptT RefFailed (ExceptT (openRefs root))
             c <- withExceptT CacheFailed (ExceptT (openCache root))
             sh <- liftIO (newIORef Map.empty)
-            pure (Env s rs c cfg Inline sh)
+            pure (Env s rs c cfg Inline sh id)
           case opened of
             Left e -> pure (Left e)
             Right env -> act env `finally` closeCache (envCache env)
@@ -580,7 +593,7 @@ withVectors :: Env -> (Embed.VectorStore -> IO a) -> IO (Either Text a)
 withVectors env act = do
   case envEmbedding env of
     Inline -> pure ()
-    Queued q -> void (EmbedQueue.settleSmall q 2 1000000)
+    Queued q -> void (envOutside env (EmbedQueue.settleSmall q 2 1000000))
   -- Only expected I/O and SQLite failures become a fallback; cancellation
   -- must still reach the caller. Bracket the open result to close on timeout.
   r <-
@@ -608,7 +621,7 @@ meaningFor env only q = do
     Just (_, Left why) -> unavailable why
     Just (_, Right []) -> unavailable "No memory has a vector yet. Run: akyuu embed"
     Just (e, Right vs) -> do
-      r <- Embed.runEmbedder e Embed.QueryText q
+      r <- envOutside env (Embed.runEmbedder e Embed.QueryText q)
       let minScore = fromMaybe (-1) (Embed.embMin e)
       case r of
         Left why -> unavailable why

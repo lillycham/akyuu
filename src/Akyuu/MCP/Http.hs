@@ -36,7 +36,7 @@ where
 
 import Akyuu.MCP (McpConfig (mcpAgent, mcpCwd, mcpHttp, mcpToolSet), McpTool, ToolResult, ToolSet (Maintenance, Ordinary, Replicated, Topic), answerValue, httpSupportedVersions, logLine, maxRequestLine, runReplicaTool, runTool, sessionConfig)
 import Akyuu.NewMemory (checkField)
-import Akyuu.Ops (Env)
+import Akyuu.Ops (Env, releasing)
 import Akyuu.Sync.Topics qualified as Topics
 import Akyuu.Web.Api (securityHeaders)
 import Akyuu.Web.Server (hostAllowed, loopbackPort)
@@ -260,11 +260,12 @@ serveHttpWithDrain port cfg run drain ready =
       drain
 
 -- | Serve a standard store over Streamable HTTP, serialising tool calls across
--- the shared SQLite cache connection.
+-- the shared SQLite cache connection. A call lets go of the lock while it waits
+-- for the embedding command.
 serve :: McpConfig -> Env -> Int -> (Int -> IO ()) -> IO ()
 serve cfg env port ready = do
   lock <- newMVar ()
-  let runner = serialised lock (\now -> runTool now env)
+  let runner = serialised lock (\now -> runTool now (releasing lock env))
       drain = void (timeout 10000000 (takeMVar lock))
   serveHttpWithDrain port cfg runner drain ready
 

@@ -26,7 +26,7 @@
 --
 -- The server answers one request at a time. The SQLite connection of the
 -- cache is shared, and two transactions on one connection cannot run at
--- once.
+-- once. Only the embedding command of a search runs beside other requests.
 module Akyuu.Web.Server
   ( defaultPort,
     serve,
@@ -39,7 +39,7 @@ module Akyuu.Web.Server
 where
 
 import Akyuu.Error (AkyuuError)
-import Akyuu.Ops (Env)
+import Akyuu.Ops (Env, releasing)
 import Akyuu.Web.Api (Endpoint, WebRequest (WebRequest, reqMethod, reqPath, reqQuery), WebResponse (WebResponse, resBody, resHeaders, resStatus), route, runEndpoint, securityHeaders)
 import Control.Concurrent.MVar (newMVar, withMVar)
 import Control.Exception (bracket)
@@ -67,7 +67,7 @@ defaultPort = 7420
 serve :: Env -> Int -> (Int -> IO ()) -> IO ()
 serve env port ready = do
   lock <- newMVar ()
-  let run e = withMVar lock (\_ -> runEndpoint env e)
+  let run e = withMVar lock (\_ -> runEndpoint (releasing lock env) e)
   serveApplication port (\p -> application p run) ready
 
 -- | Shared loopback binding for read-only front ends with different read models.
