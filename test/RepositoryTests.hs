@@ -21,6 +21,7 @@ import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Either (isLeft)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -28,7 +29,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Time (UTCTime (UTCTime), fromGregorian)
-import Support (right, withTempDir)
+import Support (must, right, withTempDir)
 import System.Directory (canonicalizePath, createDirectory, doesFileExist, listDirectory, removeFile)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath ((</>))
@@ -60,9 +61,6 @@ oversizedTests =
         (if directory == "checkpoints" then loadSnapshot repo else verifyRepository repo) >>= (@?= Left (Repository.OversizedData canonical))
     | directory <- ["objects", "events", "checkpoints"]
     ]
-
-must :: (Show e) => Either e a -> a
-must = either (error . show) id
 
 store :: StoreId
 store = StoreId (must (mkIdentifier (BS.replicate 16 0)))
@@ -537,7 +535,3 @@ eventName value = let EventId digest = eventId value in digestName digest
 assertLeft :: (Show b) => Either a b -> IO ()
 assertLeft (Left _) = pure ()
 assertLeft (Right value) = assertFailure ("Unexpected success: " <> show value)
-
-isLeft :: Either a b -> Bool
-isLeft (Left _) = True
-isLeft _ = False

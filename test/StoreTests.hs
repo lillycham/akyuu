@@ -4,17 +4,16 @@ module StoreTests (storeTests) where
 
 import Akyuu.Id (Id, hashBytes)
 import Akyuu.Id qualified as Id
-import Akyuu.Memory (Memory, memoryId, renderMemory)
+import Akyuu.Memory (memoryId, renderMemory)
 import Akyuu.Store (Store, StoreError (BadMemory, Corrupt, NotFound, StoreIO), add, exists, get, getVerified, list, listPrefix, objectPath, openStore, storeRoot, trash, verify)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.List (sort)
 import Data.Set qualified as Set
-import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import MemoryTests (genMemory, shrinkMemory)
-import Support (nid, right, testMemory, withTempDir)
+import Support (mem, nid, right, withTempDir)
 import System.Directory
   ( createDirectoryIfMissing,
     doesDirectoryExist,
@@ -71,11 +70,6 @@ isBadMemory i (BadMemory j _) = i == j
 isBadMemory _ _ = False
 
 -- Test data ------------------------------------------------------------
-
--- A small memory. Only the body changes between memories.
-mem :: Text -> Memory
-mem body =
-  testMemory "fact" (posixSecondsToUTCTime 1791201600) "claude" (Set.empty) body
 
 -- Bytes that are not a memory.
 garbage :: ByteString

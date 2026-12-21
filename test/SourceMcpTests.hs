@@ -18,7 +18,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import OpsTests (withOpsEnv)
-import Support (nid, right)
+import Support (at, nid, right)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
@@ -104,11 +104,6 @@ cfg set roots = defaultMcpConfig {mcpToolSet = set, mcpSource = roots}
 
 names :: McpConfig -> [Text]
 names c = [n | t <- toolsForConfig c, Just (String n) <- [at ["name"] t]]
-
-at :: [Text] -> Value -> Maybe Value
-at [] v = Just v
-at (k : ks) (Object o) = KM.lookup (K.fromText k) o >>= at ks
-at _ _ = Nothing
 
 asObject :: Value -> Maybe (KM.KeyMap Value)
 asObject (Object o) = Just o

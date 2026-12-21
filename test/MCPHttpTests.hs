@@ -11,7 +11,6 @@ import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryRea
 import Control.Monad (forM, forM_)
 import Data.Aeson (Value (Array, Bool, Number, Object, String), object, (.=))
 import Data.Aeson qualified as A
-import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -27,7 +26,7 @@ import Network.Wai (RequestBodyLength (ChunkedBody, KnownLength), defaultRequest
 import Network.Wai qualified as Wai
 import Network.Wai.Internal (Response (ResponseBuilder), ResponseReceived (ResponseReceived))
 import OpsTests (withOpsEnv)
-import Support (right)
+import Support (at, right)
 import System.Directory (doesFileExist)
 import System.Environment (getEnv)
 import System.FilePath ((</>))
@@ -117,11 +116,6 @@ decodeBody :: RawResp -> IO Value
 decodeBody r = case A.eitherDecode (rrBody r) of
   Right v -> pure v
   Left e -> assertFailure ("expected JSON body, got error: " <> e <> " in " <> show (rrBody r))
-
-at :: [Text] -> Value -> Maybe Value
-at [] v = Just v
-at (k : ks) (Object o) = KM.lookup (K.fromText k) o >>= at ks
-at _ _ = Nothing
 
 dummyApp :: McpConfig -> Wai.Application
 dummyApp cfg = application 7421 (routesFor cfg) (\_ (_ :: ToolCall IdSpec) -> pure (ToolResult "ok" False Nothing))

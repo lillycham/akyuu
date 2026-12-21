@@ -636,4 +636,3 @@ collect c s rs p temps = withGCLock s $ \held -> runExceptT $ do
 fromTombstoneError :: TombstoneError -> GCError
 fromTombstoneError (TombstoneIO e) = GCIO e
 fromTombstoneError (TombstoneCorrupt i e) = CorruptTombstone i e
-

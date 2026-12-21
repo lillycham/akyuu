@@ -10,7 +10,7 @@ import Akyuu.GC (Policy (gracePeriod), defaultPolicy)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, Supersedes))
 import Akyuu.Id (IdParseError (BadHex), hashBytes, parse, render)
 import Akyuu.Levels (LogView (Resolution, Todo), defaultKeep, defaultSize)
-import Akyuu.MCP (CallError (BadArguments, UnknownTool), ContextArgs (ctxBudget, ctxCwd, ctxPage, ctxRefs, ctxTier), Draft (Draft), LogArgs (logFull, logLimit, logView), McpConfig (mcpAgent, mcpCwd, mcpHome, mcpPolicyRef), ReplicaCall, ReviewArgs (ReviewArgs), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSummarise, CallSupersede, CallUnfold), ToolResult (ToolResult), clientAgentValue, defaultMcpConfig, firstLine, decodeLine, handleMessage, logArgs, maxRequestLine, noContextArgs, parseToolCallFor, runTool, supportedVersions)
+import Akyuu.MCP (CallError (BadArguments, UnknownTool), ContextArgs (ctxBudget, ctxCwd, ctxPage, ctxRefs, ctxTier), Draft (Draft), LogArgs (logFull, logLimit, logView), McpConfig (mcpAgent, mcpCwd, mcpHome, mcpPolicyRef), ReplicaCall, ReviewArgs (ReviewArgs), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSummarise, CallSupersede, CallUnfold), ToolResult (ToolResult), clientAgentValue, decodeLine, defaultMcpConfig, firstLine, handleMessage, logArgs, maxRequestLine, noContextArgs, parseToolCallFor, runTool, supportedVersions)
 import Akyuu.MCP qualified as MCP
 import Akyuu.Ops (IdSpec (Full, Prefix), NewMemory (newAboutRefs), SearchMode (Fused, TextOnly), runGC)
 import Akyuu.Query (SearchOptions (SearchOptions), defaultSearchOptions)
@@ -30,7 +30,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import OpsTests (withOpsEnv)
-import Support (newMem, nid, right)
+import Support (at, newMem, nid, right)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?), (@?=))
 
@@ -197,12 +197,6 @@ callReq n as = req (Number 1) "tools/call" (object ["name" .= n, "arguments" .= 
 -- The short form of an id that a tool printed whole.
 shortOf :: Text -> Text
 shortOf t = either (error . show) shortId (parse t)
-
--- Follow a path of keys into a value.
-at :: [Text] -> Value -> Maybe Value
-at [] v = Just v
-at (k : ks) (Object o) = KM.lookup (K.fromText k) o >>= at ks
-at _ _ = Nothing
 
 -- The error code of a response.
 errCode :: Maybe Value -> Maybe Value

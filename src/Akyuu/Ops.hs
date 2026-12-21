@@ -1507,4 +1507,3 @@ tiersRefOf = refFromLoadedConfig Config.cfgTiersRef
 refFromLoadedConfig :: (Config.Config -> Config.Sourced Text) -> Config.Config -> Maybe Name -> Either AkyuuError Name
 refFromLoadedConfig _ _ (Just n) = Right n
 refFromLoadedConfig get c Nothing = let t = Config.sValue (get c) in first (BadName t) (Refs.mkName t)
-

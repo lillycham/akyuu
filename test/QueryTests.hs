@@ -3,9 +3,8 @@
 module QueryTests (queryTests) where
 
 import Akyuu.Cache (Hit (Hit, hitId), closeCache, index, openCache)
-import Akyuu.Graph (Dir (In, Out), Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, predecessors, singleton, successors, withinHops)
+import Akyuu.Graph (Dir (In, Out), Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, predecessors, successors, withinHops)
 import Akyuu.Id (Id)
-import Akyuu.Memory (Memory)
 import Akyuu.Query (Match (matchId, matchSnippet, matchSupersededBy), Neighbour (Neighbour, neighbourDir, neighbourId, neighbourKind), RefLink (RefLink), SearchOptions (SearchOptions, searchFollow, searchHops, searchLimit), SearchResult (SearchResult, context, matches), defaultSearchOptions, headsFirst, neighbourList, neighbours, refLinkList, resolve, search, searchResult)
 import Akyuu.Refs (mkName)
 import Akyuu.Store (add, openStore)
@@ -13,12 +12,10 @@ import Control.Exception (bracket)
 import Data.Map.Strict qualified as Map
 import Data.Set (Set)
 import Data.Set qualified as Set
-import Data.Text (Text)
-import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
-import Support (nid, right, testMemory, withTempDir)
+import Support (build, genGraph, memWith, nid, right, universe, withTempDir)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
-import Test.Tasty.QuickCheck (Gen, Property, Testable, chooseInt, conjoin, counterexample, elements, forAll, listOf, sublistOf, testProperty, (===))
+import Test.Tasty.QuickCheck (Gen, Property, Testable, chooseInt, conjoin, counterexample, elements, forAll, sublistOf, testProperty, (===))
 
 queryTests :: TestTree
 queryTests =
@@ -41,9 +38,6 @@ b = nid 1
 c = nid 2
 d = nid 3
 x = nid 9 -- never a node
-
-build :: [(Id, [(EdgeType, Id)])] -> Graph
-build = foldMap (\(i, es) -> singleton i [Edge k t | (k, t) <- es])
 
 -- d about c, c derived-from b, b supersedes a.
 line :: Graph
@@ -152,14 +146,8 @@ refLinkCases =
 
 -- Properties -----------------------------------------------------------
 
-universe :: [Id]
-universe = map nid [0 .. 5]
-
 kinds :: [EdgeType]
 kinds = [minBound .. maxBound]
-
-genGraph :: Gen Graph
-genGraph = build <$> listOf ((,) <$> elements universe <*> listOf ((,) <$> elements kinds <*> elements universe))
 
 genHits :: Gen [Hit]
 genHits = map hit . Set.toList . Set.fromList <$> sublistOf universe
@@ -209,10 +197,6 @@ properties =
     ]
 
 -- I/O ------------------------------------------------------------------
-
-memWith :: Text -> [Edge] -> Memory
-memWith body es =
-  testMemory "fact" (posixSecondsToUTCTime 1791201600) "claude" (Set.fromList es) body
 
 ioCases :: TestTree
 ioCases =

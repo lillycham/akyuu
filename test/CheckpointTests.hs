@@ -6,9 +6,11 @@ import Akyuu.Id qualified as Id
 import Akyuu.Sync.Checkpoint (CheckpointError (NonCanonicalCheckpoint, PendingObjectEvicted, UnknownEvictedObject, UnknownPendingEvent, UnknownPendingObject), activeObjects, checkpointId, mkCheckpoint, parseCheckpoint, renderCheckpoint, withEvicted)
 import Akyuu.Sync.Types (EventId (EventId), StoreId (StoreId), mkIdentifier)
 import Data.ByteString qualified as BS
+import Data.Either (isLeft)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import Support (must)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 
@@ -49,10 +51,3 @@ checkpointTests =
     event = EventId (Id.hashBytes "event")
     object = Id.hashBytes "object"
     sample = must (mkCheckpoint store (Set.singleton event) (Set.singleton object) (Set.singleton event) (Set.singleton object))
-
-must :: (Show e) => Either e a -> a
-must = either (error . show) id
-
-isLeft :: Either a b -> Bool
-isLeft (Left _) = True
-isLeft _ = False

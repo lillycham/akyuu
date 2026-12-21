@@ -7,6 +7,7 @@ import Data.ByteString qualified as BS
 import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Support (build, universe)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
@@ -37,14 +38,8 @@ b = nid 1
 c = nid 2
 x = nid 3 -- never a node in the hand-built graphs
 
-universe :: [Id]
-universe = map nid [0 .. 5]
-
 kinds :: [EdgeType]
 kinds = [minBound .. maxBound]
-
-build :: [Memory] -> Graph
-build = foldMap (\(i, es) -> singleton i [Edge k t | (k, t) <- es])
 
 -- A chain: b supersedes a, and c supersedes b.
 chain :: Graph

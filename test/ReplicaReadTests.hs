@@ -14,9 +14,7 @@ import Akyuu.Sync.Topics (TopicError (ConfigurationChanged, InvalidInput, LogCha
 import Akyuu.Sync.Topics qualified as Topics
 import Akyuu.Sync.Web qualified as Web
 import Control.Monad (void)
-import Data.Aeson (Value (Array, Object, String))
-import Data.Aeson.Key qualified as Key
-import Data.Aeson.KeyMap qualified as KM
+import Data.Aeson (Value (Array, String))
 import Data.ByteString qualified as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Set qualified as Set
@@ -26,7 +24,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Network.HTTP.Types (statusCode)
 import Network.Wai qualified as Wai
 import Network.Wai.Internal (ResponseReceived (ResponseReceived))
-import Support (right)
+import Support (at, right)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
@@ -295,8 +293,3 @@ webTests =
 assertInvalid :: (Show a) => Either TopicError a -> IO ()
 assertInvalid (Left (InvalidInput _)) = pure ()
 assertInvalid result = assertFailure ("Expected invalid input: " <> show result)
-
-at :: [Text] -> Value -> Maybe Value
-at [] value = Just value
-at (key : rest) (Object fields) = KM.lookup (Key.fromText key) fields >>= at rest
-at _ _ = Nothing

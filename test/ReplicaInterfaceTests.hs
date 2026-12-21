@@ -8,12 +8,11 @@ import Akyuu.Ops qualified as Ops
 import Akyuu.Sync.State (versionText)
 import Akyuu.Sync.Topics (TopicView (viewVersion), createTopic)
 import Data.Aeson (Value (Array, Bool, Number, Object, String), eitherDecodeStrict', object, (.=))
-import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
 import Data.Text (Text)
 import Data.Text qualified as T
 import Options.Applicative (ParserResult (Success))
-import Support (right)
+import Support (at, right)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import TopicsTests (forkTopic, newTopic, topicName, withLocal)
@@ -95,11 +94,6 @@ replicaInterfaceTests =
     assertBad :: Either CallError ReplicaCall -> IO ()
     assertBad (Left (BadArguments _)) = pure ()
     assertBad value = assertFailure ("Expected bad arguments, got " <> show value)
-
-at :: [Text] -> Value -> Maybe Value
-at [] value = Just value
-at (key : rest) (Object values) = KM.lookup (Key.fromText key) values >>= at rest
-at _ _ = Nothing
 
 arrayLength :: Maybe Value -> Int
 arrayLength (Just (Array values)) = foldr (\_ count -> count + 1) 0 values

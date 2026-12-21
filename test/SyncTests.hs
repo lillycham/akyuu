@@ -6,28 +6,27 @@ import Akyuu.Id (Id)
 import Akyuu.Id qualified as Id
 import Akyuu.Memory (timeFormat)
 import Akyuu.Refs (Name, mkName)
-import Akyuu.Sync.Event (Event, EventError (EventTooLarge, NonCanonicalEvent, TooManyParents), eventAction, eventId, eventTime, maxEventBytes, maxEventParents, mkEvent, parseEvent, renderEvent)
+import Akyuu.Sync.Event (Event, EventError (EventTooLarge, NonCanonicalEvent, TooManyParents), eventAction, eventId, maxEventBytes, maxEventParents, mkEvent, parseEvent, renderEvent)
 import Akyuu.Sync.Stamp (formatStamp, parseStamp)
 import Akyuu.Sync.State (RefKind (LogKind, TopicKind), ResourceState (LogHeads, PinState, RefTypeConflict, Registered, ReviewState, TopicHeads), State, StateError (IncompatibleStores, InvalidRefTransition, InvalidRegistration, MissingParent, NeedsResolution, ParentResourceMismatch, StaleVersion, UnknownReplica, WrongEventId, WrongParents, WrongStore), applyLocal, empty, events, fromBytes, fromEvents, interpret, merge, resourceHeads, version)
 import Akyuu.Sync.State qualified as State
 import Akyuu.Sync.Types (Action (AppendLog, ClearPin, ClearReview, RegisterReplica, ResolveLog, ResolveTopic, SetPin, SetReview, SetTopic), EventId (EventId), Identifier, Nonce (Nonce), ReplicaId (ReplicaId), Resource (PinResource, RefResource, RegistryResource, ReviewResource), ReviewValue (ReviewValue), StoreId (StoreId), mkIdentifier, parseIdentifier, renderIdentifier)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Either (isLeft)
 import Data.List (permutations)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Time (UTCTime (UTCTime, utctDayTime), defaultTimeLocale, formatTime, fromGregorian, parseTimeM, picosecondsToDiffTime, secondsToDiffTime)
+import Support (must)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 import Test.Tasty.QuickCheck (Gen, chooseInt, chooseInteger, conjoin, elements, forAll, frequency, shuffle, testProperty, vectorOf, (===))
 
 syncTests :: TestTree
 syncTests = testGroup "Akyuu.Sync" [encodingTests, validationTests, topicTests, logTests, removalTests, localTests, lawTests, stampTests]
-
-must :: (Show e) => Either e a -> a
-must = either (error . show) id
 
 ident :: Int -> Identifier
 ident n = must (mkIdentifier (BS.replicate 16 (fromIntegral n)))
@@ -343,7 +342,3 @@ lawTests =
         let snapshot = state [root, left, right, resolved]
         fromBytes store [(key, renderEvent e) | (key, e) <- Map.toAscList (events snapshot)] @?= Right snapshot
     ]
-
-isLeft :: Either a b -> Bool
-isLeft (Left _) = True
-isLeft _ = False

@@ -4,7 +4,7 @@ module CheckTests (checkTests) where
 
 import Akyuu.Check (CheckOptions (hubDegree, longLog), Finding (findingIds, findingKind, findingRelated, findingSeverity), FindingKind (DuplicateBody, Fork, Hub, LongLog, MissingRef, NearDuplicate, StaleLink, Unreferenced), Inputs (Inputs), Severity (Info, Problem), check, defaultCheckOptions, findingWhy, jaccard, normalise, shingles)
 import Akyuu.GC (Roots (Roots, rootPins, rootRefs, rootTemps))
-import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph, singleton)
+import Akyuu.Graph (EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph)
 import Akyuu.Id (Id)
 import Akyuu.Refs (Name, mkName)
 import Data.List (tails)
@@ -12,7 +12,7 @@ import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Support (nid)
+import Support (build, nid)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
 import Test.Tasty.QuickCheck (choose, classify, forAll, testProperty, vectorOf, (===))
@@ -43,9 +43,6 @@ b = nid 1
 c = nid 2
 d = nid 3
 e = nid 4
-
-build :: [(Id, [(EdgeType, Id)])] -> Graph
-build = foldMap (\(i, es) -> singleton i [Edge k t | (k, t) <- es])
 
 -- Roots with the given refs.
 held :: [Id] -> Roots

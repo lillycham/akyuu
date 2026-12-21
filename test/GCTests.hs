@@ -4,20 +4,19 @@ module GCTests (gcTests) where
 
 import Akyuu.Cache (Cache, cachedIds, closeCache, openCache, sync)
 import Akyuu.GC (GCError (GCLocked, GCRefs), Observed (Observed), Policy (Policy, gracePeriod, keepGenerations, trashTTL), Reason (HeldByPin, HeldByRef, HeldByTemp, IsYoung, RetainedBy), Roots (Roots, rootPins, rootRefs, rootTemps), RunReport (planned, swept), SweepReport (SweepReport, deleted, trashed), Why (Why, whyIsNode, whyLive, whyPath, whyReasons), allRoots, collect, defaultPolicy, dryRun, explain, explainAll, plan, readRoots, recheck, sweep, withGCLock)
-import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph, nodes, reachable, retains, singleton, successors)
+import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Follows, Refines, Supersedes), Graph, nodes, reachable, retains, successors)
 import Akyuu.Id (Id)
-import Akyuu.Memory (Memory)
 import Akyuu.Pins (listPins, pin, pinPath, unpin)
 import Akyuu.Refs (Expected (Unchecked), RefError (CorruptRef), Refs, mkName, openRefs, refPath, setRef)
-import Akyuu.Store (Store, add, objectPath, openStore, trashPath)
 import Akyuu.Snapshot (snapshot)
+import Akyuu.Store (Store, add, objectPath, openStore, trashPath)
 import Akyuu.Tombstone (Tombstone (Tombstone), TombstoneError (TombstoneCorrupt), TombstoneParseError (BadTombstone, TombstoneNotUtf8), listTombstones, listTrash, lookupTombstone, parseTombstone, renderTombstone, tombstonePath)
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (bracket)
 import Control.Monad (forM)
 import Data.ByteString qualified as BS
-import Data.List (isPrefixOf, sort)
+import Data.List (sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set (Set)
@@ -25,12 +24,12 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (UTCTime, addUTCTime, getCurrentTime, nominalDay)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
-import Support (nid, right, testMemory, withTempDir)
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, setModificationTime)
+import Support (build, genGraph, mem, memWith, nid, right, treeOf, universe, withTempDir)
+import System.Directory (createDirectoryIfMissing, doesFileExist, setModificationTime)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
-import Test.Tasty.QuickCheck (Arbitrary (arbitrary), Gen, Property, Testable (property), choose, conjoin, counterexample, elements, forAll, listOf, sublistOf, testProperty, (===))
+import Test.Tasty.QuickCheck (Arbitrary (arbitrary), Gen, Property, Testable (property), choose, conjoin, counterexample, elements, forAll, sublistOf, testProperty, (===))
 
 gcTests :: TestTree
 gcTests =
@@ -78,9 +77,6 @@ obs = Observed t0
 -- Every node of the graph is old.
 allOld :: Graph -> Map Id UTCTime
 allOld g = Map.fromSet (const old) (nodes g)
-
-build :: [(Id, [(EdgeType, Id)])] -> Graph
-build = foldMap (\(i, es) -> singleton i [Edge k t | (k, t) <- es])
 
 roots :: [Id] -> Roots
 roots is = Roots {rootRefs = Set.fromList is, rootPins = Set.empty, rootTemps = Set.empty}
@@ -155,18 +151,6 @@ planTests =
     ]
 
 -- Properties -----------------------------------------------------------
-
-universe :: [Id]
-universe = map nid [0 .. 5]
-
-genGraph :: Gen Graph
-genGraph =
-  build
-    <$> listOf
-      ( (,)
-          <$> elements universe
-          <*> listOf ((,) <$> elements [minBound .. maxBound] <*> elements universe)
-      )
 
 genSet :: Gen (Set Id)
 genSet = Set.fromList <$> sublistOf universe
@@ -665,13 +649,6 @@ withEnv act = withTempDir $ \dir -> do
   rs <- right =<< openRefs dir
   bracket (right =<< openCache dir) closeCache $ \cache -> act s rs cache dir
 
-memWith :: Text -> [Edge] -> Memory
-memWith body es =
-  testMemory "fact" t0 "claude" (Set.fromList es) body
-
-mem :: Text -> Memory
-mem body = memWith body []
-
 -- Set a ref to each Id in turn, so the last one is current.
 setTo :: Refs -> Text -> [Id] -> IO ()
 setTo rs name ids = do
@@ -708,22 +685,3 @@ gcOnce s rs cache p t = do
   rep <- right =<< sweep s p t doomed
   _ <- right =<< sync cache s
   pure (doomed, rep)
-
--- Every file under a directory, with its content, in order. The cache files
--- are left out: SQLite can touch its own files (the WAL index) on a read.
--- The tests check the cache with 'cachedIds'.
-treeOf :: FilePath -> IO [(FilePath, BS.ByteString)]
-treeOf root = sort <$> go ""
-  where
-    go rel = do
-      names <- listDirectory (root </> rel)
-      concat
-        <$> forM
-          (filter (not . ("cache.sqlite" `isPrefixOf`)) names)
-          ( \n -> do
-              let r = rel </> n
-              isDir <- doesDirectoryExist (root </> r)
-              if isDir
-                then ((r, "<dir>") :) <$> go r
-                else (\bs -> [(r, bs)]) <$> BS.readFile (root </> r)
-          )

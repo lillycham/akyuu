@@ -4,7 +4,7 @@ module SupersedeTests (supersedeTests) where
 
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Supersedes))
 import Akyuu.Id (Id)
-import Akyuu.Memory (Memory, memEdges)
+import Akyuu.Memory (memEdges)
 import Akyuu.Refs (Expected (MustBeAbsent), Name, Ref (current, history), RefError (NoSuchRef, Stale), Refs, getRef, mkName, openRefs, setRef)
 import Akyuu.Store qualified as Store
 import Akyuu.Supersede (SupersedeError (SupersedeRef), supersede, supersedeFrom)
@@ -13,10 +13,8 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (forM)
 import Data.Either (isRight)
 import Data.Set qualified as Set
-import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
-import Support (right, testMemory, withTempDir)
+import Support (mem, memWith, right, withTempDir)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 
@@ -30,14 +28,6 @@ supersedeTests =
     ]
 
 -- Test helpers ---------------------------------------------------------
-
--- A memory with this body and these edges. Everything else is fixed.
-memWith :: Text -> [Edge] -> Memory
-memWith body es =
-  testMemory "fact" (posixSecondsToUTCTime 1791201600) "claude" (Set.fromList es) body
-
-mem :: Text -> Memory
-mem body = memWith body []
 
 -- A fresh store and refs in one directory. The ref @claude/notes@ points to
 -- the memory "v1". The test gets the store, the refs, the name and the 'Id'

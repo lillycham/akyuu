@@ -21,10 +21,9 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (diffUTCTime, getCurrentTime)
-import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Database.SQLite.Simple (Error (ErrorBusy), Only (fromOnly), SQLError (sqlError), execute_, query_, withConnection)
 import MemoryTests (genMemory, shrinkMemory)
-import Support (nid, right, testMemory, withTempDir)
+import Support (mem, memWith, nid, right, withTempDir)
 import System.Directory (createDirectoryIfMissing, createFileLink, doesFileExist, removeFile)
 import System.FilePath (takeDirectory, (</>))
 import Test.Tasty (TestTree, testGroup)
@@ -73,14 +72,6 @@ withEnv :: (Store -> Cache -> FilePath -> IO a) -> IO a
 withEnv act = withTempDir $ \dir -> do
   s <- right =<< openStore dir
   bracket (right =<< openCache dir) closeCache $ \c -> act s c dir
-
--- A memory with this body and these edges. Everything else is fixed.
-memWith :: Text -> [Edge] -> Memory
-memWith body es =
-  testMemory "fact" (posixSecondsToUTCTime 1791201600) "claude" (Set.fromList es) body
-
-mem :: Text -> Memory
-mem body = memWith body []
 
 -- Add memories to the store, and return their 'Id' values.
 addAll :: Store -> [Memory] -> IO [Id]

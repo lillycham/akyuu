@@ -5,11 +5,11 @@ module WebTests (webTests, at, atKey, strings, treeOf) where
 import Akyuu.Cache (Summary (Summary, sumCreated), cachedIds)
 import Akyuu.Cache qualified as Cache
 import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadId, BadIdSpec, BadInput, CacheFailed, NoSuchPrefix, Pruned, StoreFailed), describe)
-import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, singleton)
+import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph)
 import Akyuu.Id (Id, IdParseError (BadLength), hashBytes, render)
 import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), addMemory, setRefTo, supersedeMemory)
-import Akyuu.Query (SearchOptions (searchHops, searchLimit), defaultSearchOptions)
 import Akyuu.Pins qualified as Pins
+import Akyuu.Query (SearchOptions (searchHops, searchLimit), defaultSearchOptions)
 import Akyuu.Refs (Expected (MustBeAbsent), mkName)
 import Akyuu.Store (StoreError (NotFound))
 import Akyuu.Store qualified as Store
@@ -18,16 +18,13 @@ import Akyuu.Web.Api (Endpoint (CheckEndpoint, ExplainEndpoint, GraphEndpoint, M
 import Akyuu.Web.Model (GraphData (GraphData, gdAboutRefs, gdCached, gdGraph, gdStore, gdSummaries, gdTombstones), GraphEdge (geDst, geSrc), GraphNode (gnId, gnInStore, gnStatus), GraphView (gvEdges, gvNodes, gvSeeds, gvTotalEdges, gvTotalNodes, gvTruncated), NodeStatus (HeadNode, MissingTarget, PrunedTarget, SupersededNode), Window (Window, winAll, winFocus, winHops, winLimit), defaultWindow, graphView, graphViewJSON, selectWindow)
 import Akyuu.Web.Page (dataMarker, fontsMarker, indexPage, scriptSafeJSON, vizPage)
 import Akyuu.Web.Server (application, hostAllowed, toWebRequest)
-import Control.Monad (forM, forM_)
-import Data.Aeson (Value (Array, Bool, Null, Number, Object, String), object, (.=))
+import Control.Monad (forM_)
+import Data.Aeson (Value (Array, Bool, Null, Number, String), object, (.=))
 import Data.Aeson qualified as A
-import Data.Aeson.Key qualified as K
-import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Functor.Identity (Identity, runIdentity)
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.List (isPrefixOf, sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
@@ -40,12 +37,10 @@ import Network.HTTP.Types (statusCode)
 import Network.Wai qualified as Wai
 import Network.Wai.Internal (ResponseReceived (ResponseReceived))
 import OpsTests (note, withOpsEnv)
-import Support (newMem, nid, right, testMemory)
-import System.Directory (doesDirectoryExist, listDirectory)
-import System.FilePath ((</>))
+import Support (at, build, genGraph, newMem, nid, right, testMemory, treeOf)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
-import Test.Tasty.QuickCheck (Gen, choose, conjoin, elements, forAll, listOf, testProperty, (===))
+import Test.Tasty.QuickCheck (choose, conjoin, forAll, testProperty, (===))
 
 webTests :: TestTree
 webTests =
@@ -103,12 +98,6 @@ serverCases =
     ]
 
 -- Helpers --------------------------------------------------------------
-
--- Follow a path of keys into a value.
-at :: [Text] -> Value -> Maybe Value
-at [] v = Just v
-at (k : ks) (Object o) = KM.lookup (K.fromText k) o >>= at ks
-at _ _ = Nothing
 
 -- One key of an object, by an 'Id' or another text.
 atKey :: Text -> Value -> Maybe Value
@@ -228,9 +217,6 @@ routeCases =
 t0 :: UTCTime
 t0 = posixSecondsToUTCTime 1791201600
 
-build :: [(Id, [(EdgeType, Id)])] -> Graph
-build = foldMap (\(i, es) -> singleton i [Edge k t | (k, t) <- es])
-
 -- A summary for each node, created n seconds after t0.
 summariesFor :: [(Id, Int)] -> Map.Map Id Summary
 summariesFor xs = Map.fromList [(i, Summary i "fact" "claude" (addUTCTime (fromIntegral n) t0) "line") | (i, n) <- xs]
@@ -321,17 +307,6 @@ windowCases =
 nid' :: Int -> Id
 nid' n = hashBytes (TE.encodeUtf8 (T.pack (show n)))
 
-genGraph :: Gen Graph
-genGraph =
-  build
-    <$> listOf
-      ( (,)
-          <$> elements universe
-          <*> listOf ((,) <$> elements [minBound .. maxBound] <*> elements universe)
-      )
-  where
-    universe = map nid [0 .. 6]
-
 -- The page -------------------------------------------------------------
 
 pageCases :: TestTree
@@ -372,24 +347,6 @@ call :: Env -> [Text] -> [(Text, Maybe Text)] -> IO (Int, Value)
 call env p q = do
   r <- route (runEndpoint env) (get p q)
   pure (resStatus r, fromMaybe Null (body r))
-
--- Every file under a directory with its content. The cache files are left
--- out, because SQLite can touch its own files on a read.
-treeOf :: FilePath -> IO [(FilePath, BS.ByteString)]
-treeOf root = sort <$> go ""
-  where
-    go rel = do
-      names <- listDirectory (root </> rel)
-      concat
-        <$> forM
-          (filter (not . ("cache.sqlite" `isPrefixOf`)) names)
-          ( \n -> do
-              let r = rel </> n
-              isDir <- doesDirectoryExist (root </> r)
-              if isDir
-                then ((r, "<dir>") :) <$> go r
-                else (\bs -> [(r, bs)]) <$> BS.readFile (root </> r)
-          )
 
 -- A small store: a ref with two generations, a note about the current one,
 -- a pin, and a dangling edge. The cache is in sync.
