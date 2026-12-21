@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `akyuu replica sync` no longer saves the tip of a branch that belongs to
+  another store. Before, one such sync (also with `--dry-run`) could stop the
+  replica from syncing again. `replica sync-config` takes a new target while
+  the replica has not synced yet.
+- `akyuu replica append` refuses a first episode with exactly one
+  `--derived-from`, as `akyuu append` does. A reader took that evidence for
+  an episode of the log.
+- `akyuu context` works when a ref that it does not show is damaged.
+- `akyuu check` and the web view work when one object is not a valid memory.
+  `akyuu verify` reports the object.
+- `akyuu check` reports a fork once, and not again for each older version. It
+  also finds a duplicate when two other copies of the text are related.
+- `akyuu mcp --http` and `akyuu serve` answer other requests while a search
+  waits for the embedding command.
+- The helper shell of a sync or an embedding call ends when akyuu is killed.
+
 ## 0.5.1.0 (2026-12-15)
 
 ### Added
