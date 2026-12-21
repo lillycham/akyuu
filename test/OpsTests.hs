@@ -4,6 +4,7 @@ module OpsTests (opsTests, withOpsEnv, note) where
 
 import Akyuu.Amend (Edit (Append, Replace))
 import Akyuu.Cache qualified as Cache
+import Akyuu.Check qualified as Check
 import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadField, BadIdSpec, BadInput, GCFailed, NoRoot, NoSuchPrefix, Pruned, RefFailed, RootMissing, StoreFailed), describe, fromSupersede)
 import Akyuu.GC (Policy (gracePeriod, keepGenerations, trashTTL), Tombstone (Tombstone), defaultPolicy)
 import Akyuu.GC qualified as GC
@@ -22,6 +23,8 @@ import Akyuu.Refs qualified as Refs
 import Akyuu.Store (StoreError (NotFound), objectPath)
 import Akyuu.Store qualified as Store
 import Akyuu.Supersede (SupersedeError (SupersedeRef, SupersedeStore))
+import Akyuu.Web.Model qualified as Web
+import Akyuu.Web.Read qualified as Web
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Monad (forM)
@@ -51,6 +54,7 @@ opsTests =
       publicationCases,
       verifyCases,
       aboutRefCases,
+      damageCases,
       errorTextCases
     ]
 
@@ -79,6 +83,42 @@ assertBlank :: (Show a) => Either AkyuuError a -> IO ()
 assertBlank r = case r of
   Left (BadInput t) -> assertBool (T.unpack t) ("The body is empty" `T.isPrefixOf` t)
   other -> assertFailure ("expected a refusal of a blank body, got " <> show other)
+
+-- Damaged files -------------------------------------------------------
+
+-- One damaged file must stop only what needs it.
+damageCases :: TestTree
+damageCases =
+  testGroup
+    "damaged files"
+    [ testCase "context needs only the refs that it shows" $
+        withOpsEnv $ \dir env -> do
+          _ <- right =<< addUnderRef env (name "policy/tiers") (note "always: me/profile" [])
+          i <- right =<< addUnderRef env (name "me/profile") (note "the profile" [])
+          _ <- right =<< addUnderRef env (name "me/other") (note "other" [])
+          let context' = Ops.contextFor env (name "policy/tiers") "always" Nothing []
+              damage path = removeFile (dir </> "refs" </> path) >> BS.writeFile (dir </> "refs" </> path) "garbage\n"
+          damage "me/other"
+          r <- right =<< context'
+          [(n, j) | Ops.Present n j _ <- Ops.ctxEntries r] @?= [(name "me/profile", i)]
+          Ops.ctxOthers r @?= [name "me/other"]
+          damage "me/profile"
+          context' >>= assertBool "a wanted ref that is damaged is an error" . isLeft,
+      testCase "check and the web graph leave out an object that is not a memory, and gc stops" $
+        withOpsEnv $ \_ env -> do
+          i <- right =<< addUnderRef env (name "me/good") (note "good" [])
+          _ <- right =<< searchMemories env defaultSearchOptions "good"
+          plant env (nid 7)
+          findings <- right =<< Ops.checkStore env Check.defaultCheckOptions
+          findings @?= []
+          _ <- right =<< Web.readGraph env (Web.Window Nothing 0 10 True)
+          _ <- right =<< Web.readMemory env (Full i)
+          dryRunGC env defaultPolicy >>= assertBool "gc must not guess at edges" . isLeft
+          v <- right =<< verifyStore env
+          verifyOk v @?= False
+    ]
+  where
+    name n = either (error . show) id (mkName n)
 
 -- About-ref links -----------------------------------------------------
 

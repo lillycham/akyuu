@@ -2,13 +2,19 @@
 -- in the store that the cache has not indexed yet, plus optional file ages.
 --
 -- Everything here is read-only: it writes neither the store nor the cache.
+--
+-- A file that is not a valid memory stops the functions for GC ('extendGraph',
+-- 'snapshot'): GC must not guess at edges that it cannot read. The functions
+-- for a view ('viewGraph', 'viewSnapshot') leave the memory out, as a search
+-- does ('Akyuu.Cache.sync'), and 'Akyuu.Ops.verifyStore' reports the file.
 module Akyuu.Snapshot
   ( SnapshotError (..),
     timesOf,
     extendGraph,
     extendGraphWith,
-    graphSnapshot,
     snapshot,
+    viewGraph,
+    viewSnapshot,
   )
 where
 
@@ -18,7 +24,7 @@ import Akyuu.Fs (ifMissing, tryWith)
 import Akyuu.Graph (Graph, nodes, singleton)
 import Akyuu.Id (Id)
 import Akyuu.Memory (Memory (memEdges))
-import Akyuu.Store (Store, StoreError (NotFound), objectPath)
+import Akyuu.Store (Store, StoreError (BadMemory, NotFound), objectPath)
 import Akyuu.Store qualified as Store
 import Control.Exception (IOException)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT, withExceptT)
@@ -67,7 +73,11 @@ extendGraph s g = runExceptT $ do
 
 -- | Like 'extendGraph', reusing an object listing the caller already read.
 extendGraphWith :: Store -> [Id] -> Graph -> IO (Either SnapshotError Graph)
-extendGraphWith s ids g = runExceptT $ do
+extendGraphWith = extendUnless (const False)
+
+-- | 'extendGraphWith', leaving out the objects with these errors.
+extendUnless :: (StoreError -> Bool) -> Store -> [Id] -> Graph -> IO (Either SnapshotError Graph)
+extendUnless skipped s ids g = runExceptT $ do
   new <- catMaybes <$> traverse (ExceptT . fetch) (filter (`Set.notMember` nodes g) ids)
   pure (g <> foldMap (\(i, m) -> singleton i (Set.toList (memEdges m))) new)
   where
@@ -75,14 +85,30 @@ extendGraphWith s ids g = runExceptT $ do
       r <- Store.get s i
       pure $ case r of
         Left (NotFound _) -> Right Nothing
+        Left e | skipped e -> Right Nothing
         Left e -> Left (SnapshotStore e)
         Right m -> Right (Just (i, m))
 
--- | Read the graph without stating every object file for its modification time.
-graphSnapshot :: Cache -> Store -> IO (Either SnapshotError Graph)
-graphSnapshot c s = runExceptT $ do
+-- | Read the graph for a view, without the file ages.
+viewGraph :: Cache -> Store -> IO (Either SnapshotError Graph)
+viewGraph c s = fmap fst <$> viewListed c s
+
+-- | Read the graph for a view, and the file ages of all objects in the store.
+viewSnapshot :: Cache -> Store -> IO (Either SnapshotError (Graph, Map Id UTCTime))
+viewSnapshot c s = runExceptT $ do
+  (g, ids) <- ExceptT (viewListed c s)
+  (,) g <$> ExceptT (timesOf s ids)
+
+viewListed :: Cache -> Store -> IO (Either SnapshotError (Graph, [Id]))
+viewListed c s = runExceptT $ do
   cached <- withExceptT SnapshotCache (ExceptT (Cache.loadGraph c))
-  ExceptT (extendGraph s cached)
+  ids <- withExceptT SnapshotStore (ExceptT (Store.list s))
+  g <- ExceptT (extendUnless unreadable s ids cached)
+  pure (g, ids)
+  where
+    unreadable e = case e of
+      BadMemory _ _ -> True
+      _ -> False
 
 -- | Read the graph and the file ages of all objects in the store. This
 -- function writes nothing: not the store, and not the cache.

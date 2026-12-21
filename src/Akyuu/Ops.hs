@@ -290,7 +290,7 @@ addUnderRef env n new = runExceptT $ do
 -- tombstone for it, or else 'NotFound'.
 --
 -- 'Pruned' also holds the memories that replace the deleted one
--- ('Akyuu.Query.resolve'). The graph comes from 'Akyuu.Snapshot.graphSnapshot',
+-- ('Akyuu.Query.resolve'). The graph comes from 'Akyuu.Snapshot.viewGraph',
 -- which writes nothing, so a read-only caller can use this. If the graph cannot
 -- be read, the set is empty and the error is still 'Pruned'.
 missing :: Env -> Id -> ExceptT AkyuuError IO a
@@ -299,7 +299,7 @@ missing env i = do
   case t of
     Nothing -> throwE (StoreFailed (NotFound i))
     Just tomb -> do
-      s <- liftIO (Snapshot.graphSnapshot (envCache env) (envStore env))
+      s <- liftIO (Snapshot.viewGraph (envCache env) (envStore env))
       let successors = either (const Set.empty) (Query.resolve i) s
       throwE (Pruned i tomb successors)
 
@@ -955,7 +955,7 @@ verifyStore env = runExceptT $ do
 -- | The findings of 'Akyuu.Check.check' for this store.
 --
 -- It writes nothing, and it does not sync the cache: the graph comes from
--- 'Akyuu.GC.snapshot', which adds the objects that the cache lacks. The
+-- 'Akyuu.Snapshot.viewGraph', which adds the objects that the cache lacks. The
 -- bodies come from the store. An object that cannot be read is left out of
 -- the bodies, so no text check sees it: 'verifyStore' reports it. The roots
 -- are the refs and pins, with the default number of generations of
@@ -971,7 +971,7 @@ checkStore env = checkStoreWith env (GC.keepGenerations GC.defaultPolicy)
 checkStoreWith :: Env -> Int -> CheckOptions -> IO (Either AkyuuError [Finding])
 checkStoreWith env generations o = runExceptT $ do
   let s = envStore env
-  g <- snap (Snapshot.graphSnapshot (envCache env) s)
+  g <- snap (Snapshot.viewGraph (envCache env) s)
   roots <- gc (GC.readRoots GC.defaultPolicy {GC.keepGenerations = generations} (envRefs env) s)
   judged <- either (const []) (map fst) <$> liftIO (Review.listReviews s)
   ms <- liftIO (traverse (\i -> fmap ((,) i) . either (const Nothing) Just <$> Store.get s i) (Set.toAscList (Graph.heads g)))
@@ -1076,37 +1076,27 @@ data ContextReport = ContextReport
 -- in it. The refs of the @at@ lines for the place come after the refs of the
 -- tier, and the extra refs after them, and a ref that is in
 -- both comes once. A ref that does not exist gives 'Absent': one stale name
--- must not hide the other memories. A manifest that is missing or invalid,
+-- must not hide the other memories. The other refs are listed by name and not
+-- read, so a damaged one does not matter here. A manifest that is invalid,
 -- and a tier that it does not have, are errors, with a text that says what
 -- to do. It writes nothing and does not sync the cache.
 contextFor :: Env -> Name -> Text -> Maybe Place -> [Name] -> IO (Either AkyuuError ContextReport)
 contextFor env manifestRef tier place extra = runExceptT $ do
   mref <- lookupRef env manifestRef
   case mref of
-    Nothing -> do
-      -- No manifest yet (a new store): the extra refs, and a hint.
-      all' <- ExceptT (listRefValues env)
-      let held = Map.fromList all'
-          wanted = nubOrd extra
-      entries <- forM wanted $ \n -> case Map.lookup n held of
-        Nothing -> pure (Absent n)
-        Just i -> Present n i <$> ExceptT (getMemory env i)
-      pure ContextReport {ctxTier = tier, ctxEntries = NoManifest manifestRef : entries, ctxOthers = [n | (n, _) <- all', n `notElem` wanted]}
-    Just ref -> ExceptT (contextWithManifest env manifestRef ref tier place extra)
-
-contextWithManifest :: Env -> Name -> Ref -> Text -> Maybe Place -> [Name] -> IO (Either AkyuuError ContextReport)
-contextWithManifest env manifestRef mref tier place extra = runExceptT $ do
-  m <- ExceptT (getMemory env (current mref))
-  manifest <- either (throwE . BadInput . describeTierError) pure (parseManifest (memBody m))
-  wanted <- either (throwE . BadInput . describeExpandError) pure (expand manifest tier place extra)
-  all' <- ExceptT (listRefValues env)
-  let held = Map.fromList all'
-  entries <- forM wanted $ \n -> case Map.lookup n held of
-    Nothing -> pure (Absent n)
-    Just i -> do
-      mem <- ExceptT (getMemory env i)
-      pure (Present n i mem)
-  pure ContextReport {ctxTier = tier, ctxEntries = entries, ctxOthers = [n | (n, _) <- all', n `notElem` wanted, n /= manifestRef]}
+    -- No manifest yet (a new store): the extra refs, and a hint.
+    Nothing -> report [NoManifest manifestRef] (nubOrd extra) []
+    Just ref -> do
+      m <- ExceptT (getMemory env (current ref))
+      manifest <- either (throwE . BadInput . describeTierError) pure (parseManifest (memBody m))
+      wanted <- either (throwE . BadInput . describeExpandError) pure (expand manifest tier place extra)
+      report [] wanted [manifestRef]
+  where
+    report hints wanted hidden = do
+      entries <- forM wanted $ \n ->
+        lookupRef env n >>= maybe (pure (Absent n)) (\r -> Present n (current r) <$> ExceptT (getMemory env (current r)))
+      names <- ExceptT (listRefNames env)
+      pure ContextReport {ctxTier = tier, ctxEntries = hints <> entries, ctxOthers = filter (`notElem` (wanted <> hidden)) names}
 
 -- Episodes -------------------------------------------------------------
 

@@ -94,7 +94,7 @@ io act = do
 
 -- | The facts for the graph view, and the file time of each object.
 --
--- The graph is 'GC.snapshot': the cache, and the objects of the store that
+-- The graph is 'Snapshot.viewSnapshot': the cache, and the objects of the store that
 -- the cache does not have. A memory that the cache does not have gets its
 -- summary from the store. The tombstones are read once, for the dangling
 -- targets.
@@ -102,7 +102,7 @@ readGraphData :: Env -> IO (Either AkyuuError (GraphData, Map Id UTCTime))
 readGraphData env = runExceptT $ do
   let s = envStore env
       c = envCache env
-  (g, ages) <- snap (Snapshot.snapshot c s)
+  (g, ages) <- snap (Snapshot.viewSnapshot c s)
   let stored = Map.keysSet ages
   cached <- cache (Cache.cachedIds c)
   sums <- cache (Cache.summaries c)
@@ -211,8 +211,7 @@ readMemory :: Env -> IdSpec -> IO (Either AkyuuError Value)
 readMemory env spec = runExceptT $ do
   i <- ExceptT (resolveId env spec)
   m <- ExceptT (getMemory env i)
-  cached <- cache (Cache.loadGraph (envCache env))
-  g <- snap (Snapshot.extendGraph (envStore env) cached)
+  g <- snap (Snapshot.viewGraph (envCache env) (envStore env))
   es <- ExceptT (readRefEntries env)
   let holds = refHolds es i
       values = refValues es

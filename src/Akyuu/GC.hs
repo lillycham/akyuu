@@ -81,7 +81,6 @@ module Akyuu.GC
 
     -- * Inputs from disk
     extendGraph,
-    graphSnapshot,
     snapshot,
     recheck,
 
@@ -461,11 +460,6 @@ fromSnapshotError (SnapshotCache e) = GCCache e
 -- See 'Akyuu.Snapshot.extendGraph'.
 extendGraph :: Store -> Graph -> IO (Either GCError Graph)
 extendGraph s g = first fromSnapshotError <$> Snapshot.extendGraph s g
-
--- | Read the graph without stating every object file for its modification time.
--- See 'Akyuu.Snapshot.graphSnapshot'.
-graphSnapshot :: Cache -> Store -> IO (Either GCError Graph)
-graphSnapshot c s = first fromSnapshotError <$> Snapshot.graphSnapshot c s
 
 -- | Read the graph and the ages that 'plan' needs. See 'Akyuu.Snapshot.snapshot'.
 snapshot :: Cache -> Store -> IO (Either GCError (Graph, Map Id UTCTime))
