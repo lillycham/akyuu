@@ -9,7 +9,7 @@
 -- Unlike "Akyuu.Web.Server", MCP endpoints can write to the store. Safety on a
 -- single-user machine comes from:
 --
--- * Binding exclusively to @127.0.0.1@ ('loopbackPort' rejects anything else).
+-- * Binding exclusively to @127.0.0.1@ ('withLoopback' rejects anything else).
 -- * Requiring the @Host@ header to match @127.0.0.1:PORT@ or @localhost:PORT@
 --   ('hostAllowed'), blocking DNS rebinding.
 -- * Rejecting any request that carries an @Origin@ header (@403@), and
@@ -42,32 +42,27 @@ import Akyuu.MCP.Tool (ToolResult)
 import Akyuu.NewMemory (checkField)
 import Akyuu.Ops (Env, releasing)
 import Akyuu.Sync.Topics qualified as Topics
-import Akyuu.Web.Api (securityHeaders)
-import Akyuu.Web.Server (hostAllowed, loopbackPort)
+import Akyuu.Web.Http (WebResponse (WebResponse), errorResponse, hostAllowed, hostRefused, jsonResponse, securityHeaders, toWai, withHeaders, withLoopback)
 import Control.Concurrent.MVar (MVar, newMVar, takeMVar, withMVar)
 import Control.Exception (bracket)
 import Control.Monad (void, when)
-import Data.Aeson (Value (Number, Object, String), object, (.=))
+import Data.Aeson (Value (Number, Object, String))
 import Data.Aeson qualified as A
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Base16 qualified as B16
 import Data.ByteString.Char8 qualified as BC
-import Data.ByteString.Lazy qualified as BL
 import Data.Char (isHexDigit, toLower)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
-import Data.Streaming.Network (bindPortTCP)
-import Data.String (fromString)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import GHC.Clock (getMonotonicTimeNSec)
-import Network.HTTP.Types (Header, HeaderName, Status, status200, status202, status204, status400, status403, status404, status405, status406, status413, status415)
-import Network.Socket (close)
-import Network.Wai (Application, Request, RequestBodyLength (KnownLength), Response, getRequestBodyChunk, pathInfo, requestBodyLength, requestHeaderHost, requestHeaders, requestMethod, responseLBS)
+import Network.HTTP.Types (Status (statusCode), status200, status202, status204, status400, status403, status404, status405, status406, status413, status415)
+import Network.Wai (Application, Request, RequestBodyLength (KnownLength), Response, getRequestBodyChunk, pathInfo, requestBodyLength, requestHeaderHost, requestHeaders, requestMethod)
 import Network.Wai.Handler.Warp qualified as Warp
 import System.IO (IOMode (ReadMode), withBinaryFile)
 import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
@@ -164,7 +159,7 @@ routesFor base =
 application :: forall c. (McpTool c) => Int -> Map [Text] McpConfig -> Runner c -> Application
 application port routes run req respond
   | not (hostAllowed port (requestHeaderHost req)) =
-      respond (jsonError status403 [] "The Host header must be 127.0.0.1 or localhost with the port of this server.")
+      respond (toWai hostRefused)
   | isJust (lookup "Origin" hdrs) =
       respond (jsonError status403 [] "Cross-origin requests are not allowed.")
   | otherwise = case Map.lookup (pathInfo req) routes of
@@ -237,8 +232,7 @@ serveHttp port cfg run ready = serveHttpWithDrain port cfg run (pure ()) ready
 -- the store lock) after Warp stops accepting connections and before returning.
 serveHttpWithDrain :: (McpTool c) => Int -> McpConfig -> Runner c -> IO () -> (Int -> IO ()) -> IO ()
 serveHttpWithDrain port cfg run drain ready =
-  bracket (bindPortTCP port "127.0.0.1") close $ \sock -> do
-    actualPort <- loopbackPort sock
+  withLoopback port $ \sock actualPort -> do
     let routes = routesFor cfg
         installShutdown closeSock = do
           let onSignal = do
@@ -342,17 +336,11 @@ responseStatus (Object o)
       status400
 responseStatus _ = status200
 
-baseHeaders :: [Header]
-baseHeaders = [(fromString (BC.unpack k), v) | (k, v) <- securityHeaders]
+jsonError :: Status -> [(ByteString, ByteString)] -> Text -> Response
+jsonError st extra = toWai . withHeaders extra . errorResponse (statusCode st)
 
-jsonError :: Status -> [(HeaderName, ByteString)] -> Text -> Response
-jsonError st extra msg =
-  responseLBS st (("Content-Type", "application/json; charset=utf-8") : extra <> baseHeaders) (A.encode (object ["error" .= msg]))
+jsonRpcResponse :: Status -> [(ByteString, ByteString)] -> Value -> Response
+jsonRpcResponse st extra = toWai . withHeaders extra . jsonResponse (statusCode st)
 
-jsonRpcResponse :: Status -> [(HeaderName, ByteString)] -> Value -> Response
-jsonRpcResponse st extra val =
-  responseLBS st (("Content-Type", "application/json; charset=utf-8") : extra <> baseHeaders) (A.encode val)
-
-emptyResponse :: Status -> [(HeaderName, ByteString)] -> Response
-emptyResponse st extra =
-  responseLBS st (extra <> baseHeaders) BL.empty
+emptyResponse :: Status -> [(ByteString, ByteString)] -> Response
+emptyResponse st extra = toWai (WebResponse (statusCode st) (extra <> securityHeaders) "")
