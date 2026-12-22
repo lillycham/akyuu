@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.5.2.0 (2026-12-22)
+
+### Added
+
+- `akyuu mcp --http` serves MCP over Streamable HTTP on `127.0.0.1` (port 7421,
+  or `--port`), so that many agents can share one process, one cache and one
+  embedding worker. `/mcp` has the tool set of `--tool-set`, and
+  `/mcp/ordinary`, `/mcp/topic` and `/mcp/maintenance` have the others. The
+  server does not know where a client works, so give `cwd` to `context` and
+  `note`. The home-manager module has `programs.akyuu.mcp` for it.
 
 ### Changed
 
@@ -32,8 +41,8 @@
   `akyuu verify` reports the object.
 - `akyuu check` reports a fork once, and not again for each older version. It
   also finds a duplicate when two other copies of the text are related.
-- `akyuu mcp --http` and `akyuu serve` answer other requests while a search
-  waits for the embedding command.
+- `akyuu serve` answers other requests while a search waits for the embedding
+  command.
 - Text in arguments is read as UTF-8 in any locale. On Linux with the C locale
   (a container, a timer), each non-ASCII byte of `--body`, `--kind` or a search
   became a replacement character, and `akyuu add` stored the damaged text.
