@@ -152,13 +152,17 @@ sec_mcp() {
 
   t P30 "the server stops when the last writer of a named pipe on its input is gone"
   mkfifo "$sandbox/mcp.fifo"
+  # The shell empties the files only after the pipe has a writer, so the output
+  # of an earlier check would still be there.
+  : >"$outf"
+  : >"$errf"
   "$bin" mcp <"$sandbox/mcp.fifo" >"$outf" 2>"$errf" &
   srv=$!
   servers="$servers $srv"
   exec 8>"$sandbox/mcp.fifo"
   printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' >&8
   i=0
-  while [ ! -s "$outf" ] && [ $i -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
+  while ! grep -q '"result"' "$outf" && [ $i -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
   need_out_has '"result"'
   exec 8>&-
   i=0
