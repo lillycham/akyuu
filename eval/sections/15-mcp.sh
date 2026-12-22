@@ -150,6 +150,36 @@ sec_mcp() {
   need_eq "$p1_rc" 0 "exit code of the server"
   need_err_has "stdin closed"
 
+  t P30 "the server stops when the last writer of a named pipe on its input is gone"
+  mkfifo "$sandbox/mcp.fifo"
+  "$bin" mcp <"$sandbox/mcp.fifo" >"$outf" 2>"$errf" &
+  srv=$!
+  servers="$servers $srv"
+  exec 8>"$sandbox/mcp.fifo"
+  printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' >&8
+  i=0
+  while [ ! -s "$outf" ] && [ $i -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
+  need_out_has '"result"'
+  exec 8>&-
+  i=0
+  while kill -0 "$srv" 2>/dev/null && [ $i -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
+  if kill -0 "$srv" 2>/dev/null; then fail "the server is still running 5 seconds after the pipe closed"; kill -9 "$srv"; fi
+  need_err_has "stdin closed"
+
+  t P31 "the server stops when it gets SIGTERM while it waits for input"
+  exec 9<>"$sandbox/mcp.fifo"
+  : >"$errf"
+  "$bin" mcp <&9 >"$outf" 2>"$errf" 9>&- &
+  srv=$!
+  servers="$servers $srv"
+  i=0
+  while ! grep -q "ready on stdio" "$errf" && [ $i -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
+  kill "$srv"
+  i=0
+  while kill -0 "$srv" 2>/dev/null && [ $i -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
+  if kill -0 "$srv" 2>/dev/null; then fail "the server is still running 5 seconds after SIGTERM"; kill -9 "$srv"; fi
+  exec 9>&-
+
   t P16 "what the server wrote is there for the command line: same store, same memory"
   ak get --ref mcp/a
   need_rc 0
