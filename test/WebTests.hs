@@ -14,10 +14,11 @@ import Akyuu.Refs (Expected (MustBeAbsent), mkName)
 import Akyuu.Store (StoreError (NotFound))
 import Akyuu.Store qualified as Store
 import Akyuu.Tombstone (Tombstone (Tombstone))
-import Akyuu.Web.Api (Endpoint (CheckEndpoint, ExplainEndpoint, GraphEndpoint, MemoryEndpoint, PageEndpoint, PagesEndpoint, PlanEndpoint, RefsEndpoint, SearchEndpoint, StatsEndpoint, TrashEndpoint, VerifyEndpoint), RouteError (BadParam), WebRequest (WebRequest, reqQuery), WebResponse (resBody, resHeaders, resStatus), parseEndpoint, route, runEndpoint)
+import Akyuu.Web.Api (Endpoint (CheckEndpoint, ExplainEndpoint, GraphEndpoint, MemoryEndpoint, PageEndpoint, PagesEndpoint, PlanEndpoint, RefsEndpoint, SearchEndpoint, StatsEndpoint, TrashEndpoint, VerifyEndpoint), RouteError (BadParam), parseEndpoint, route, runEndpoint)
+import Akyuu.Web.Http (WebRequest (WebRequest, reqQuery), WebResponse (resBody, resHeaders, resStatus), hostAllowed, toWebRequest)
 import Akyuu.Web.Model (GraphData (GraphData, gdAboutRefs, gdCached, gdGraph, gdStore, gdSummaries, gdTombstones), GraphEdge (geDst, geSrc), GraphNode (gnId, gnInStore, gnStatus), GraphView (gvEdges, gvNodes, gvSeeds, gvTotalEdges, gvTotalNodes, gvTruncated), NodeStatus (HeadNode, MissingTarget, PrunedTarget, SupersededNode), Window (Window, winAll, winFocus, winHops, winLimit), defaultWindow, graphView, graphViewJSON, selectWindow)
 import Akyuu.Web.Page (dataMarker, fontsMarker, indexPage, pageParts, partMarker, scriptSafeJSON, vizPage)
-import Akyuu.Web.Server (application, hostAllowed, toWebRequest)
+import Akyuu.Web.Server (application)
 import Control.Monad (forM_)
 import Data.Aeson (Value (Array, Bool, Null, Number, String), object, (.=))
 import Data.Aeson qualified as A
@@ -92,6 +93,13 @@ serverCases =
         (s2, hs2) <- waiCall 7420 (waiReq "POST" ["api", "stats"] (Just "localhost:7420"))
         s2 @?= 405
         lookup "\"Allow\"" hs2 @?= Just "GET",
+      testCase "the API refuses a page of another site, and the page opens from everywhere" $ do
+        let from site path = fst <$> waiCall 7420 (waiReq "GET" path (Just "127.0.0.1:7420")) {Wai.requestHeaders = [("Sec-Fetch-Site", site)]}
+        forM_ ["cross-site", "same-site", "something-new"] $ \site -> do
+          from site ["api", "search"] >>= (@?= 403)
+          from site [] >>= (@?= 200)
+        -- The page itself, and an address that a person types.
+        forM_ ["same-origin", "none"] $ \site -> from site ["api", "stats"] >>= (@?= 200),
       testCase "toWebRequest keeps the query that WAI parsed, as text" $
         reqQuery (toWebRequest Wai.defaultRequest {Wai.queryString = [("q", Just "a%20b"), ("all", Nothing)]})
           @?= [("q", Just "a%20b"), ("all", Nothing)]

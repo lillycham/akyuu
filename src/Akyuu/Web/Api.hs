@@ -1,9 +1,7 @@
 -- | The HTTP API of the web UI, as pure functions.
 --
--- This module does not know the HTTP server. A request is a 'WebRequest'
--- (the method, the parts of the path and the query), and the answer is a
--- 'WebResponse' (the status, the headers and the body). "Akyuu.Web.Server"
--- turns the requests of the server into these types and back.
+-- This module does not know the HTTP server: see "Akyuu.Web.Http" for the
+-- types of a request and an answer.
 --
 -- 'route' takes the function that answers an 'Endpoint' as an argument, like
 -- 'Akyuu.MCP.handleMessage' takes the runner of a tool. A test can pass a
@@ -26,11 +24,7 @@
 -- > /api/verify             the verify report and the cache drift
 -- > /api/check              health findings from Akyuu.Check
 module Akyuu.Web.Api
-  ( -- * Requests and responses
-    WebRequest (..),
-    WebResponse (..),
-
-    -- * Endpoints
+  ( -- * Endpoints
     Endpoint (..),
     RouteError (..),
     parseEndpoint,
@@ -39,7 +33,6 @@ module Akyuu.Web.Api
     -- * Answers
     route,
     runEndpoint,
-    securityHeaders,
   )
 where
 
@@ -49,39 +42,14 @@ import Akyuu.Id qualified as Id
 import Akyuu.Ops (Env, IdSpec, parseIdSpec)
 import Akyuu.Query (SearchOptions (searchHops, searchLimit), defaultSearchOptions)
 import Akyuu.Store (StoreError (NotFound))
+import Akyuu.Web.Http (WebRequest (reqMethod, reqPath, reqQuery), WebResponse, boundedInt, errorResponse, htmlResponse, jsonResponse, wrongMethod)
 import Akyuu.Web.Model (Window (Window, winAll, winFocus, winHops, winLimit), defaultWindow, statsJSON)
 import Akyuu.Web.Page (indexPage)
 import Akyuu.Web.Read (readCheck, readExplain, readGraph, readMemory, readPages, readPlan, readRefs, readSearch, readStats, readTrash, readVerify)
-import Data.Aeson (Value, object, (.=))
-import Data.Aeson qualified as A
+import Data.Aeson (Value, object)
 import Data.Bifunctor (first)
-import Data.ByteString (ByteString)
-import Data.ByteString.Lazy qualified as BL
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Read qualified as TR
-
--- Requests and responses -------------------------------------------------
-
--- | A request, as the server gives it.
-data WebRequest = WebRequest
-  { -- | The method, for example @GET@.
-    reqMethod :: ByteString,
-    -- | The parts of the path, decoded. @/api/stats@ is @["api", "stats"]@.
-    reqPath :: [Text],
-    -- | The query parameters, decoded, in order. A name with no @=@ has
-    -- 'Nothing'.
-    reqQuery :: [(Text, Maybe Text)]
-  }
-  deriving (Eq, Show)
-
--- | An answer.
-data WebResponse = WebResponse
-  { resStatus :: Int,
-    resHeaders :: [(ByteString, ByteString)],
-    resBody :: BL.ByteString
-  }
-  deriving (Eq, Show)
 
 -- Endpoints ----------------------------------------------------------------
 
@@ -143,11 +111,7 @@ parseEndpoint req
       [] -> Nothing
     int k lo hi d = case param k of
       Nothing -> Right d
-      Just t -> case TR.decimal t of
-        Right (n, "") | n >= lo && n <= hi -> Right n
-        _ ->
-          Left . BadParam $
-            "The parameter '" <> k <> "' must be a whole number from " <> tshow lo <> " to " <> tshow hi <> "."
+      Just t -> maybe (Left (BadParam ("The parameter '" <> k <> "' must be a whole number from " <> tshow lo <> " to " <> tshow hi <> "."))) Right (boundedInt lo hi t)
     flag k = maybe False (`elem` ["1", "true", "yes", ""]) (param k)
     wholeId t = first (\e -> BadParam (describe (BadId t e))) (Id.parse t)
     window = do
@@ -183,32 +147,6 @@ statusOf e = case e of
 
 -- Answers ------------------------------------------------------------------
 
--- | The headers of every answer.
---
--- The page is a local tool, but a browser also runs other pages. These
--- headers stop the browser from guessing a type, from sending the address
--- to other sites, from putting the page in a frame, and from loading any
--- script, style or connection from another origin. The script and the style
--- are inline in the page, so the policy allows inline code. The page puts
--- data in the DOM only as text, never as HTML.
-securityHeaders :: [(ByteString, ByteString)]
-securityHeaders =
-  [ ("Cache-Control", "no-store"),
-    ("X-Content-Type-Options", "nosniff"),
-    ("Referrer-Policy", "no-referrer"),
-    ("X-Frame-Options", "DENY"),
-    ( "Content-Security-Policy",
-      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-      \connect-src 'self'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-    )
-  ]
-
-json :: Int -> Value -> WebResponse
-json s v = WebResponse s (("Content-Type", "application/json; charset=utf-8") : securityHeaders) (A.encode v)
-
-errorJSON :: Int -> Text -> WebResponse
-errorJSON s t = json s (object ["error" .= t])
-
 -- | Answer one request.
 --
 -- The first argument answers an endpoint. It is not called for the page, or
@@ -222,14 +160,11 @@ errorJSON s t = json s (object ["error" .= t])
 -- JSON body @{"error": "…"}@ with the text of 'describe'.
 route :: (Monad m) => (Endpoint -> m (Either AkyuuError Value)) -> WebRequest -> m WebResponse
 route run req = case parseEndpoint req of
-  Left WrongMethod ->
-    let r = errorJSON 405 "Only GET is allowed. This server only reads."
-     in pure r {resHeaders = ("Allow", "GET") : resHeaders r}
-  Left NoRoute -> pure (errorJSON 404 "There is nothing at this path.")
-  Left (BadParam t) -> pure (errorJSON 400 t)
-  Right PageEndpoint ->
-    pure (WebResponse 200 (("Content-Type", "text/html; charset=utf-8") : securityHeaders) (BL.fromStrict indexPage))
-  Right e -> either (\err -> errorJSON (statusOf err) (describe err)) (json 200) <$> run e
+  Left WrongMethod -> pure (wrongMethod "GET" "Only GET is allowed. This server only reads.")
+  Left NoRoute -> pure (errorResponse 404 "There is nothing at this path.")
+  Left (BadParam t) -> pure (errorResponse 400 t)
+  Right PageEndpoint -> pure (htmlResponse indexPage)
+  Right e -> either (\err -> errorResponse (statusOf err) (describe err)) (jsonResponse 200) <$> run e
 
 -- | Answer an endpoint from an open store. See "Akyuu.Web.Read".
 runEndpoint :: Env -> Endpoint -> IO (Either AkyuuError Value)

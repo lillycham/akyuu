@@ -131,6 +131,7 @@ library
                    , Akyuu.Web.Read
                    , Akyuu.Web.Page
                    , Akyuu.Web.Api
+                   , Akyuu.Web.Http
                    , Akyuu.Web.Server
                    , Akyuu.CLI
     other-modules:   Paths_akyuu

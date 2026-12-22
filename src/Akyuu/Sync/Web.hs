@@ -1,7 +1,7 @@
 {-# LANGUAGE TemplateHaskell #-}
 
 -- | A read-only topic browser. Each response is one complete checkpoint bundle.
-module Akyuu.Sync.Web (readView, page, staticPage, application, serve) where
+module Akyuu.Sync.Web (readView, staticPage, route, application, serve) where
 
 import Akyuu.Id qualified as Id
 import Akyuu.Levels qualified as Levels
@@ -13,26 +13,20 @@ import Akyuu.Sync.Logs (LogPageOptions (LogPageOptions, pageNumber, pageSize, re
 import Akyuu.Sync.Repository (RepositoryError (UnacceptedObject), readMemory, snapshotId)
 import Akyuu.Sync.Search (searchJSON, searchViews)
 import Akyuu.Sync.Topics (LocalReplica, TopicError (ConfigurationChanged, InvalidInput, StorageError), TopicStatus (LogTopic), TopicView (viewName, viewStatus), captureSnapshot, errorJSON, topicNames, topicViewAt, viewJSON)
-import Akyuu.Web.Api (securityHeaders)
+import Akyuu.Web.Http (WebRequest (reqMethod, reqPath, reqQuery), WebResponse, boundedInt, errorResponse, htmlResponse, jsonResponse, readOnlyApplication, serveReadOnly, wrongMethod)
 import Akyuu.Web.Page (dataPage, withFonts)
-import Akyuu.Web.Server (hostAllowed, serveApplication)
 import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT, throwE)
 import Data.Aeson (Value, object, (.=))
-import Data.Aeson qualified as A
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
-import Data.ByteString.Char8 qualified as BC
-import Data.ByteString.Lazy qualified as BL
+import Data.Containers.ListUtils (nubOrd)
 import Data.FileEmbed (embedFile)
 import Data.Map.Strict qualified as Map
-import Data.String (fromString)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Read qualified as TR
-import Network.HTTP.Types (queryToQueryText)
-import Network.Wai (Application, pathInfo, queryString, requestHeaderHost, requestMethod, responseLBS)
+import Network.Wai (Application)
 
 page :: ByteString
 page = withFonts $(embedFile "web/replica.html")
@@ -65,58 +59,48 @@ staticPage :: LocalReplica -> ContextOptions -> IO (Either TopicError ByteString
 staticPage local options = fmap (dataPage page) <$> readView local options Nothing 20
 
 serve :: LocalReplica -> ContextOptions -> Int -> (Int -> IO ()) -> IO ()
-serve local options port = serveApplication port (\actual -> application actual local options)
+serve local options port = serveReadOnly port (route local options)
 
 application :: Int -> LocalReplica -> ContextOptions -> Application
-application port local options request respond
-  | not (hostAllowed port (requestHeaderHost request)) = sendError 403 "The Host header must name this loopback server."
-  | requestMethod request /= "GET" = sendError 405 "This browser is read only. Use GET."
-  | null (pathInfo request) = send 200 "text/html; charset=utf-8" (BL.fromStrict page)
-  | pathInfo request == ["api", "source"] = case sourceParameters of
-      Left message -> sendError 400 message
-      Right (expected, digest) -> do
-        result <- runExceptT $ do
-          snapshot <- ExceptT (captureSnapshot local)
-          let CheckpointId checkpoint = snapshotId snapshot
-          if checkpoint /= expected then throwE ConfigurationChanged else pure ()
-          memory <- ExceptT (first StorageError <$> readMemory snapshot digest)
-          pure (object ["checkpoint" .= Id.render checkpoint, "memory" .= Id.render digest, "body" .= memBody memory, "created" .= memCreated memory, "sources" .= map Id.render (Levels.sources memory)])
-        case result of
-          Right value -> send 200 "application/json; charset=utf-8" (A.encode value)
-          Left err@ConfigurationChanged -> send 409 "application/json; charset=utf-8" (A.encode (errorJSON err))
-          Left err@(StorageError (UnacceptedObject _)) -> send 400 "application/json; charset=utf-8" (A.encode (errorJSON err))
-          Left err -> send 500 "application/json; charset=utf-8" (A.encode (errorJSON err))
-  | pathInfo request /= ["api", "view"] = sendError 404 "No such endpoint."
-  | otherwise = case parameters of
-      Left message -> sendError 400 message
-      Right (query, limit, pages, expected) -> do
-        result <- readViewChecked local options {logOptions = pages} expected query limit
-        case result of
-          Right value -> send 200 "application/json; charset=utf-8" (A.encode value)
-          Left err@(InvalidInput _) -> send 400 "application/json; charset=utf-8" (A.encode (errorJSON err))
-          Left err@ConfigurationChanged -> send 409 "application/json; charset=utf-8" (A.encode (errorJSON err))
-          Left err -> send 500 "application/json; charset=utf-8" (A.encode (errorJSON err))
+application port local options = readOnlyApplication port (route local options)
+
+-- | Answer one request. It reads the replica again each time.
+route :: LocalReplica -> ContextOptions -> WebRequest -> IO WebResponse
+route local options request
+  | reqMethod request /= "GET" = pure (wrongMethod "GET" "This browser is read only. Use GET.")
+  | otherwise = case reqPath request of
+      [] -> pure (htmlResponse page)
+      ["api", "source"] -> withParameters sourceParameters $ \(expected, digest) -> runExceptT $ do
+        snapshot <- ExceptT (captureSnapshot local)
+        let CheckpointId checkpoint = snapshotId snapshot
+        when (checkpoint /= expected) (throwE ConfigurationChanged)
+        memory <- ExceptT (first StorageError <$> readMemory snapshot digest)
+        pure (object ["checkpoint" .= Id.render checkpoint, "memory" .= Id.render digest, "body" .= memBody memory, "created" .= memCreated memory, "sources" .= map Id.render (Levels.sources memory)])
+      ["api", "view"] -> withParameters parameters $ \(query, limit, pages, expected) ->
+        readViewChecked local options {logOptions = pages} expected query limit
+      _ -> pure (errorResponse 404 "No such endpoint.")
   where
-    send code content body = respond (responseLBS (toEnum code) [(fromString (BC.unpack key), value) | (key, value) <- ("Content-Type", content) : (if code == 405 then [("Allow", "GET")] else []) <> securityHeaders] body)
-    sendError code message = send code "application/json; charset=utf-8" (A.encode (object ["error" .= (message :: Text)]))
-    pairs = queryToQueryText (queryString request)
+    withParameters given run = case given of
+      Left message -> pure (errorResponse 400 message)
+      Right parsed -> either (\err -> jsonResponse (statusOf err) (errorJSON err)) (jsonResponse 200) <$> run parsed
+    statusOf err = case err of
+      ConfigurationChanged -> 409
+      InvalidInput _ -> 400
+      StorageError (UnacceptedObject _) -> 400
+      _ -> 500
+    pairs = reqQuery request
     sourceParameters
       | length pairs /= 2 || map fst pairs `notSameKeys` ["checkpoint", "memory"] = Left "Give one checkpoint and one source memory ID."
       | otherwise = (,) <$> identifier "checkpoint" <*> identifier "memory"
-    notSameKeys a b = any (`notElem` b) a || length (unique a) /= length b
+    notSameKeys a b = any (`notElem` b) a || length (nubOrd a) /= length b
     identifier key = case lookup key pairs of
       Just (Just text) -> first (const (key <> " needs a complete ID.")) (Id.parse text)
       _ -> Left (key <> " needs a value.")
     parameters
       | any (\(key, _) -> key `notElem` ["q", "limit", "log_page", "log_limit", "log_keep", "checkpoint"]) pairs = Left "Unknown query parameter."
-      | length pairs /= length (unique (map fst pairs)) = Left "Duplicate query parameter."
+      | length pairs /= length (nubOrd (map fst pairs)) = Left "Duplicate query parameter."
       | otherwise = do
-          limit <- case lookup "limit" pairs of
-            Nothing -> Right 20
-            Just (Just text) -> case TR.decimal text :: Either String (Integer, Text) of
-              Right (number, "") | number >= 1 && number <= 100 -> Right (fromInteger number)
-              _ -> Left "limit must be from 1 to 100."
-            _ -> Left "limit needs a value."
+          limit <- numeric "limit" 20 1 100
           query <- case lookup "q" pairs of
             Nothing -> Right Nothing
             Just (Just text) | not (T.null (T.strip text)) -> Right (Just text)
@@ -133,9 +117,5 @@ application port local options request respond
     numeric :: Text -> Int -> Int -> Int -> Either Text Int
     numeric key fallback lower upper = case lookup key pairs of
       Nothing -> Right fallback
-      Just (Just text) -> case TR.decimal text :: Either String (Integer, Text) of
-        Right (number, "") | number >= toInteger lower && number <= toInteger upper -> Right (fromInteger number)
-        _ -> Left (key <> " is outside the supported range.")
+      Just (Just text) -> maybe (Left (key <> " is outside the supported range.")) Right (boundedInt lower upper text)
       _ -> Left (key <> " needs a value.")
-    unique [] = []
-    unique (key : rest) = key : unique (filter (/= key) rest)

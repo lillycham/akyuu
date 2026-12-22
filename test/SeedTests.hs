@@ -20,7 +20,8 @@ import Akyuu.Store (openStore)
 import Akyuu.Store qualified as Store
 import Akyuu.Tombstone (Tombstone)
 import Akyuu.Tombstone qualified as Tombstone
-import Akyuu.Web.Api (WebRequest (WebRequest), WebResponse (resBody, resStatus), route, runEndpoint)
+import Akyuu.Web.Api (route, runEndpoint)
+import Akyuu.Web.Http (WebRequest (WebRequest), WebResponse (resBody, resStatus))
 import Akyuu.Web.Read (readBundle)
 import Control.Monad (forM_)
 import Data.Aeson (Value (Array, Bool, Null, Number, Object, String))
