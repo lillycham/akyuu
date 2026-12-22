@@ -4,10 +4,23 @@ const LEVELS = ['problem', 'suggestion', 'info'];
 const LEVEL_TITLE = { problem: 'Problem', suggestion: 'Suggestion', info: 'Information' };
 
 // Fetch the report of the check and show the count on the tab. The check
-// reads every body, so the page asks for it only when the store changed.
+// reads every body, and the server does nothing else meanwhile. So when its tab
+// is not open, the count waits for the other data, and it is renewed at most
+// once in CHECK_EVERY milliseconds (`checkIsDue`).
+const CHECK_EVERY = 30000;
+let checkedTurn = -1, checkedAt = 0;
+
+function checkIsDue() { return checkedTurn !== storeTurn && Date.now() - checkedAt >= CHECK_EVERY; }
+
 async function loadCheck() {
-  try { state.check = await state.src.check(); state.checkError = null; }
-  catch (e) { state.check = null; state.checkError = e.message; }
+  const turn = storeTurn;
+  let report = null, error = null;
+  try { report = await part('check'); } catch (e) { error = e.message; }
+  if (turn !== storeTurn) return;
+  checkedTurn = turn;
+  checkedAt = Date.now();
+  state.check = report;
+  state.checkError = error;
   const badge = $('check-badge');
   const problems = state.check ? state.check.findings.filter(f => f.severity === 'problem').length : 0;
   badge.textContent = String(problems);

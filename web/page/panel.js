@@ -22,8 +22,11 @@ async function showMemory(id) {
   const p = panel();
   panelHeader(p, 'Memory ' + shortId(id), id, sealSeed(id, []));
   p.appendChild(el('p', { class: 'muted', text: 'loading' }));
+  // The graph knows the first line and the status of each neighbour.
+  const known = loadWhole().catch(() => false);
   let m;
-  try { m = await state.src.memory(id); } catch (e) {
+  try { m = await state.src.memory(id); await known; } catch (e) {
+    await known;
     if (seq !== panelSeq || state.selected !== id) return;
     const q = panel();
     panelHeader(q, 'Not a stored memory', id, sealSeed(id, []));
@@ -78,7 +81,7 @@ async function showMemory(id) {
 
 function actions(id) {
   return el('p', {}, [
-    el('button', { text: 'Focus the graph here', onclick: () => { state.view = 'history'; $('f-view').value = 'history'; state.window.focus = id; state.window.all = false; $('w-all').checked = false; switchTab('graph'); loadGraph(); } }),
+    el('button', { text: 'Focus the graph here', onclick: () => { state.view = 'history'; $('f-view').value = 'history'; state.window.focus = id; state.window.all = false; $('w-all').checked = false; switchTab('graph'); } }),
     ' ',
     el('button', { text: 'Why is this alive?', onclick: () => showExplain(id) }),
   ]);

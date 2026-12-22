@@ -49,10 +49,33 @@ function blockNodes(blocks) {
 }
 
 async function loadWiki() {
-  try { const r = await state.src.pages(); state.pages = r.pages; state.wikiHome = r.home || null; state.pagesError = null; }
-  catch (e) { state.pages = []; state.pagesError = e.message; }
-  renderWikiNav();
-  renderWikiPage();
+  const turn = storeTurn;
+  let r = { pages: [] }, error = null;
+  try { r = await part('pages'); } catch (e) { error = e.message; }
+  if (turn !== storeTurn || state.tab !== 'wiki') return;
+  const changed = state.pages !== r.pages;
+  state.pages = r.pages;
+  state.wikiHome = r.home || null;
+  state.pagesError = error;
+  pickWikiPage();
+  if (changed) renderWikiNav();
+  await renderWikiPage();
+}
+
+// Without a page, or with one that is gone: the first ref of the tier always
+// of the manifest (the server finds it), else the first ref by name.
+function pickWikiPage() {
+  if (state.wikiPage && pageOf(state.wikiPage)) return;
+  const names = pageNames();
+  state.wikiPage = (state.wikiHome && names.indexOf(state.wikiHome) >= 0 ? state.wikiHome : names[0]) || null;
+}
+
+// All that the page of a topic shows, as one text. While it is the same, a
+// change elsewhere in the store must not draw the page again under a reader:
+// that closes the older episodes that they opened, and moves the text.
+function wikiKey(p, m) {
+  // The blocks, because a new topic matters only if the text has its name.
+  return JSON.stringify([p, mdBlocks(p.body, pageNames()), m && m.edges, m && m.links, textBacklinks(state.pages, p.name)]);
 }
 
 function renderWikiNav() {
@@ -78,14 +101,19 @@ function renderWikiNav() {
   nav.appendChild(tree(wikiTree(names)));
 }
 
+let wikiSeq = 0;
 async function renderWikiPage() {
+  const seq = ++wikiSeq;
   const art = $('wiki-page');
   const names = pageNames();
-  if (!state.wikiPage || !pageOf(state.wikiPage)) {
-    // The first page: the first ref of the tier always of the manifest
-    // (the server finds it), else the first ref by name.
-    state.wikiPage = (state.wikiHome && names.indexOf(state.wikiHome) >= 0 ? state.wikiHome : names[0]) || null;
+  pickWikiPage();
+  const open = state.wikiPage && pageOf(state.wikiPage);
+  let m = null;
+  if (open && state.wikiShown && state.wikiShown.name === open.name) {
+    try { m = await state.src.memory(open.id); } catch (e) { m = null; }
+    if (seq !== wikiSeq || state.wikiShown.key === wikiKey(open, m)) return;
   }
+  state.wikiShown = null;
   art.replaceChildren();
   if (!state.wikiPage) { art.appendChild(el('p', { class: 'muted', text: 'No pages: add a memory under a ref (akyuu add --ref, or akyuu init).' })); return; }
   const p = pageOf(state.wikiPage);
@@ -101,9 +129,11 @@ async function renderWikiPage() {
   // Links and backlinks, from the edges of the memory and from the text.
   const side = el('div', { class: 'wlinks' });
   art.appendChild(side);
-  let m = null;
-  try { m = await state.src.memory(p.id); } catch (e) { m = null; }
-  if (state.wikiPage !== name) return;
+  if (!m) {
+    try { m = await state.src.memory(p.id); } catch (e) { m = null; }
+    if (seq !== wikiSeq) return;
+  }
+  state.wikiShown = { name: name, key: wikiKey(p, m) };
   const label = (id) => {
     const h = holderOf(id);
     return h ? el('a', { class: 'link', href: '#wiki/' + h, text: h }) : idLink(id);
@@ -145,13 +175,14 @@ async function renderWikiPage() {
     side.appendChild(el('h2', { text: 'Episodes' }));
     const ol = el('ol', { class: 'timeline episodes' });
     side.appendChild(ol);
-    await showEpisodes(ol, name, p.id, 15, m);
+    await showEpisodes(ol, seq, p.id, 15, m);
   }
 }
 
 // Walk a log from an episode to the one before it, n at a time: its follows
 // edge, or in an older log its one derived-from edge (Akyuu.Episode.previous).
-async function showEpisodes(ol, name, start, n, firstMem) {
+// `seq` is the drawing of the page that the list is a part of.
+async function showEpisodes(ol, seq, start, n, firstMem) {
   let id = start;
   const names = pageNames();
   for (let k = 0; id && k < n; k++) {
@@ -159,7 +190,7 @@ async function showEpisodes(ol, name, start, n, firstMem) {
     if (!m) {
       try { m = await state.src.memory(id); } catch (e) { ol.appendChild(el('li', { class: 'notkept' }, [el('span', { class: 'muted', text: 'older episodes are gone (GC) or cannot be read' })])); return; }
     }
-    if (state.wikiPage !== name) return;
+    if (seq !== wikiSeq) return;
     ol.appendChild(el('li', {}, [
       el('div', { class: 'muted' }, [fmtTime(m.created) + ' · ' + m.kind + ' · ' + m.agent + ' · ', idLink(m.id)]),
       el('div', { class: 'md' }, blockNodes(mdBlocks(m.body, names)))
@@ -167,7 +198,7 @@ async function showEpisodes(ol, name, start, n, firstMem) {
     id = previousEpisode(m.edges);
   }
   if (id) {
-    const more = el('li', {}, [el('button', { type: 'button', text: 'older episodes', onclick: () => { more.remove(); showEpisodes(ol, name, id, n); } })]);
+    const more = el('li', {}, [el('button', { type: 'button', text: 'older episodes', onclick: () => { more.remove(); showEpisodes(ol, seq, id, n); } })]);
     ol.appendChild(more);
   }
 }
@@ -180,7 +211,7 @@ function openWikiFromHash() {
   const h = location.hash || '';
   if (h.indexOf('#wiki/') === 0) {
     state.wikiPage = safeDecodeHash(h.slice(6));
-    if (state.tab !== 'wiki') switchTab('wiki');
+    if (state.tab !== 'wiki' || !state.ready) switchTab('wiki');
     else { renderWikiNav(); renderWikiPage(); }
     $('view-wiki').scrollTop = 0;
     $('wiki-page').scrollTop = 0;

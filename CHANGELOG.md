@@ -4,12 +4,19 @@
 
 ### Changed
 
+- The web view asks only for the data that the open tab shows, and once for
+  each change of the store. Before, each change read the graph and ran the
+  check on every tab. A hidden page asks for nothing.
 - A search by meaning, a recall of a topic and `akyuu check` are faster. On a
   store of 1,543 memories, a fused search takes 50 ms (80 ms before) and
   `check` takes 341 ms (624 ms before). The results are the same.
 
 ### Fixed
 
+- The web view keeps the tab that you click while it starts. It leaves an open
+  wiki page alone when something else in the store changes, so the older
+  episodes that you opened stay open. "Show hits in the graph" always draws the
+  graph, and the Check tab notices `akyuu review`.
 - `akyuu replica sync` no longer saves the tip of a branch that belongs to
   another store. Before, one such sync (also with `--dry-run`) could stop the
   replica from syncing again. `replica sync-config` takes a new target while

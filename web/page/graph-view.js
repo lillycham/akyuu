@@ -83,7 +83,7 @@ function sealEl(seed, size) {
 // its memories show one seal; else a ref that holds it; else its own id.
 // `held` is the list of refs of the memory, {name, generation}.
 function sealSeed(id, held) {
-  const owner = state.topicOwner && state.topicOwner.get(id);
+  const owner = state.topics && state.topics.owner.get(id);
   if (owner) return owner;
   const refs = (held || []).slice().sort((a, b) => (a.generation - b.generation) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return refs.length ? refs[0].name : id;
@@ -117,15 +117,12 @@ function linkPath(a, b) {
 function renderMap() {
   const host = $('map-canvas');
   const notice = $('graph-notice');
-  const g = state.mapGraph;
   $('legend').replaceChildren();
   notice.className = 'notice';
   const keep = { left: host.scrollLeft, top: host.scrollTop };
   host.replaceChildren();
-  if (!g) return;
-  const refs = state.refs && state.refs.refs ? state.refs.refs : [];
-  const map = topicMap(g, refs);
-  state.topicOwner = map.owner;
+  const map = state.topics;
+  if (!map) return;
   fillSelect($('f-kind'), Array.from(new Set(map.topics.map(t => t.kind).filter(Boolean))).sort(), state.filter.kind);
   fillSelect($('f-agent'), Array.from(new Set(map.topics.map(t => t.agent).filter(Boolean))).sort(), state.filter.agent);
   if (!map.topics.length) {
@@ -233,15 +230,13 @@ function renderMap() {
   host.scrollTop = keep.top;
 }
 
-async function loadGraph() {
+async function loadGraph(scrollTo) {
   try {
-    if (state.view === 'map') {
-      state.mapGraph = await state.src.graph({ focus: null, hops: 0, limit: 1, all: true });
-      renderGraph();
-    } else {
-      state.graph = await state.src.graph(state.window);
-      renderGraph(state.window.focus);
-    }
+    if (!(await loadWhole()) || state.tab !== 'graph') return;
+    // The focus can be a memory that GC deleted since.
+    if (state.window.focus && !nodeInfo(state.window.focus)) state.window.focus = null;
+    state.graph = windowGraph(state.whole, state.window);
+    renderGraph(scrollTo || state.window.focus);
   } catch (e) {
     $('graph-notice').className = 'notice warn';
     $('graph-notice').textContent = 'The graph could not be read: ' + e.message;

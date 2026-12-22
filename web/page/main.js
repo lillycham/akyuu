@@ -2,20 +2,21 @@
 
 const TABS = ['wiki', 'graph', 'refs', 'search', 'gc', 'check', 'health'];
 
-function switchTab(tab) {
+// How each tab gets its data and shows it.
+const SHOW = { wiki: loadWiki, graph: loadGraph, refs: loadRefs, search: searchNotice, gc: loadGC, check: loadCheck, health: showHealth };
+
+// Before the first answer about the store there is nothing to show yet: then the
+// tab only becomes the current one, and `poll` shows it.
+async function showTab(scrollTo) { if (state.ready) await SHOW[state.tab](scrollTo); }
+
+function switchTab(tab, scrollTo) {
   state.tab = tab;
   for (const b of document.querySelectorAll('#tabs button')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
   for (const v of document.querySelectorAll('.view')) v.hidden = v.id !== 'view-' + tab;
   if (tab === 'wiki') {
     if (state.wikiPage && location.hash !== '#wiki/' + state.wikiPage) history.replaceState(null, '', '#wiki/' + state.wikiPage);
-    if (state.pages === null) loadWiki(); else { renderWikiNav(); renderWikiPage(); }
   } else if (location.hash !== '#' + tab) history.replaceState(null, '', '#' + tab);
-  if (tab === 'gc') loadGC();
-  if (tab === 'health' && state.verifyFingerprint === null) loadHealth();
-  if (tab === 'check') renderCheck();
-  if (tab === 'search') searchNotice();
-  if (tab === 'refs') renderRefs();
-  if (tab === 'graph') renderGraph();
+  return showTab(scrollTo);
 }
 
 function redrawCurrent() {
@@ -23,37 +24,33 @@ function redrawCurrent() {
   else if (state.tab === 'gc') renderGC();
 }
 
-async function refreshAll() {
-  try { state.refs = await state.src.refs(); } catch (e) { state.refs = { kept: 0, refs: [] }; }
-  await loadGraph();
-  await loadCheck();
-  if (state.tab === 'refs') renderRefs();
-  if (state.tab === 'wiki') await loadWiki(); else state.pages = null;
-  if (state.tab === 'gc') await loadGC();
-  if (state.tab === 'search') searchNotice();
-  if (state.tab === 'health' && state.verifyFingerprint !== null && state.verifyFingerprint !== (state.stats && state.stats.fingerprint)) {
-    $('h-note').textContent = ' The store changed after this report. Run verify again to see the change.';
-  }
-}
-
-function firstWindow(s) {
-  if (state.stats === null && s && typeof s.memories === 'number') {
+// The first facts about the store: choose the window of the graph for its size.
+function begin(s) {
+  if (s && typeof s.memories === 'number') {
     state.window.all = s.memories <= SHOW_ALL_LIMIT;
     $('w-all').checked = state.window.all;
   }
+  state.stats = s;
+  state.ready = true;
 }
 
 let polling = false;
 async function poll() {
-  if (polling) return;
+  // Nobody looks at a hidden page. It catches up when it is shown again.
+  if (polling || document.hidden) return;
   polling = true;
   try {
     const s = await state.src.stats();
-    firstWindow(s);
-    const changed = !state.stats || s.fingerprint !== state.stats.fingerprint;
-    state.stats = s;
+    const first = !state.ready;
+    const changed = first || s.fingerprint !== state.stats.fingerprint;
+    if (first) begin(s);
+    else {
+      state.stats = s;
+      if (changed) forgetParts();
+    }
     setStatus('live · ' + s.memories + ' memories · ' + s.refs + ' refs · checked ' + new Date().toLocaleTimeString());
-    if (changed) await refreshAll();
+    if (changed) await showTab();
+    if (checkIsDue()) await loadCheck();
   } catch (e) {
     setStatus('the server is not reachable: ' + e.message, true);
   } finally {
@@ -85,15 +82,16 @@ function init() {
   $('w-all').addEventListener('change', (e) => { state.window.all = e.target.checked; loadGraph(); });
   $('search-form').addEventListener('submit', runSearch);
   $('s-show').addEventListener('click', () => {
-    const first = state.lastSearch && state.lastSearch.matches[0];
+    const hits = state.lastSearch ? state.lastSearch.matches : [];
     state.view = 'history';
     $('f-view').value = 'history';
-    switchTab('graph');
-    if (first && !(state.graph && state.graph.nodes.some(n => n.id === first.id))) { state.window.focus = first.id; loadGraph(); }
-    else if (first) renderGraph(first.id);
+    // Go to the best hit. If the window does not have it, start from it.
+    const best = hits.length ? hits[0].id : null;
+    if (best && !state.window.all && !(state.graph && state.graph.nodes.some(n => n.id === best))) state.window.focus = best;
+    switchTab('graph', best);
   });
   $('h-run').addEventListener('click', loadHealth);
-  $('c-run').addEventListener('click', loadCheck);
+  $('c-run').addEventListener('click', () => { parts.delete('check'); loadCheck(); });
   $('c-kind').addEventListener('change', (e) => { state.checkFilter.kind = e.target.value; renderCheck(); });
   $('c-level').addEventListener('change', (e) => { state.checkFilter.level = e.target.value; renderCheck(); });
   bindZoom($('graph-canvas'));
@@ -105,12 +103,13 @@ function init() {
   window.addEventListener('hashchange', openWikiFromHash);
   const start = (location.hash || '#wiki').slice(1);
   if (start.indexOf('wiki/') === 0) state.wikiPage = safeDecodeHash(start.slice(5));
-  const first = start.indexOf('wiki/') === 0 ? 'wiki' : TABS.indexOf(start) >= 0 ? start : 'wiki';
+  switchTab(start.indexOf('wiki/') === 0 ? 'wiki' : TABS.indexOf(start) >= 0 ? start : 'wiki');
   if (state.src.live) {
-    poll().then(() => switchTab(first));
+    poll();
     setInterval(poll, 2000);
+    document.addEventListener('visibilitychange', poll);
   } else {
     setStatus('static export, made at ' + fmtTime(state.src.generatedAt));
-    state.src.stats().then(s => { firstWindow(s); state.stats = s; }).catch(() => {}).then(refreshAll).then(() => switchTab(first));
+    state.src.stats().catch(() => null).then(begin).then(() => showTab()).then(loadCheck);
   }
 }

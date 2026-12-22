@@ -1,5 +1,11 @@
 // ---- refs ------------------------------------------------------------------------
 
+async function loadRefs() {
+  try { if (!(await loadWhole()) || state.tab !== 'refs') return; }
+  catch (e) { $('refs-notice').textContent = 'The refs could not be read: ' + e.message; return; }
+  renderRefs();
+}
+
 function renderRefs() {
   const box = $('refs-list');
   box.replaceChildren();
@@ -86,13 +92,14 @@ function searchNotice() {
 
 async function loadGC() {
   try {
-    const [plan, trash] = await Promise.all([state.src.plan(), state.src.trash()]);
+    // The plan and the trash depend on the time too, so they are not kept.
+    const [plan, trash, fresh] = await Promise.all([state.src.plan(), state.src.trash(), loadWhole()]);
+    if (!fresh || state.tab !== 'gc') return;
     state.plan = plan;
     state.trash = trash;
-    const total = state.graph ? state.graph.total.nodes : 0;
-    if (state.graph && (state.graph.window.all || total > GC_ALL_LIMIT)) state.gcGraph = state.graph;
-    else state.gcGraph = await state.src.graph({ focus: null, hops: 0, limit: 1, all: true });
-    $('gc-notice').textContent = state.gcGraph === state.graph && state.graph && !state.graph.window.all
+    const cut = state.whole.nodes.length > GC_ALL_LIMIT && !state.window.all;
+    state.gcGraph = cut ? windowGraph(state.whole, state.window) : state.whole;
+    $('gc-notice').textContent = cut
       ? 'The store is big, so the drawing shows the window of the Graph tab. The lists below have every planned memory.' : '';
     renderGC();
   } catch (e) {
@@ -135,6 +142,13 @@ function renderGC() {
 }
 
 // ---- health ------------------------------------------------------------------------
+
+function showHealth() {
+  if (state.verifyFingerprint === null) return loadHealth();
+  if (state.verifyFingerprint !== (state.stats && state.stats.fingerprint)) {
+    $('h-note').textContent = ' The store changed after this report. Run verify again to see the change.';
+  }
+}
 
 async function loadHealth() {
   const box = $('health');

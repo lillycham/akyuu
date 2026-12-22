@@ -74,10 +74,12 @@ const state = {
   pagesError: null,
   wikiPage: null,
   wikiHome: null,
+  wikiShown: null,
+  ready: false,
   stats: null,
+  whole: null,
+  topics: null,
   graph: null,
-  mapGraph: null,
-  topicOwner: null,
   view: 'map',
   mapAll: false,
   gcGraph: null,
@@ -119,17 +121,47 @@ function refMarks() {
   return marks;
 }
 
-let nodeIndex = null;
-let nodeIndexGraphs = [null, null, null];
-function nodeInfo(id) {
-  const gs = [state.graph, state.mapGraph, state.gcGraph];
-  if (!nodeIndex || gs[0] !== nodeIndexGraphs[0] || gs[1] !== nodeIndexGraphs[1] || gs[2] !== nodeIndexGraphs[2]) {
-    nodeIndex = new Map();
-    for (let k = gs.length - 1; k >= 0; k--) {
-      if (!gs[k]) continue;
-      for (const n of gs[k].nodes) nodeIndex.set(n.id, n);
-    }
-    nodeIndexGraphs = gs;
+// ---- the data of the store ----------------------------------------------
+
+// The parts that more than one view reads. Each is asked for when a view first
+// needs it, and then kept until the store changes (`poll` calls forgetParts).
+const PARTS = {
+  graph: () => state.src.graph({ focus: null, hops: 0, limit: 1, all: true }),
+  refs: () => state.src.refs(),
+  pages: () => state.src.pages(),
+  check: () => state.src.check(),
+};
+let parts = new Map();
+// It counts the changes of the store. A view that waited for a part of an older
+// count drops it: the change has already started a newer read.
+let storeTurn = 0;
+
+function part(name) {
+  const now = parts;
+  if (!now.has(name)) {
+    const answer = PARTS[name]();
+    now.set(name, answer);
+    // A read that failed is tried again the next time.
+    answer.catch(() => now.delete(name));
   }
-  return nodeIndex.get(id) || null;
+  return now.get(name);
 }
+
+function forgetParts() { parts = new Map(); storeTurn++; }
+
+// The whole graph with the refs. Every drawing is this graph or a window of it,
+// so they agree. False if the store changed in the meantime.
+let nodeIndex = new Map();
+async function loadWhole() {
+  const turn = storeTurn;
+  const [graph, refs] = await Promise.all([part('graph'), part('refs').catch(() => ({ kept: 0, refs: [] }))]);
+  if (turn !== storeTurn) return false;
+  if (state.whole !== graph || state.refs !== refs) {
+    state.whole = graph;
+    state.refs = refs;
+    state.topics = topicMap(graph, refs.refs || []);
+    nodeIndex = new Map(graph.nodes.map(n => [n.id, n]));
+  }
+  return true;
+}
+function nodeInfo(id) { return nodeIndex.get(id) || null; }
