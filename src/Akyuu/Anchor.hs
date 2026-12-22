@@ -32,6 +32,7 @@ whileParentLives = "while kill -0 \"$PPID\" 2>/dev/null; do sleep 1; done; "
 -- | Kill the process group that this shell leads, and this shell with it. If
 -- the shell does not lead a group, this does nothing. Do not write @kill 0@
 -- here: that is the group which the shell is in, and in the rare case that the
--- new group was not made, it is the group of whoever started akyuu.
+-- new group was not made, it is the group of whoever started akyuu. Do not
+-- write @kill -KILL --@ either: dash takes the @--@ for a process id.
 killOwnGroup :: String
-killOwnGroup = "kill -KILL -- -$$ 2>/dev/null; "
+killOwnGroup = "kill -s KILL -- -$$ 2>/dev/null; "

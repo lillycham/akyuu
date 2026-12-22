@@ -24,6 +24,9 @@
   also finds a duplicate when two other copies of the text are related.
 - `akyuu mcp --http` and `akyuu serve` answer other requests while a search
   waits for the embedding command.
+- Text in arguments is read as UTF-8 in any locale. On Linux with the C locale
+  (a container, a timer), each non-ASCII byte of `--body`, `--kind` or a search
+  became a replacement character, and `akyuu add` stored the damaged text.
 - The helper shell of a sync or an embedding call ends when akyuu is killed.
 
 ## 0.5.1.0 (2026-12-15)

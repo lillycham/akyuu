@@ -98,12 +98,13 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, decodeUtf8', encodeUtf8)
 import Data.Time (NominalDiffTime, UTCTime, defaultTimeLocale, getCurrentTime, parseTimeM)
 import Data.Version (showVersion)
+import GHC.IO.Encoding (setFileSystemEncoding, setLocaleEncoding)
 import Options.Applicative (Alternative (many, some, (<|>)), CompletionResult (execCompletion), Parser, ParserInfo, ParserResult (CompletionInvoked, Failure, Success), ReadM, argument, auto, command, defaultPrefs, eitherReader, execParserPure, flag', footer, fullDesc, help, helper, hsubparser, info, infoOption, long, metavar, option, optional, progDesc, readerError, renderFailure, short, showDefault, showDefaultWith, strArgument, strOption, switch, value, (<**>))
 import Paths_akyuu qualified as Pkg
 import System.Directory (createDirectoryIfMissing, getCurrentDirectory)
 import System.Environment (getArgs, getProgName, lookupEnv)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess), exitWith)
-import System.IO (hFlush, hIsTerminalDevice, hPutStrLn, stderr, stdout)
+import System.IO (hFlush, hIsTerminalDevice, hPutStrLn, hSetEncoding, mkTextEncoding, stderr, stdout, utf8)
 import System.Posix.Files (setFileCreationMask)
 import System.Posix.Signals (Handler (Catch), installHandler, sigTERM)
 
@@ -1125,12 +1126,28 @@ replicaWebAction cfg root options action = do
     action local settings
   pure (first ReplicaFailed result)
 
+-- | Read the arguments, the environment and file names as UTF-8, and write
+-- messages as UTF-8, whatever the locale says.
+--
+-- GHC takes the encoding from the locale. In the C locale, which a container,
+-- a timer or a build sandbox often has, it is ASCII. Each other byte of an
+-- argument then becomes a replacement character, and a memory would be stored
+-- with a damaged text. (On macOS, GHC always uses UTF-8.) @ROUNDTRIP@ keeps
+-- the bytes of a file name that is not UTF-8.
+useUtf8 :: IO ()
+useUtf8 = do
+  mkTextEncoding "UTF-8//ROUNDTRIP" >>= setFileSystemEncoding
+  setLocaleEncoding utf8
+  mapM_ (`hSetEncoding` utf8) [stdout, stderr]
+
 -- | The program: parse the arguments, find the store, run the command.
 main :: IO ()
 main = catch runMain (\McpTerm -> exitWith ExitSuccess)
 
 runMain :: IO ()
 runMain = do
+  -- First, because it changes how the arguments are read.
+  useUtf8
   -- Everything that akyuu writes belongs to one store, and no other user of
   -- the machine needs to read or write it. The store objects get their
   -- owner-only mode from how they are written, but SQLite makes its cache
