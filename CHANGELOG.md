@@ -37,6 +37,8 @@
 - Text in arguments is read as UTF-8 in any locale. On Linux with the C locale
   (a container, a timer), each non-ASCII byte of `--body`, `--kind` or a search
   became a replacement character, and `akyuu add` stored the damaged text.
+- On macOS, `akyuu mcp` stops when the last writer of a named pipe on its input
+  is gone. Since 0.5.1 it went on running. Ordinary pipes had no problem.
 - The helper shell of a sync or an embedding call ends when akyuu is killed.
 
 ## 0.5.1.0 (2026-12-15)

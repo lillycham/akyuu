@@ -185,6 +185,7 @@
             patchShebangs eval test
             akyuu=${akyuuFor pkgs}/bin/akyuu
             bash eval/checks.sh --bin "$akyuu"
+            bash eval/mcp/selftest.sh "$akyuu"
             for script in cli mcp web routing; do
               bash test/smoke-$script.sh "$akyuu" > smoke.log 2>&1 || { cat smoke.log; exit 1; }
             done
