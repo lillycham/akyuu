@@ -34,7 +34,11 @@ module Akyuu.MCP.Http
   )
 where
 
-import Akyuu.MCP (McpConfig (mcpAgent, mcpCwd, mcpHttp, mcpToolSet), McpTool, ToolResult, ToolSet (Maintenance, Ordinary, Replicated, Topic), answerValue, httpSupportedVersions, logLine, maxRequestLine, parseErrorAnswer, runReplicaTool, runTool, sessionConfig)
+import Akyuu.MCP.Config (McpConfig (mcpAgent, mcpToolSet, mcpTransport), ToolSet (Maintenance, Ordinary, Replicated, Topic), Transport (Http))
+import Akyuu.MCP.Protocol (McpTool, answerValue, httpSupportedVersions, logLine, maxRequestLine, parseErrorAnswer, sessionConfig)
+import Akyuu.MCP.Replica (runReplicaTool)
+import Akyuu.MCP.Run (runTool)
+import Akyuu.MCP.Tool (ToolResult)
 import Akyuu.NewMemory (checkField)
 import Akyuu.Ops (Env, releasing)
 import Akyuu.Sync.Topics qualified as Topics
@@ -141,7 +145,7 @@ mintSessionId agent ver = do
 -- store and lock. Replicated stores expose @/mcp@ and @/mcp/replicated@.
 routesFor :: McpConfig -> Map [Text] McpConfig
 routesFor base =
-  let cfg = base {mcpCwd = Nothing, mcpHttp = True}
+  let cfg = base {mcpTransport = Http}
    in case mcpToolSet cfg of
         Replicated ->
           Map.fromList

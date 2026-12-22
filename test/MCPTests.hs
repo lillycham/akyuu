@@ -10,7 +10,7 @@ import Akyuu.GC (Policy (gracePeriod), defaultPolicy)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, Supersedes))
 import Akyuu.Id (IdParseError (BadHex), hashBytes, parse, render)
 import Akyuu.Levels (LogView (Resolution, Todo), defaultKeep, defaultSize)
-import Akyuu.MCP (CallError (BadArguments, UnknownTool), ContextArgs (ctxBudget, ctxCwd, ctxPage, ctxRefs, ctxTier), Draft (Draft), LogArgs (logFull, logLimit, logView), McpConfig (mcpAgent, mcpCwd, mcpHome, mcpPolicyRef), ReplicaCall, ReviewArgs (ReviewArgs), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSummarise, CallSupersede, CallUnfold), ToolResult (ToolResult), clientAgentValue, decodeLine, defaultMcpConfig, firstLine, handleMessage, logArgs, maxRequestLine, noContextArgs, parseToolCallFor, runTool, supportedVersions)
+import Akyuu.MCP (CallError (BadArguments, UnknownTool), ContextArgs (ctxBudget, ctxCwd, ctxPage, ctxRefs, ctxTier), Draft (Draft), LogArgs (logFull, logLimit, logView), McpConfig (mcpAgent, mcpHome, mcpPolicyRef, mcpTransport), ReplicaCall, ReviewArgs (ReviewArgs), ToolCall (CallAdd, CallAppend, CallCheck, CallCompare, CallContext, CallGet, CallLog, CallNeighbours, CallNote, CallRefList, CallRefSet, CallReview, CallSearch, CallSummarise, CallSupersede, CallUnfold), ToolResult (ToolResult), Transport (Stdio), clientAgentValue, decodeLine, defaultMcpConfig, firstLine, handleMessage, logArgs, maxRequestLine, noContextArgs, parseToolCallFor, runTool, supportedVersions)
 import Akyuu.MCP qualified as MCP
 import Akyuu.Ops (IdSpec (Full, Prefix), NewMemory (newAboutRefs), SearchMode (Fused, TextOnly), runGC)
 import Akyuu.Query (SearchOptions (SearchOptions), defaultSearchOptions)
@@ -617,7 +617,7 @@ runToolCases =
           g2 @?= g,
       testCase "context adds the refs of a directory, and note goes to its log" $
         withOpsEnv $ \_ env -> do
-          let cfg = defaultMcpConfig {mcpHome = "/h", mcpCwd = Just "/h/devel/p/src", mcpAgent = "me"}
+          let cfg = defaultMcpConfig {mcpHome = "/h", mcpTransport = Stdio (Just "/h/devel/p/src"), mcpAgent = "me"}
               addRef r t = do
                 ToolResult i False _ <- runTool cfg env (addMem (newMem "fact" "claude" Set.empty t))
                 n <- right (mkName r)
@@ -674,7 +674,7 @@ runToolCases =
 -- The topic tool set ---------------------------------------------------
 
 topicCfg :: McpConfig
-topicCfg = defaultMcpConfig {MCP.mcpToolSet = MCP.Topic, mcpAgent = "test-agent", mcpHome = "/h", mcpCwd = Just "/h/work"}
+topicCfg = defaultMcpConfig {MCP.mcpToolSet = MCP.Topic, mcpAgent = "test-agent", mcpHome = "/h", mcpTransport = Stdio (Just "/h/work")}
 
 toolNames :: MCP.ToolSet -> [Text]
 toolNames set = [n | t <- MCP.toolsFor set, Just (String n) <- [at ["name"] t]]
