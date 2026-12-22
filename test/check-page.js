@@ -444,11 +444,12 @@ async function runPage(html, label) {
 // The live page, with a server that gives the data of the export and counts the
 // requests. `opts`: the hash at the start, and `during`, which runs after the
 // first request and before its answer.
+const SERVER_DELAY = Number(process.env.SERVER_DELAY || 1);
 async function openLive(html, opts) {
   const o = Object.assign({ hash: '', during: null }, opts);
   const dom = makeDom();
   const v = JSON.parse(dataOf(html));
-  const server = { stats: Object.assign({}, v.stats, { fingerprint: 'one' }), asked: [], timers: [] };
+  const server = { stats: Object.assign({}, v.stats, { fingerprint: 'one' }), asked: [], timers: [], open: 0 };
   const answer = (path) => {
     if (path === 'stats') return server.stats;
     if (path === 'graph') return A.windowGraph(v.graph, { all: true });
@@ -465,8 +466,10 @@ async function openLive(html, opts) {
     fetch: async (url) => {
       const path = url.replace('/api/', '').split('?')[0];
       server.asked.push(path.split('/sha256')[0]);
+      server.open++;
       const body = JSON.parse(JSON.stringify(answer(path) || null));
-      await new Promise(r => setTimeout(r, 1));
+      await new Promise(r => setTimeout(r, SERVER_DELAY));
+      server.open--;
       if (o.during) { const f = o.during; o.during = null; f(dom); }
       return { ok: body !== null, status: body === null ? 404 : 200, json: async () => body };
     },
@@ -475,7 +478,15 @@ async function openLive(html, opts) {
   process.removeAllListeners('unhandledRejection');
   process.on('unhandledRejection', (e) => errors.push(e));
   vm.runInNewContext(scriptOf(html), ctx, { filename: 'live page' });
-  const rest = () => new Promise(r => setTimeout(r, 120));
+  // Wait until the page asks for nothing more: no request is open, for a few
+  // turns of the event loop. A fixed time would be too short on a slow machine.
+  const rest = async () => {
+    const end = Date.now() + 30000;
+    for (let quiet = 0; quiet < 5; quiet = server.open ? 0 : quiet + 1) {
+      if (Date.now() > end) throw new Error('the live page does not come to rest');
+      await new Promise(r => setTimeout(r, 1));
+    }
+  };
   await rest();
   return {
     dom, server, errors, rest, data: v,
