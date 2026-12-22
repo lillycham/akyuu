@@ -7,7 +7,7 @@ import Akyuu.Cache qualified as Cache
 import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadId, BadIdSpec, BadInput, CacheFailed, NoSuchPrefix, Pruned, StoreFailed), describe)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph)
 import Akyuu.Id (Id, IdParseError (BadLength), hashBytes, render)
-import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), addMemory, setRefTo, supersedeMemory)
+import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), addMemory, reviewPair, setRefTo, supersedeMemory)
 import Akyuu.Pins qualified as Pins
 import Akyuu.Query (SearchOptions (searchHops, searchLimit), defaultSearchOptions)
 import Akyuu.Refs (Expected (MustBeAbsent), mkName)
@@ -406,6 +406,13 @@ storeCases =
           _ <- smallStore env
           (_, v1) <- call env ["api", "stats"] []
           _ <- right =<< addMemory env (note "one more" [])
+          (_, v2) <- call env ["api", "stats"] []
+          assertBool "same fingerprint" (at ["fingerprint"] v1 /= at ["fingerprint"] v2),
+      testCase "the stats fingerprint changes when a pair is reviewed, because the check leaves it out" $
+        withOpsEnv $ \_ env -> do
+          (a, b, _) <- smallStore env
+          (_, v1) <- call env ["api", "stats"] []
+          _ <- right =<< reviewPair env a b "claude" ""
           (_, v2) <- call env ["api", "stats"] []
           assertBool "same fingerprint" (at ["fingerprint"] v1 /= at ["fingerprint"] v2),
       testCase "the graph has every node, with its status, and the dangling target" $
