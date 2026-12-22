@@ -165,8 +165,8 @@
             unset AKYUU_DISABLED AKYUU_EMBED_COMMAND AKYUU_EMBED_MODEL AKYUU_EMBED_PROFILE
             akyuu seed --demo --root "$PWD/demo" >/dev/null
             akyuu --root "$PWD/demo" viz > "$PWD/demo.html"
-            node ${./test/check-page.js} ${./web/index.html} "$PWD/demo.html"
-            node ${./test/check-routing.js} ${./web/index.html} "$PWD/demo.html"
+            node ${./test/check-page.js} "$PWD/demo.html"
+            node ${./test/check-routing.js} "$PWD/demo.html" "$PWD/demo.html"
             touch $out
           '';
         # The commands, the MCP server and the web view from a shell, as a
@@ -180,8 +180,8 @@
           }
           ''
             export HOME=$PWD
-            cp -r $src/eval $src/test $src/web .
-            chmod -R u+w eval test web
+            cp -r $src/eval $src/test .
+            chmod -R u+w eval test
             patchShebangs eval test
             akyuu=${akyuuFor pkgs}/bin/akyuu
             bash eval/checks.sh --bin "$akyuu"

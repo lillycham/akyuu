@@ -1,6 +1,8 @@
-// Check the edge routing of web/index.html with no browser.
+// Check the edge routing of the web page with no browser.
 //
-//   nix shell nixpkgs#nodejs -c node test/check-routing.js web/index.html [GRAPH.json | EXPORT.html ...]
+//   nix shell nixpkgs#nodejs -c node test/check-routing.js EXPORT.html [GRAPH.json | EXPORT.html ...]
+//
+// The first EXPORT.html (the output of `akyuu viz`) gives the page.
 //
 // It runs the pure functions (layout, planRoutes, columnGeometry, routeEdges)
 // on synthetic graphs of 300, 961 and 3000 nodes, on each graph that you

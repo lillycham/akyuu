@@ -155,7 +155,7 @@ readGraph env w = runExceptT $ do
 --
 -- The function lists the directories and reads their file times. It does
 -- not open an object. The newest time covers the directories of the store,
--- @trash@, @pins@ and @tombstones@, and every directory and file under
+-- @trash@, @pins@, @tombstones@ and @reviewed@, and every directory and file under
 -- @refs@. A new object, a move, a new pin or a moved ref changes one of
 -- them. An 'Akyuu.Store.add' of an object that is already there changes only
 -- the time of that file, and not these times.
@@ -172,7 +172,7 @@ readStats env = runExceptT $ do
   shards <- io (orMissing [] (listDirectory (root </> "store")))
   refPaths <- io (walk (root </> "refs"))
   let dirs =
-        [root </> "store", root </> "trash", root </> "pins", root </> "tombstones"]
+        [root </> "store", root </> "trash", root </> "pins", root </> "tombstones", root </> "reviewed"]
           <> map ((root </> "store") </>) shards
           <> refPaths
   times <- io (catMaybes <$> traverse (\p -> orMissing Nothing (Just <$> getModificationTime p)) dirs)

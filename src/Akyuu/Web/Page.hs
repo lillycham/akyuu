@@ -2,10 +2,14 @@
 
 -- | The page of the web UI, and the static export.
 --
--- The page is one HTML file, @web/index.html@, with its CSS and JavaScript
--- inside it. It loads nothing from the network. The build puts the file in
--- the binary ('embedFile'), so the server never reads a file from disk to
--- answer a request.
+-- The page is one HTML document with its CSS and JavaScript inside it. It loads
+-- nothing from the network. The sources are @web/index.html@, which has a
+-- marker for each part, and the parts in @web/page/@ ('withParts'). The build
+-- puts them in the binary ('embedFile'), so the server never reads a file from
+-- disk to answer a request.
+--
+-- All the scripts share one function scope, in the order of the markers. The
+-- first ones use no DOM, so node can run them for a check.
 --
 -- The static export ('vizPage') is the same page with the data inside it,
 -- in a @\<script type="application/json"\>@ element. The page finds that
@@ -14,6 +18,9 @@ module Akyuu.Web.Page
   ( indexPage,
     dataMarker,
     fontsMarker,
+    pageParts,
+    partMarker,
+    withParts,
     vizPage,
     scriptSafeJSON,
     withFonts,
@@ -26,13 +33,27 @@ import Data.Aeson qualified as A
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder qualified as B
+import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
-import Data.FileEmbed (embedFile)
+import Data.FileEmbed (embedDir, embedFile)
 
--- | The page, as the build read it from @web/index.html@, with the fonts of
--- @web/fonts.css@ in place of 'fontsMarker'.
+-- | The page, as the build read it from @web/index.html@, with its parts, and
+-- the fonts of @web/fonts.css@ in place of 'fontsMarker'.
 indexPage :: ByteString
-indexPage = withFonts $(embedFile "web/index.html")
+indexPage = withFonts (withParts pageParts $(embedFile "web/index.html"))
+
+-- | The files of @web/page/@, by name. GHC sees a change of a file, but not a
+-- new file: that needs a marker in @web/index.html@ as well, which it sees.
+pageParts :: [(FilePath, ByteString)]
+pageParts = $(embedDir "web/page")
+
+-- | The place of a part in the page, as a comment of JavaScript and CSS.
+partMarker :: FilePath -> ByteString
+partMarker name = "/*AKYUU-FILE " <> BC.pack name <> "*/"
+
+-- | Put each part in place of its marker.
+withParts :: [(FilePath, ByteString)] -> ByteString -> ByteString
+withParts parts page = foldl' (\p (name, text) -> splice (partMarker name) text p) page parts
 
 withFonts :: ByteString -> ByteString
 withFonts = splice fontsMarker $(embedFile "web/fonts.css")

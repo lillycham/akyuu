@@ -1,6 +1,6 @@
 # Web UI: Check tab and viewport-fitting graph
 
-*Implemented 2026-10-11 in `web/index.html` (single-file inline script, no build step). The Compare action runs client-side so it works in static `akyuu viz` exports as well as `akyuu serve`.*
+*Implemented 2026-10-11 in `web/index.html` and `web/page/` (the build puts them in one page). The Compare action runs client-side so it works in static `akyuu viz` exports as well as `akyuu serve`.*
 
 This document explains two additions to the web UI: a dedicated **Check** tab for surfacing `akyuu check` findings, and viewport-aware scaling and overview controls for the graph view.
 
@@ -18,7 +18,7 @@ Previously, `check` findings were tucked at the bottom of the Health tab underne
 
 ### Polling and static exports
 
-The Check tab badge needs finding counts before the user opens the tab. Rather than re-running `check` on every 2-second `/api/stats` poll (which reads every memory body), the UI tracks `state.checkFingerprint` and only re-fetches `/api/check` on initial load and whenever the store fingerprint reported by `/api/stats` changes.
+The Check tab badge needs finding counts before the user opens the tab. Rather than re-running `check` on every 2-second `/api/stats` poll (which reads every memory body), the page keeps each answer until the store fingerprint reported by `/api/stats` changes (`part` in `web/page/state.js`). A view asks for a part when it first needs it, and all the drawings share one graph. While the Check tab is not open, the badge is renewed after the other data, and at most once in 30 seconds. A hidden page does not poll.
 
 In static exports (`akyuu viz`), the UI reads `data.check` directly from the embedded bundle; older exports without a `check` payload display *"This export has no check report."*
 

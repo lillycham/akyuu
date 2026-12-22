@@ -7,7 +7,7 @@ import Akyuu.Cache qualified as Cache
 import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadId, BadIdSpec, BadInput, CacheFailed, NoSuchPrefix, Pruned, StoreFailed), describe)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph)
 import Akyuu.Id (Id, IdParseError (BadLength), hashBytes, render)
-import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), addMemory, setRefTo, supersedeMemory)
+import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), addMemory, reviewPair, setRefTo, supersedeMemory)
 import Akyuu.Pins qualified as Pins
 import Akyuu.Query (SearchOptions (searchHops, searchLimit), defaultSearchOptions)
 import Akyuu.Refs (Expected (MustBeAbsent), mkName)
@@ -16,7 +16,7 @@ import Akyuu.Store qualified as Store
 import Akyuu.Tombstone (Tombstone (Tombstone))
 import Akyuu.Web.Api (Endpoint (CheckEndpoint, ExplainEndpoint, GraphEndpoint, MemoryEndpoint, PageEndpoint, PagesEndpoint, PlanEndpoint, RefsEndpoint, SearchEndpoint, StatsEndpoint, TrashEndpoint, VerifyEndpoint), RouteError (BadParam), WebRequest (WebRequest, reqQuery), WebResponse (resBody, resHeaders, resStatus), parseEndpoint, route, runEndpoint)
 import Akyuu.Web.Model (GraphData (GraphData, gdAboutRefs, gdCached, gdGraph, gdStore, gdSummaries, gdTombstones), GraphEdge (geDst, geSrc), GraphNode (gnId, gnInStore, gnStatus), GraphView (gvEdges, gvNodes, gvSeeds, gvTotalEdges, gvTotalNodes, gvTruncated), NodeStatus (HeadNode, MissingTarget, PrunedTarget, SupersededNode), Window (Window, winAll, winFocus, winHops, winLimit), defaultWindow, graphView, graphViewJSON, selectWindow)
-import Akyuu.Web.Page (dataMarker, fontsMarker, indexPage, scriptSafeJSON, vizPage)
+import Akyuu.Web.Page (dataMarker, fontsMarker, indexPage, pageParts, partMarker, scriptSafeJSON, vizPage)
 import Akyuu.Web.Server (application, hostAllowed, toWebRequest)
 import Control.Monad (forM_)
 import Data.Aeson (Value (Array, Bool, Null, Number, String), object, (.=))
@@ -315,6 +315,15 @@ pageCases =
     "page"
     [ testCase "the page has the data marker" $
         BS.isInfixOf dataMarker indexPage @?= True,
+      testCase "the page has each file of web/page once, and no marker is left" $ do
+        shell <- BS.readFile "web/index.html"
+        let markers = length . filter (BS.isPrefixOf "/*AKYUU-FILE ") . BS.tails
+        markers shell @?= length pageParts
+        forM_ pageParts $ \(name, _) ->
+          (name, length (filter (BS.isPrefixOf (partMarker name)) (BS.tails shell))) @?= (name, 1)
+        markers indexPage @?= 0
+        -- A script or a style must not end its own element.
+        [name | (name, text) <- pageParts, "</" `BS.isInfixOf` text] @?= [],
       testCase "the build puts the fonts in place of the fonts marker" $ do
         BS.isInfixOf fontsMarker indexPage @?= False
         BS.isInfixOf "@font-face { font-family: 'Shippori Mincho B1'" indexPage @?= True
@@ -397,6 +406,13 @@ storeCases =
           _ <- smallStore env
           (_, v1) <- call env ["api", "stats"] []
           _ <- right =<< addMemory env (note "one more" [])
+          (_, v2) <- call env ["api", "stats"] []
+          assertBool "same fingerprint" (at ["fingerprint"] v1 /= at ["fingerprint"] v2),
+      testCase "the stats fingerprint changes when a pair is reviewed, because the check leaves it out" $
+        withOpsEnv $ \_ env -> do
+          (a, b, _) <- smallStore env
+          (_, v1) <- call env ["api", "stats"] []
+          _ <- right =<< reviewPair env a b "claude" ""
           (_, v2) <- call env ["api", "stats"] []
           assertBool "same fingerprint" (at ["fingerprint"] v1 /= at ["fingerprint"] v2),
       testCase "the graph has every node, with its status, and the dangling target" $

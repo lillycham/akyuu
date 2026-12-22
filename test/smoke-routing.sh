@@ -48,7 +48,7 @@ unset AKYUU_ROOT
 "$bin" --root "$root/big" viz >"$root/big.html"
 
 # 3. The checks. The pages must be the page of this build.
-node test/check-routing.js web/index.html "$root/demo.html" "$root/big.html"
-node test/check-page.js "$root/demo.html" "$root/demo.html"
-node test/check-page.js "$root/big.html" "$root/big.html"
+node test/check-routing.js "$root/demo.html" "$root/demo.html" "$root/big.html"
+node test/check-page.js "$root/demo.html"
+node test/check-page.js "$root/big.html"
 echo "routing smoke test: ok"

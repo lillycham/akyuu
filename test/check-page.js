@@ -2,9 +2,10 @@
 // functions, and the whole page in a small fake DOM (no runtime error, no
 // innerHTML, the highlight on hover).
 //
-//   nix shell nixpkgs#nodejs -c node test/check-page.js web/index.html EXPORT.html
+//   nix shell nixpkgs#nodejs -c node test/check-page.js EXPORT.html
 //
-// EXPORT.html is the output of `akyuu viz`: its data and its (same) page.
+// EXPORT.html is the output of `akyuu viz`: the page as the build made it from
+// web/index.html and web/page/, with its data.
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
@@ -155,7 +156,7 @@ if (two.matches[0].snippet !== O + 'ab' + C + ' ' + O + 'abc' + C) { console.log
 }
 
 // ---- the export ------------------------------------------------------------
-const vizPath = process.argv[3];
+const vizPath = process.argv[2];
 let viz = null;
 if (vizPath) {
   const vhtml = fs.readFileSync(vizPath, 'utf8');
@@ -270,7 +271,9 @@ function makeDom() {
       if (q === '.zoombar') return bars;
       throw new Error('querySelectorAll ' + q);
     },
-    addEventListener: () => {},
+    hidden: false,
+    listeners: {},
+    addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); },
     body: new Node('body'),
   };
   const ids = ['f-view', 'm-all', 'map-canvas', 'seal-on', 'view-graph', 'status', 'f-kind', 'f-agent', 'f-ref', 'f-layout', 'w-hops', 'w-limit', 'w-all', 'w-focus', 'graph-notice', 'legend', 'graph-canvas',
@@ -438,8 +441,118 @@ async function runPage(html, label) {
   return errors.length;
 }
 
+// The live page, with a server that gives the data of the export and counts the
+// requests. `opts`: the hash at the start, and `during`, which runs after the
+// first request and before its answer.
+const SERVER_DELAY = Number(process.env.SERVER_DELAY || 1);
+async function openLive(html, opts) {
+  const o = Object.assign({ hash: '', during: null }, opts);
+  const dom = makeDom();
+  const v = JSON.parse(dataOf(html));
+  const server = { stats: Object.assign({}, v.stats, { fingerprint: 'one' }), asked: [], timers: [], open: 0 };
+  const answer = (path) => {
+    if (path === 'stats') return server.stats;
+    if (path === 'graph') return A.windowGraph(v.graph, { all: true });
+    if (path === 'gc/plan') return v.plan;
+    if (path.startsWith('gc/explain/')) return v.explain[decodeURIComponent(path.slice(11))];
+    if (path.startsWith('memory/')) return v.memories[decodeURIComponent(path.slice(7))];
+    if (path === 'search') return { matches: [], context: [], corrections: [] };
+    return v[path];
+  };
+  const errors = [];
+  const ctx = {
+    document: dom.document, window: { matchMedia: () => ({ matches: false }), addEventListener: () => {} }, location: { hash: o.hash },
+    history: { replaceState: () => {} }, console, setInterval: (f) => { server.timers.push(f); return 0; }, URLSearchParams,
+    fetch: async (url) => {
+      const path = url.replace('/api/', '').split('?')[0];
+      server.asked.push(path.split('/sha256')[0]);
+      server.open++;
+      const body = JSON.parse(JSON.stringify(answer(path) || null));
+      await new Promise(r => setTimeout(r, SERVER_DELAY));
+      server.open--;
+      if (o.during) { const f = o.during; o.during = null; f(dom); }
+      return { ok: body !== null, status: body === null ? 404 : 200, json: async () => body };
+    },
+    Math, Date, Map, Set, JSON, Object, Array, String, Number, RegExp, isNaN, Infinity, Promise, Error, decodeURIComponent, encodeURIComponent,
+  };
+  process.removeAllListeners('unhandledRejection');
+  process.on('unhandledRejection', (e) => errors.push(e));
+  vm.runInNewContext(scriptOf(html), ctx, { filename: 'live page' });
+  // Wait until the page asks for nothing more: no request is open, for a few
+  // turns of the event loop. A fixed time would be too short on a slow machine.
+  const rest = async () => {
+    const end = Date.now() + 30000;
+    for (let quiet = 0; quiet < 5; quiet = server.open ? 0 : quiet + 1) {
+      if (Date.now() > end) throw new Error('the live page does not come to rest');
+      await new Promise(r => setTimeout(r, 1));
+    }
+  };
+  await rest();
+  return {
+    dom, server, errors, rest, data: v,
+    // The requests since the last call, each path with its count.
+    asked: () => { const n = {}; for (const p of server.asked.splice(0)) n[p] = (n[p] || 0) + 1; return n; },
+    tick: async () => { for (const f of server.timers) f(); await rest(); },
+    change: (f) => { server.stats = Object.assign({}, server.stats, { fingerprint: f }); },
+    tab: (name) => dom.tabs.find(t => t.dataset.tab === name),
+    current: () => (dom.tabs.find(t => t.attrs['aria-selected'] === 'true') || { dataset: {} }).dataset.tab,
+  };
+}
+
+async function checkLive(html) {
+  let bad = 0;
+  const eq = (a, b, what) => { const x = JSON.stringify(a), y = JSON.stringify(b); if (x !== y) { console.log('live page wrong: ' + what + ': ' + x + ' vs ' + y); bad++; } };
+  const only = (n, ...paths) => Object.keys(n).filter(p => !paths.includes(p));
+  {
+    const p = await openLive(html);
+    let n = p.asked();
+    eq([n.stats, n.pages, n.check, n.graph], [1, 1, 1, undefined], 'the wiki at the start needs the pages and the count of the check, not the graph');
+    eq(p.dom.all.filter(x => x.tagName === 'a' && (x.attrs.class || '') === 'link current').length > 0, true, 'the tree marks the open page');
+    const body = p.dom.byId['wiki-page'].children[0];
+    // A change in the store that this page does not show: a new topic.
+    p.data.pages.pages.push(Object.assign({}, p.data.pages.pages.find(x => !x.error), { name: 'zz/new', body: 'New.' }));
+    p.change('two'); await p.tick();
+    n = p.asked();
+    eq([n.stats, n.pages, n.check], [1, 1, undefined], 'a change asks for the pages again, and the check waits');
+    eq(p.dom.byId['wiki-page'].children[0] === body, true, 'the page is not drawn again when it did not change');
+    eq(p.dom.byId['wiki-nav'].textContent.includes('new'), true, 'the tree has the new topic');
+    // One graph for the map, the history, the refs and GC.
+    for (const t of ['graph', 'refs', 'gc', 'graph', 'wiki']) { p.tab(t).fire('click'); await p.rest(); }
+    p.dom.byId['f-view'].value = 'history'; p.dom.byId['f-view'].fire('change'); await p.rest();
+    n = p.asked();
+    eq([n.graph, n.refs, n.pages, n['gc/plan']], [1, 1, undefined, 1], 'the views share one graph');
+    await p.tick();
+    eq(p.asked(), { stats: 1 }, 'with no change, a poll asks for the stats only');
+    p.dom.document.hidden = true; p.change('three'); await p.tick();
+    eq(p.asked(), {}, 'a hidden page asks for nothing');
+    p.dom.document.hidden = false; for (const f of p.dom.document.listeners.visibilitychange || []) f(); await p.rest();
+    eq(p.asked().stats, 1, 'a page that is shown again catches up');
+    eq(p.errors.map(String), [], 'no errors');
+  }
+  {
+    const p = await openLive(html, { hash: '#graph' });
+    eq([p.current(), only(p.asked(), 'stats', 'graph', 'refs', 'check')], ['graph', []], '#graph does not load the wiki');
+    eq(p.dom.byId['map-canvas'].children.length > 0, true, 'the map is drawn');
+  }
+  {
+    const p = await openLive(html, { during: (dom) => dom.tabs.find(t => t.dataset.tab === 'refs').fire('click') });
+    eq([p.current(), p.dom.byId['refs-list'].children.length > 0], ['refs', true], 'a click during the start stays');
+  }
+  {
+    const p = await openLive(html);
+    p.tab('search').fire('click'); p.dom.byId['s-show'].fire('click'); await p.rest();
+    eq(p.dom.byId['graph-canvas'].children.length > 0, true, 'to show the hits with no search draws the graph');
+  }
+  if (!bad) console.log('live page: ok');
+  return bad;
+}
+
 (async () => {
-  if (vizPath) problems += await runPage(fs.readFileSync(vizPath, 'utf8'), 'static page');
+  if (vizPath) {
+    const html = fs.readFileSync(vizPath, 'utf8');
+    problems += await runPage(html, 'static page');
+    problems += await checkLive(html);
+  }
   console.log(problems ? 'PROBLEMS: ' + problems : 'all checks passed');
   process.exit(problems ? 1 : 0);
 })().catch((e) => { console.log('FAILED: ' + (e.stack || e)); process.exit(1); });
