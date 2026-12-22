@@ -93,6 +93,13 @@ serverCases =
         (s2, hs2) <- waiCall 7420 (waiReq "POST" ["api", "stats"] (Just "localhost:7420"))
         s2 @?= 405
         lookup "\"Allow\"" hs2 @?= Just "GET",
+      testCase "the API refuses a page of another site, and the page opens from everywhere" $ do
+        let from site path = fst <$> waiCall 7420 (waiReq "GET" path (Just "127.0.0.1:7420")) {Wai.requestHeaders = [("Sec-Fetch-Site", site)]}
+        forM_ ["cross-site", "same-site", "something-new"] $ \site -> do
+          from site ["api", "search"] >>= (@?= 403)
+          from site [] >>= (@?= 200)
+        -- The page itself, and an address that a person types.
+        forM_ ["same-origin", "none"] $ \site -> from site ["api", "stats"] >>= (@?= 200),
       testCase "toWebRequest keeps the query that WAI parsed, as text" $
         reqQuery (toWebRequest Wai.defaultRequest {Wai.queryString = [("q", Just "a%20b"), ("all", Nothing)]})
           @?= [("q", Just "a%20b"), ("all", Nothing)]

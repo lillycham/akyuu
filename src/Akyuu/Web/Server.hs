@@ -16,7 +16,8 @@
 --   server ('Akyuu.Web.Http.hostAllowed'). A web page on another site that a browser opens
 --   cannot then use DNS rebinding to read the store through this server.
 --   The answers send no CORS headers, so a page of another origin cannot
---   read them either.
+--   read them either, and a request that such a page makes to the API gets
+--   @403@ ('Akyuu.Web.Http.siteAllowed').
 -- * The page puts the text of a memory into the DOM as text, never as HTML.
 --   A memory body is untrusted: an agent wrote it.
 --

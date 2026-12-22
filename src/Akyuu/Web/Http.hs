@@ -3,7 +3,8 @@
 --
 -- A server listens on 127.0.0.1 only ('withLoopback'), and answers only a
 -- request whose @Host@ header is its own address ('hostAllowed'). A page of
--- another site cannot then use DNS rebinding to reach it.
+-- another site cannot then use DNS rebinding to reach it. The browsers also
+-- refuse an API request that a page of another site makes ('siteAllowed').
 --
 -- The two browsers are functions from a 'WebRequest' to a 'WebResponse', so a
 -- test can call them with no HTTP server. 'readOnlyApplication' adds the guard.
@@ -24,6 +25,7 @@ module Akyuu.Web.Http
     loopbackPort,
     hostAllowed,
     hostRefused,
+    siteAllowed,
     readOnlyApplication,
     serveReadOnly,
     toWebRequest,
@@ -43,7 +45,7 @@ import Data.Text (Text)
 import Data.Text.Read qualified as TR
 import Network.HTTP.Types (queryToQueryText)
 import Network.Socket (SockAddr (SockAddrInet), Socket, close, getSocketName, hostAddressToTuple)
-import Network.Wai (Application, Request, Response, pathInfo, queryString, requestHeaderHost, requestMethod, responseLBS)
+import Network.Wai (Application, Request, Response, pathInfo, queryString, requestHeaderHost, requestHeaders, requestMethod, responseLBS)
 import Network.Wai.Handler.Warp qualified as Warp
 
 -- Requests and responses -------------------------------------------------
@@ -141,11 +143,26 @@ hostAllowed port h = h `elem` map Just [BC.pack ("127.0.0.1:" <> show port), BC.
 hostRefused :: WebResponse
 hostRefused = errorResponse 403 "The Host header must be 127.0.0.1 or localhost with the port of this server."
 
--- | The application of a browser on this port. A request with a wrong @Host@
--- gets @403@ and runs nothing.
+-- | May a request with this path and this @Sec-Fetch-Site@ header run?
+--
+-- A page of another site cannot read an answer, but an image or a link in it can
+-- still make the browser send a @GET@. That can start a slow check, or run the
+-- embedding command with words that the other site chose. A browser says in this
+-- header where a request comes from. The header is missing for a program such
+-- as curl, which can read the store in any case. The page itself runs nothing,
+-- so a link to it works from everywhere. This function is pure.
+siteAllowed :: [Text] -> Maybe ByteString -> Bool
+siteAllowed path from = case path of
+  "api" : _ -> maybe True (`elem` ["same-origin", "none"]) from
+  _ -> True
+
+-- | The application of a browser on this port. A request with a wrong @Host@,
+-- or from another site, gets @403@ and runs nothing.
 readOnlyApplication :: Int -> (WebRequest -> IO WebResponse) -> Application
 readOnlyApplication port answer req respond
   | not (hostAllowed port (requestHeaderHost req)) = respond (toWai hostRefused)
+  | not (siteAllowed (pathInfo req) (lookup "Sec-Fetch-Site" (requestHeaders req))) =
+      respond (toWai (errorResponse 403 "A page of another site cannot use this API."))
   | otherwise = answer (toWebRequest req) >>= respond . toWai
 
 -- | Serve a browser on 127.0.0.1, until the program is stopped. The last

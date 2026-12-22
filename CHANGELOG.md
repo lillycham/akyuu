@@ -13,6 +13,9 @@
 
 ### Fixed
 
+- `akyuu serve` and `akyuu replica serve` refuse an API request that a page of
+  another website makes. Such a page could not read the answer, but it could
+  start a check or run the embedding command.
 - The web view keeps the tab that you click while it starts. It leaves an open
   wiki page alone when something else in the store changes, so the older
   episodes that you opened stay open. "Show hits in the graph" always draws the
