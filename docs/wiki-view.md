@@ -28,7 +28,7 @@ Like the rest of `akyuu serve`, the wiki view is strictly read-only.
 
 - `GET /api/pages` returns every ref with its current memory (`kind`, `agent`, `time`, `body`) and previous generations. Unreadable refs return an `error` field with no body.
 - Static exports (`akyuu viz`) construct the same pages client-side from the bundled refs and memories, so the wiki works offline.
-- Pure rendering and parsing helpers in `web/index.html` (`mdBlocks`, `mdInline`, `refMatcher`, `wikiTree`, `textBacklinks`, `isLogPage`) are tested in Node via `test/check-page.js` alongside a lightweight DOM harness.
+- Pure rendering and parsing helpers in `web/page/markdown.js` (`mdBlocks`, `mdInline`, `refMatcher`, `wikiTree`, `textBacklinks`, `isLogPage`) are tested in Node via `test/check-page.js` alongside a lightweight DOM harness.
 
 ## Not yet supported
 

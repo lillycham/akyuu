@@ -2,9 +2,10 @@
 // functions, and the whole page in a small fake DOM (no runtime error, no
 // innerHTML, the highlight on hover).
 //
-//   nix shell nixpkgs#nodejs -c node test/check-page.js web/index.html EXPORT.html
+//   nix shell nixpkgs#nodejs -c node test/check-page.js EXPORT.html
 //
-// EXPORT.html is the output of `akyuu viz`: its data and its (same) page.
+// EXPORT.html is the output of `akyuu viz`: the page as the build made it from
+// web/index.html and web/page/, with its data.
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
@@ -155,7 +156,7 @@ if (two.matches[0].snippet !== O + 'ab' + C + ' ' + O + 'abc' + C) { console.log
 }
 
 // ---- the export ------------------------------------------------------------
-const vizPath = process.argv[3];
+const vizPath = process.argv[2];
 let viz = null;
 if (vizPath) {
   const vhtml = fs.readFileSync(vizPath, 'utf8');

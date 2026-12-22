@@ -28,7 +28,6 @@ Open work, roughly in priority order. For the history behind past design decisio
 - **Wiki view:** Support Markdown tables and embedded images.
 - **Code cleanup:**
   - Unify `Store.orNotFound` and `Refs.orNoSuchRef` behind a shared helper (see [docs/development-log.md](docs/development-log.md)).
-  - Split the ~2,600 lines of inline JavaScript in `web/index.html` into `web/*.js` files and concatenate them at build time (similar to `web/fonts.css` in `Page.hs`) while keeping the output a single self-contained page.
 
 ## Not planned
 

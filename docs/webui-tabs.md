@@ -1,6 +1,6 @@
 # Web UI: Check tab and viewport-fitting graph
 
-*Implemented 2026-10-11 in `web/index.html` (single-file inline script, no build step). The Compare action runs client-side so it works in static `akyuu viz` exports as well as `akyuu serve`.*
+*Implemented 2026-10-11 in `web/index.html` and `web/page/` (the build puts them in one page). The Compare action runs client-side so it works in static `akyuu viz` exports as well as `akyuu serve`.*
 
 This document explains two additions to the web UI: a dedicated **Check** tab for surfacing `akyuu check` findings, and viewport-aware scaling and overview controls for the graph view.
 
