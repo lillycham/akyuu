@@ -43,6 +43,7 @@ module Akyuu.Ops
     searchMemories,
     SearchMode (..),
     searchMemoriesMode,
+    searchMemoriesWithRefs,
     EmbedReport (..),
     embedMissing,
     pruneEmbeddings,
@@ -52,6 +53,7 @@ module Akyuu.Ops
     searchTuning,
     neighboursOf,
     refLinksOf,
+    neighboursAndLinks,
     parseDuration,
     dryRunGC,
     runGC,
@@ -562,25 +564,32 @@ data SearchMode = TextOnly | Fused | MeaningOnly
 
 -- | 'searchMemories' with a mode.
 searchMemoriesMode :: Env -> SearchMode -> SearchOptions -> Text -> IO (Either AkyuuError SearchResult)
-searchMemoriesMode env mode o q = runExceptT $ do
-  synced env
-  t <- liftIO (searchTuning env)
+searchMemoriesMode env mode o q = fmap fst <$> searchMemoriesWithRefs env mode o q
+
+-- | 'searchMemoriesMode' returning the ref values read after any embedder
+-- wait, so callers that render ref names only scan @refs/@ once without
+-- observing stale ref values from before 'envOutside' released the lock.
+searchMemoriesWithRefs :: Env -> SearchMode -> SearchOptions -> Text -> IO (Either AkyuuError (SearchResult, Either AkyuuError [(Name, Id)]))
+searchMemoriesWithRefs env mode o q = runExceptT $ do
   (sem, notes) <- liftIO (if mode == TextOnly then pure (Nothing, []) else meaningFor env (mode == MeaningOnly) q)
+  synced env
+  refsRes <- liftIO (listRefValues env)
+  t <- liftIO (searchTuningWith refsRes)
   r <- cache (Query.searchWith (envCache env) t {Query.tuneSemantic = sem} o q)
-  linked <- if Query.searchHops o >= 1 && About `Set.member` Query.searchFollow o then linkedFrom env (map Query.matchId (Query.matches r)) else pure Set.empty
+  linked <- if Query.searchHops o >= 1 && About `Set.member` Query.searchFollow o then linkedFromWith env refsRes (map Query.matchId (Query.matches r)) else pure Set.empty
   let hits = Set.fromList (map Query.matchId (Query.matches r))
-  pure r {Query.corrections = Query.corrections r <> notes, Query.context = Query.context r <> (linked `Set.difference` hits)}
+  pure (r {Query.corrections = Query.corrections r <> notes, Query.context = Query.context r <> (linked `Set.difference` hits)}, refsRes)
 
 -- | The memories that the about-ref links of these memories reach now: the
 -- current value of each ref. A ref that does not exist reaches nothing.
-linkedFrom :: Env -> [Id] -> ExceptT AkyuuError IO (Set Id)
-linkedFrom env is = do
+linkedFromWith :: Env -> Either AkyuuError [(Name, Id)] -> [Id] -> ExceptT AkyuuError IO (Set Id)
+linkedFromWith env refsRes is = do
   ms <- liftIO (traverse (Store.get (envStore env)) is)
   let names = Set.unions [memAboutRefs m | Right m <- ms]
   if Set.null names
     then pure Set.empty
     else do
-      values <- Map.fromList <$> ExceptT (listRefValues env)
+      values <- Map.fromList <$> except refsRes
       pure (Set.fromList (mapMaybe (`Map.lookup` values) (Set.toList names)))
 
 -- | Open the table of vectors of this store for an action. When a background
@@ -711,9 +720,12 @@ evalSearch env setRef k = runExceptT $ do
 -- ref holds ranks higher, and a newer one ranks higher. If the refs cannot be
 -- read, the ranking does not use them: a search must not fail for that.
 searchTuning :: Env -> IO Query.Tuning
-searchTuning env = do
+searchTuning env = listRefValues env >>= searchTuningWith
+
+searchTuningWith :: Either AkyuuError [(Name, Id)] -> IO Query.Tuning
+searchTuningWith refsRes = do
   now <- getCurrentTime
-  held <- either (const Set.empty) (Set.fromList . map snd) <$> listRefValues env
+  let held = either (const Set.empty) (Set.fromList . map snd) refsRes
   pure Query.defaultTuning {Query.tuneBoost = Query.Boost {Query.boostNow = Just now, Query.boostHeld = held}}
 
 -- | The edges of a memory ('Akyuu.Query.neighbourList'), after a sync of
@@ -746,6 +758,17 @@ refLinksOf env i = runExceptT $ do
   links <- ExceptT (aboutRefLinks env)
   values <- ExceptT (listRefValues env)
   pure (Query.refLinkList i links (Map.fromList values))
+
+-- | Both edges and about-ref links of a memory, syncing the cache once.
+neighboursAndLinks :: Env -> Id -> IO (Either AkyuuError ([Neighbour], [RefLink]))
+neighboursAndLinks env i = runExceptT $ do
+  synced env
+  g <- cache (Cache.loadGraph (envCache env))
+  let ns = Query.neighbourList i g
+  when (null ns && not (i `Set.member` Graph.nodes g)) (void (missing env i))
+  links <- cache (Cache.loadAboutRefs (envCache env))
+  values <- ExceptT (listRefValues env)
+  pure (ns, Query.refLinkList i links (Map.fromList values))
 
 -- | The plan of a GC run now, with this policy. This writes nothing.
 dryRunGC :: Env -> Policy -> IO (Either AkyuuError (Set Id))

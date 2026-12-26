@@ -54,6 +54,7 @@ module Akyuu.Cache
     Cache,
     openCache,
     closeCache,
+    detachCache,
     cachePath,
     schemaVersion,
 
@@ -96,22 +97,25 @@ import Akyuu.Graph qualified as Graph
 import Akyuu.Id (Id, parse, render)
 import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memEdges, memKind), edgeToHeader)
 import Akyuu.Refs (Name, mkName, nameText)
-import Akyuu.Store (Store, StoreError (BadMemory, NotFound))
+import Akyuu.Store (Store, StoreError (BadMemory, NotFound, StoreIO))
 import Akyuu.Store qualified as Store
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracketOnError, onException, tryJust)
-import Control.Monad (forM_, guard, when)
+import Control.Monad (forM_, guard, unless, when)
+import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT, withExceptT)
 import Data.Bifunctor (first)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes)
+import Data.Maybe (isNothing)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime)
+import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
+import Data.Word (Word64)
 import Database.SQLite.Simple
   ( Connection,
     Error (ErrorCorrupt, ErrorNotADatabase),
@@ -129,14 +133,47 @@ import Database.SQLite.Simple
     withImmediateTransaction,
     withTransaction,
   )
-import System.Directory (removeFile)
+import System.Directory (listDirectory, removeFile)
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
 import System.FilePath ((</>))
-import System.Posix.Files (setFileMode)
+import System.IO.Error (isDoesNotExistError)
+import System.Posix.Files (getFileStatus, isDirectory, modificationTimeHiRes, setFileMode)
 
--- | An open cache. The value holds the connection to the database, so
--- 'closeCache' it when you are done.
-newtype Cache = Cache Connection
+-- | An open cache. The value holds the connection to the database and
+-- in-process incremental sync / graph memoisation state, so 'closeCache' it
+-- when you are done.
+data Cache = Cache
+  { cacheConn :: !Connection,
+    cacheState :: !(IORef CacheState),
+    cacheSkipClose :: !(IORef Bool)
+  }
+
+-- | In-process memoisation state for one open 'Cache' connection.
+data CacheState = CacheState
+  { csGen :: !Word64,
+    csDataVersion :: !(Maybe Int),
+    csSynced :: !Bool,
+    csShards :: !(Map FilePath (POSIXTime, Set Id)),
+    csRecentShards :: !(Set FilePath),
+    csRetryShards :: !(Set FilePath),
+    csCachedIds :: !(Maybe (Set Id)),
+    csGraph :: !(Maybe (Word64, Graph)),
+    csAboutRefs :: !(Maybe (Word64, Map Id (Set Name)))
+  }
+
+emptyCacheState :: CacheState
+emptyCacheState =
+  CacheState
+    { csGen = 0,
+      csDataVersion = Nothing,
+      csSynced = False,
+      csShards = Map.empty,
+      csRecentShards = Set.empty,
+      csRetryShards = Set.empty,
+      csCachedIds = Nothing,
+      csGraph = Nothing,
+      csAboutRefs = Nothing
+    }
 
 -- | Why a cache function failed.
 data CacheError
@@ -265,7 +302,9 @@ openCache :: FilePath -> IO (Either CacheError Cache)
 openCache root = withOpenLock root $ tryAs CacheSQL $ do
   let path = cachePath root
   conn <- maybe (fresh path) pure =<< tryExisting path
-  pure (Cache conn)
+  st <- newIORef emptyCacheState
+  skip <- newIORef False
+  pure (Cache conn st skip)
   where
     fresh path = do
       mapM_ (ignoreIO . removeFile) [path, path ++ "-wal", path ++ "-shm"]
@@ -298,9 +337,67 @@ withOpenLock root act = go (500 :: Int)
         Right Nothing -> threadDelay 10000 >> go (k - 1)
         Right (Just v) -> pure v
 
--- | Close the cache. Do not use the 'Cache' after this call.
+-- | Close the cache, unless 'detachCache' was called because an in-flight
+-- operation outlasted the shutdown deadline. Do not use the 'Cache' after
+-- this call.
 closeCache :: Cache -> IO ()
-closeCache (Cache conn) = close conn
+closeCache cache = do
+  skip <- readIORef (cacheSkipClose cache)
+  unless skip (close (cacheConn cache))
+
+-- | Mark the cache so 'closeCache' becomes a no-op. Used only when process
+-- shutdown times out waiting for a long-running handler, so SQLite is not
+-- closed under a live call right before the process exits.
+detachCache :: Cache -> IO ()
+detachCache cache = writeIORef (cacheSkipClose cache) True
+
+-- | Read SQLite's per-connection @PRAGMA data_version@. It changes whenever
+-- another connection commits to the database file.
+queryDataVersion :: Connection -> IO (Either CacheError Int)
+queryDataVersion c = do
+  r <- tryAs CacheSQL (query_ c "PRAGMA data_version" :: IO [Only Int])
+  pure $ case r of
+    Left e -> Left e
+    Right [Only v] -> Right v
+    Right _ -> Left (CorruptCache "PRAGMA data_version")
+
+-- | Check @PRAGMA data_version@ and invalidate memoised SQLite views if
+-- another connection committed since the last check.
+refreshDataVersion :: Cache -> IO (Either CacheError (Bool, CacheState))
+refreshDataVersion cache = do
+  dvRes <- queryDataVersion (cacheConn cache)
+  case dvRes of
+    Left e -> pure (Left e)
+    Right dv -> do
+      st0 <- readIORef (cacheState cache)
+      if csDataVersion st0 == Just dv
+        then pure (Right (False, st0))
+        else do
+          let st1 =
+                st0
+                  { csGen = csGen st0 + 1,
+                    csDataVersion = Just dv,
+                    csCachedIds = Nothing,
+                    csGraph = Nothing,
+                    csAboutRefs = Nothing
+                  }
+          writeIORef (cacheState cache) st1
+          pure (Right (True, st1))
+
+-- | Clear memoised SQLite views before a write transaction so an async
+-- exception between SQLite commit and post-write state update can never leave
+-- stale memos behind.
+invalidateMemos :: Cache -> IO ()
+invalidateMemos cache =
+  atomicModifyIORef' (cacheState cache) $ \st ->
+    ( st
+        { csGen = csGen st + 1,
+          csCachedIds = Nothing,
+          csGraph = Nothing,
+          csAboutRefs = Nothing
+        },
+      ()
+    )
 
 -- | Add a memory to the cache: its row, its edges and its body.
 --
@@ -310,7 +407,17 @@ closeCache (Cache conn) = close conn
 -- If the 'Id' is already in the cache, the function does nothing. An object
 -- never changes, so there is nothing to update. It is one transaction.
 index :: Cache -> Id -> Memory -> IO (Either CacheError ())
-index (Cache c) i m = tryAs CacheSQL $ withImmediateTransaction c $ insertMemory c i m
+index cache i m = do
+  prevCached <- csCachedIds <$> readIORef (cacheState cache)
+  invalidateMemos cache
+  r <- tryAs CacheSQL $ withImmediateTransaction (cacheConn cache) $ insertMemory (cacheConn cache) i m
+  case r of
+    Left e -> pure (Left e)
+    Right () -> do
+      let !nextCached = Set.insert i <$> prevCached
+      atomicModifyIORef' (cacheState cache) $ \st ->
+        (st {csCachedIds = nextCached}, ())
+      pure (Right ())
 
 -- | Write the rows of a memory: the @memories@ row, one @edges@ row for each
 -- edge, the @bodies@ row, and one @about_refs@ row for each about-ref link. If the 'Id' is already in
@@ -370,12 +477,20 @@ deleteMemory c i = do
 -- targets now, and the graph allows that. If the 'Id' is not in the cache,
 -- the function does nothing. It is one transaction.
 forget :: Cache -> Id -> IO (Either CacheError ())
-forget (Cache c) i = tryAs CacheSQL $ withImmediateTransaction c $ deleteMemory c i
+forget cache i = do
+  invalidateMemos cache
+  r <- tryAs CacheSQL $ withImmediateTransaction (cacheConn cache) $ deleteMemory (cacheConn cache) i
+  case r of
+    Left e -> pure (Left e)
+    Right () -> do
+      atomicModifyIORef' (cacheState cache) $ \st ->
+        (st {csSynced = False}, ())
+      pure (Right ())
 
 -- | The 'Id' of every memory in the cache.
 cachedIds :: Cache -> IO (Either CacheError (Set Id))
-cachedIds (Cache c) = do
-  rows <- tryAs CacheSQL (query_ c "SELECT id FROM memories" :: IO [Only Text])
+cachedIds cache = do
+  rows <- tryAs CacheSQL (query_ (cacheConn cache) "SELECT id FROM memories" :: IO [Only Text])
   pure (rows >>= fmap Set.fromList . traverse (parseCached . fromOnly))
 
 -- | What 'sync' changed. The order of each list is not defined.
@@ -404,35 +519,133 @@ diff tgt cur =
 
 -- | Make the cache match the store.
 --
--- The function compares 'Akyuu.Store.list' with 'cachedIds'. It reads and
--- indexes each object that the cache does not have, and forgets each memory
--- that the store does not have. It does not open an object that the cache
--- already has, so a call on a cache that is up to date reads only file names.
---
--- All of this is one transaction. If the store cannot be read, the result is
--- 'CacheStore' and the cache does not change. Call it again after the problem
--- is fixed.
---
--- GC can sweep an object after 'Akyuu.Store.list' and before the read. Then
--- the read gives 'NotFound'. The function skips that object, and it is not in
--- 'added'. Invalid memory files ('BadMemory') are also skipped so one bad file
--- does not stop every search. Every other store error stops the function.
+-- On repeated calls on the same open 'Cache', tracks per-shard directory
+-- modification times and SQLite's @PRAGMA data_version@ so an up-to-date cache
+-- only stats shard directories instead of listing all 256 shards and scanning
+-- @memories@. Shards whose mtime is within 2 seconds of now are re-listed to
+-- guard against coarse filesystem timestamp ticks, and shards that previously
+-- had skipped @BadMemory@ or @NotFound@ entries are always retried.
 sync :: Cache -> Store -> IO (Either CacheError SyncReport)
-sync cache@(Cache c) st = runExceptT $ do
-  ids <- withExceptT CacheStore (ExceptT (Store.list st))
-  have <- ExceptT (cachedIds cache)
-  let report = diff (Set.fromList ids) have
-  if null (added report) && null (removed report)
-    then pure report
+sync cache st = runExceptT $ do
+  (dvChanged, st0) <- ExceptT (refreshDataVersion cache)
+  now <- liftIO getPOSIXTime
+  let base = Store.storeRoot st </> "store"
+  entries <- withExceptT (CacheStore . StoreIO) (ExceptT (tryAs id (listDirectory base)))
+  let shardNames = filter Store.isShardName entries
+  (shards1, recent1, anyIdChanged) <- scanShards base now st0 shardNames
+  let presentSet = Set.fromList (Map.keys shards1)
+      vanished = not (Set.null (Map.keysSet (csShards st0) `Set.difference` presentSet))
+      needDiff =
+        not (csSynced st0)
+          || dvChanged
+          || isNothing (csCachedIds st0)
+          || anyIdChanged
+          || vanished
+          || not (Set.null (csRetryShards st0))
+  if not needDiff
+    then do
+      liftIO $
+        writeIORef
+          (cacheState cache)
+          st0
+            { csShards = shards1,
+              csRecentShards = recent1
+            }
+      pure SyncReport {added = [], removed = []}
     else do
-      new <- fetchAll st (added report)
-      if null new && null (removed report)
-        then pure report {added = []}
-        else do
-          ExceptT $ tryAs CacheSQL $ withImmediateTransaction c $ do
-            forM_ new $ \(i, m) -> insertMemory c i m
-            forM_ (removed report) (deleteMemory c)
-          pure report {added = map fst new}
+      have <- case csCachedIds st0 of
+        Just s | not dvChanged -> pure s
+        _ -> ExceptT (cachedIds cache)
+      let storeIds = Set.unions (Map.elems (Map.map snd shards1))
+          report = diff storeIds have
+      (new, skippedShards) <-
+        if null (added report)
+          then pure ([], Set.empty)
+          else fetchAllWithSkips st (added report)
+      let didWrite = not (null new) || not (null (removed report))
+      when didWrite $ do
+        liftIO (invalidateMemos cache)
+        ExceptT $
+          tryAs CacheSQL $
+            withImmediateTransaction (cacheConn cache) $ do
+              forM_ new $ \(i, m) -> insertMemory (cacheConn cache) i m
+              forM_ (removed report) (deleteMemory (cacheConn cache))
+      let !have1 =
+            (have `Set.union` Set.fromList (map fst new))
+              `Set.difference` Set.fromList (removed report)
+          st1 =
+            st0
+              { csGen = if didWrite then csGen st0 + 1 else csGen st0,
+                csSynced = True,
+                csShards = shards1,
+                csRecentShards = recent1,
+                csRetryShards = skippedShards,
+                csCachedIds = Just have1,
+                csGraph = if didWrite then Nothing else csGraph st0,
+                csAboutRefs = if didWrite then Nothing else csAboutRefs st0
+              }
+      liftIO (writeIORef (cacheState cache) st1)
+      pure report {added = map fst new}
+  where
+    -- Window (in seconds) within which a shard's mtime is treated as
+    -- potentially sharing a filesystem tick with a concurrent external write.
+    recentTickWindow :: POSIXTime
+    recentTickWindow = 2
+
+    scanShards :: FilePath -> POSIXTime -> CacheState -> [FilePath] -> ExceptT CacheError IO (Map FilePath (POSIXTime, Set Id), Set FilePath, Bool)
+    scanShards base now st0 names = go Map.empty Set.empty False names
+      where
+        go !acc !recent !changed [] = pure (acc, recent, changed)
+        go !acc !recent !changed (d : ds) = do
+          mStatus <-
+            withExceptT (CacheStore . StoreIO) . ExceptT $
+              tryAs id (tryJust (guard . isDoesNotExistError) (getFileStatus (base </> d)))
+          case mStatus of
+            Left () -> go acc recent changed ds
+            Right status
+              | not (isDirectory status) -> go acc recent changed ds
+              | otherwise -> do
+                  let mtime = modificationTimeHiRes status
+                      isRecent = now - mtime < recentTickWindow
+                      recent' = if isRecent then Set.insert d recent else recent
+                      cached = Map.lookup d (csShards st0)
+                      mustList =
+                        not (csSynced st0)
+                          || isRecent
+                          || d `Set.member` csRecentShards st0
+                          || d `Set.member` csRetryShards st0
+                          || case cached of
+                            Nothing -> True
+                            Just (prevMtime, _) -> prevMtime /= mtime
+                  if not mustList
+                    then case cached of
+                      Just entry -> go (Map.insert d entry acc) recent' changed ds
+                      Nothing -> go acc recent' changed ds
+                    else do
+                      ids <- withExceptT CacheStore (ExceptT (Store.listShard st d))
+                      let idSet = Set.fromList ids
+                          shardChanged = case cached of
+                            Nothing -> not (Set.null idSet)
+                            Just (_, prevIds) -> prevIds /= idSet
+                      go (Map.insert d (mtime, idSet) acc) recent' (changed || shardChanged) ds
+
+-- | Read these objects from the store, returning both the loaded memories and
+-- the set of shard names that had skipped @NotFound@ or @BadMemory@ entries
+-- (so the next 'sync' retries them even if the shard mtime has not changed).
+fetchAllWithSkips :: Store -> [Id] -> ExceptT CacheError IO ([(Id, Memory)], Set FilePath)
+fetchAllWithSkips st ids = do
+  results <- withExceptT CacheStore $ traverse (ExceptT . fetch) ids
+  let loaded = [(i, m) | Right (i, m) <- results]
+      skipped = Set.fromList [Store.shardName i | Left i <- results]
+  pure (loaded, skipped)
+  where
+    fetch i = do
+      r <- Store.get st i
+      pure $ case r of
+        Left (NotFound _) -> Right (Left i)
+        Left (BadMemory _ _) -> Right (Left i)
+        Left e -> Left e
+        Right m -> Right (Right (i, m))
 
 -- | Read these objects from the store. An object that is not there any more
 -- (GC swept it) is left out of the result, and so is a file that is not a valid
@@ -440,14 +653,7 @@ sync cache@(Cache c) st = runExceptT $ do
 -- stop every search. 'Akyuu.Ops.verifyStore' reports such a file, and the next
 -- sync tries it again. Every other store error (the disk) becomes 'CacheStore'.
 fetchAll :: Store -> [Id] -> ExceptT CacheError IO [(Id, Memory)]
-fetchAll st ids = withExceptT CacheStore $ catMaybes <$> traverse (ExceptT . fetch) ids
-  where
-    fetch i = do
-      r <- Store.get st i
-      pure $ case r of
-        Left (NotFound _) -> Right Nothing
-        Left (BadMemory _ _) -> Right Nothing
-        _ -> (\m -> Just (i, m)) <$> r
+fetchAll st ids = fst <$> fetchAllWithSkips st ids
 
 -- | Delete every row of the four tables. The tables stay.
 --
@@ -468,9 +674,15 @@ clearAll c = do
 -- writes the new rows in one transaction. If the store cannot be read, or the
 -- write fails, the cache does not change.
 reindex :: Cache -> Store -> IO (Either CacheError SyncReport)
-reindex (Cache c) s = runExceptT $ do
+reindex cache s = runExceptT $ do
   ids <- withExceptT CacheStore (ExceptT (Store.list s))
   new <- fetchAll s ids
+  let c = cacheConn cache
+  liftIO $
+    atomicModifyIORef' (cacheState cache) $ \st ->
+      ( emptyCacheState {csGen = csGen st + 1},
+        ()
+      )
   ExceptT $ tryAs CacheSQL $ withImmediateTransaction c $ do
     clearAll c
     forM_ new $ \(i, m) -> insertMemory c i m
@@ -521,29 +733,49 @@ build (ms, es) = do
 -- same way: one 'Akyuu.Graph.singleton' for each @memories@ row, with the
 -- edges of that row, joined with '<>'. An empty cache gives 'mempty'.
 loadGraph :: Cache -> IO (Either CacheError Graph)
-loadGraph (Cache c) = do
-  rows <-
-    tryAs CacheSQL $
-      withTransaction c $
-        (,)
-          <$> query_ c "SELECT id FROM memories"
-          <*> query_ c "SELECT src, kind, dst FROM edges"
-  pure $ rows >>= build
+loadGraph cache = do
+  refreshed <- refreshDataVersion cache
+  case refreshed of
+    Left e -> pure (Left e)
+    Right (_, st) -> case csGraph st of
+      Just (gGen, g) | gGen == csGen st -> pure (Right g)
+      _ -> do
+        let c = cacheConn cache
+        rows <-
+          tryAs CacheSQL $
+            withTransaction c $
+              (,)
+                <$> query_ c "SELECT id FROM memories"
+                <*> query_ c "SELECT src, kind, dst FROM edges"
+        case rows >>= build of
+          Left e -> pure (Left e)
+          Right g -> do
+            writeIORef (cacheState cache) st {csGraph = Just (csGen st, g)}
+            pure (Right g)
 
 -- | The about-ref links of every memory in the cache. A memory with no links
 -- has no entry. A row with a ref name that is not valid is left out: the
 -- store, not the cache, is the truth.
 loadAboutRefs :: Cache -> IO (Either CacheError (Map Id (Set Name)))
-loadAboutRefs (Cache c) = do
-  rows <- tryAs CacheSQL (query_ c "SELECT src, ref FROM about_refs" :: IO [(Text, Text)])
-  pure $
-    fmap
-      ( \rs ->
-          Map.fromListWith
-            (<>)
-            [(i, Set.singleton n) | (s, r) <- rs, Right i <- [parse s], Right n <- [mkName r]]
-      )
-      rows
+loadAboutRefs cache = do
+  refreshed <- refreshDataVersion cache
+  case refreshed of
+    Left e -> pure (Left e)
+    Right (_, st) -> case csAboutRefs st of
+      Just (aGen, m) | aGen == csGen st -> pure (Right m)
+      _ -> do
+        rows <- tryAs CacheSQL (query_ (cacheConn cache) "SELECT src, ref FROM about_refs" :: IO [(Text, Text)])
+        case fmap
+          ( \rs ->
+              Map.fromListWith
+                (<>)
+                [(i, Set.singleton n) | (s, r) <- rs, Right i <- [parse s], Right n <- [mkName r]]
+          )
+          rows of
+          Left e -> pure (Left e)
+          Right m -> do
+            writeIORef (cacheState cache) st {csAboutRefs = Just (csGen st, m)}
+            pure (Right m)
 
 -- | A short view of one memory: the headers without the edges, and the
 -- first line of the body. A list of these is enough to draw a graph of the
@@ -582,7 +814,8 @@ firstLine =
 --
 -- Returns 'CorruptCache' for a row with an @id@ that is not an 'Id'.
 summaries :: Cache -> IO (Either CacheError [Summary])
-summaries (Cache c) = do
+summaries cache = do
+  let c = cacheConn cache
   rows <-
     tryAs CacheSQL $
       withTransaction c $
@@ -597,7 +830,8 @@ summaries (Cache c) = do
 -- | A 'Summary' for each of the given 'Id's that is present in the cache.
 summariesFor :: Cache -> [Id] -> IO (Either CacheError (Map Id Summary))
 summariesFor _ [] = pure (Right Map.empty)
-summariesFor (Cache c) is = do
+summariesFor cache is = do
+  let c = cacheConn cache
   rows <-
     tryAs CacheSQL $
       withTransaction c $
@@ -606,7 +840,7 @@ summariesFor (Cache c) is = do
   where
     queryBatch batch =
       query
-        c
+        (cacheConn cache)
         ( Query
             ( "SELECT memories.id, memories.kind, memories.agent, memories.created, \
               \substr(bodies.body, 1, 400) \
@@ -662,10 +896,10 @@ search c q n = runFts c (ftsQuery q) n
 -- | Run a query of FTS5 and return the hits, best first. The text must be a
 -- valid FTS5 query: 'ftsQuery' or 'searchFuzzy' make it.
 runFts :: Cache -> Text -> Int -> IO (Either CacheError [Hit])
-runFts (Cache c) fq n
+runFts cache fq n
   | n <= 0 || T.null fq = pure (Right [])
   | otherwise = do
-      rows <- tryAs CacheSQL (query c theQuery (fq, n) :: IO [(Text, Text)])
+      rows <- tryAs CacheSQL (query (cacheConn cache) theQuery (fq, n) :: IO [(Text, Text)])
       pure (rows >>= traverse (\(t, s) -> (\i -> Hit i s) <$> parseCached t))
   where
     theQuery =
@@ -679,7 +913,8 @@ runFts (Cache c) fq n
 -- has no entry.
 createdTimes :: Cache -> [Id] -> IO (Either CacheError (Map Id UTCTime))
 createdTimes _ [] = pure (Right Map.empty)
-createdTimes (Cache c) is = do
+createdTimes cache is = do
+  let c = cacheConn cache
   rows <-
     tryAs CacheSQL $
       withTransaction c $
@@ -688,7 +923,7 @@ createdTimes (Cache c) is = do
   where
     queryBatch batch =
       query
-        c
+        (cacheConn cache)
         (Query ("SELECT id, created FROM memories WHERE id IN (" <> T.intercalate "," (map (const "?") batch) <> ")"))
         (map render batch) ::
         IO [(Text, UTCTime)]
@@ -722,7 +957,7 @@ data Correction
 -- The memory must still hold all the words (or the words that stand for
 -- them): the match is not wider than 'search' for words that exist.
 searchFuzzy :: Cache -> Text -> Int -> IO (Either CacheError ([Hit], [Correction]))
-searchFuzzy cache@(Cache c) q n
+searchFuzzy cache q n
   | n <= 0 || null ws = pure (Right ([], []))
   | otherwise = do
       vocabRef <- newIORef Nothing
@@ -733,6 +968,7 @@ searchFuzzy cache@(Cache c) q n
         hits <- ExceptT (runFts cache (T.intercalate " AND " (map fst planned)) n)
         pure (hits, concatMap snd planned)
   where
+    c = cacheConn cache
     ws = T.words (T.map (\ch -> if ch == '\0' then ' ' else ch) q)
     quote w = "\"" <> T.replace "\"" "\"\"" w <> "\""
     has fq = do

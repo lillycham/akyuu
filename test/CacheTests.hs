@@ -2,11 +2,11 @@
 
 module CacheTests (cacheTests) where
 
-import Akyuu.Cache (Cache, CacheError (CacheSQL), Hit (hitId, hitSnippet), Summary (Summary, sumFirstLine, sumId), SyncReport (SyncReport, added, removed), cachePath, cachedIds, closeCache, firstLine, forget, index, indexedBody, loadAboutRefs, loadGraph, openCache, reindex, search, snippetClose, snippetOpen, summaries, sync)
+import Akyuu.Cache (Cache, CacheError (CacheSQL), Hit (hitId, hitSnippet), Summary (Summary, sumFirstLine, sumId), SyncReport (SyncReport, added, removed), cachePath, cachedIds, closeCache, detachCache, firstLine, forget, index, indexedBody, loadAboutRefs, loadGraph, openCache, reindex, search, snippetClose, snippetOpen, summaries, sync)
 import Akyuu.Fts (ftsQuery)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, dangling, nodes)
 import Akyuu.Id (Id)
-import Akyuu.Memory (Memory (memAgent, memBody, memCreated, memKind), memoryGraph, memoryId, withAboutRefs)
+import Akyuu.Memory (Memory (memAgent, memBody, memCreated, memKind), memoryGraph, memoryId, renderMemory, withAboutRefs)
 import Akyuu.Refs (mkName)
 import Akyuu.Store (Store, add, objectPath, openStore, trash)
 import Control.Concurrent (forkIO, threadDelay)
@@ -14,18 +14,20 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (bracket, bracket_)
 import Control.Monad (forM, forM_)
 import Data.ByteString qualified as BS
-import Data.Either (isRight)
+import Data.Either (isLeft, isRight)
 import Data.List (isInfixOf, nub, sort, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (diffUTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Database.SQLite.Simple (Error (ErrorBusy), Only (fromOnly), SQLError (sqlError), execute_, query_, withConnection)
 import MemoryTests (genMemory, shrinkMemory)
 import Support (mem, memWith, nid, right, withTempDir)
-import System.Directory (createDirectoryIfMissing, createFileLink, doesFileExist, removeFile)
+import System.Directory (createDirectoryIfMissing, createFileLink, doesFileExist, removeDirectoryRecursive, removeFile, renameDirectory)
 import System.FilePath (takeDirectory, (</>))
+import System.Posix.Files (setFileTimesHiRes)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import Test.Tasty.QuickCheck (Arbitrary (arbitrary), Gen, conjoin, elements, forAll, forAllShrink, ioProperty, listOf, shrinkList, testProperty, withMaxSuccess, (.&&.), (===))
@@ -453,7 +455,105 @@ syncTests =
               r <- sync c s
               t1 <- getCurrentTime
               r @?= Right (SyncReport [] [])
-              assertBool "no-op sync did not wait on writer lock" (diffUTCTime t1 t0 < 1)
+              assertBool "no-op sync did not wait on writer lock" (diffUTCTime t1 t0 < 1),
+      testCase "retries a BadMemory object after in-place repair" $
+        withEnv $ \s c _ -> do
+          let m = mem "repaired in place"
+              i = memoryId m
+          plant s i "not a valid memory"
+          r1 <- right =<< sync c s
+          added r1 @?= []
+          -- Overwriting an existing file in place does not change the shard
+          -- directory mtime; csRetryShards must still retry it on next sync.
+          BS.writeFile (objectPath s i) (renderMemory m)
+          r2 <- right =<< sync c s
+          added r2 @?= [i]
+          cachedIds c >>= (@?= Right (Set.singleton i)),
+      testCase "invalidates memoised loadGraph and loadAboutRefs on external cache commit" $
+        withEnv $ \_ c dir -> do
+          n <- right (mkName "me/external")
+          let m1 = mem "first"
+              m2 = withAboutRefs (Set.singleton n) (memWith "second" [Edge About (memoryId m1)])
+          right =<< index c (memoryId m1) m1
+          -- Warm memoised views on c
+          loadGraph c >>= (@?= Right (expectedGraph [m1]))
+          loadAboutRefs c >>= (@?= Right Map.empty)
+          -- Commit through a separate Cache connection
+          bracket (right =<< openCache dir) closeCache $ \other ->
+            right =<< index other (memoryId m2) m2
+          -- c must observe the external commit via PRAGMA data_version
+          loadGraph c >>= (@?= Right (expectedGraph [m1, m2]))
+          loadAboutRefs c >>= (@?= Right (Map.singleton (memoryId m2) (Set.singleton n))),
+      testCase "sync still restores rows deleted externally even if loadGraph observed data_version first" $
+        withEnv $ \s c dir -> do
+          [i] <- addAll s [mem "survives external delete"]
+          _ <- right =<< sync c s
+          -- Backdate shard mtime so the fast path is active
+          now <- getPOSIXTime
+          setFileTimesHiRes (takeDirectory (objectPath s i)) (now - 60) (now - 60)
+          _ <- right =<< sync c s
+          -- Another connection deletes the row from SQLite
+          bracket (right =<< openCache dir) closeCache $ \other ->
+            right =<< forget other i
+          -- loadGraph observes the new PRAGMA data_version before sync runs
+          _ <- right =<< loadGraph c
+          -- sync must still diff and re-insert i
+          r <- right =<< sync c s
+          added r @?= [i]
+          cachedIds c >>= (@?= Right (Set.singleton i)),
+      testCase "sync still restores rows deleted externally after an intervening failed sync" $
+        withEnv $ \s c dir -> do
+          [i] <- addAll s [mem "survives failed sync"]
+          _ <- right =<< sync c s
+          now <- getPOSIXTime
+          setFileTimesHiRes (takeDirectory (objectPath s i)) (now - 60) (now - 60)
+          _ <- right =<< sync c s
+          bracket (right =<< openCache dir) closeCache $ \other ->
+            right =<< forget other i
+          -- Force sync to fail after refreshDataVersion by moving store/ away
+          let storeDir = dir </> "store"
+              awayDir = dir </> "store-away"
+          bracket_ (renameDirectory storeDir awayDir) (renameDirectory awayDir storeDir) $ do
+            failed <- sync c s
+            assertBool "sync fails while store/ is missing" (isLeft failed)
+          -- Subsequent sync must still re-insert i
+          r <- right =<< sync c s
+          added r @?= [i]
+          cachedIds c >>= (@?= Right (Set.singleton i)),
+      testCase "mtime fast path handles no-op, add, trash, and vanished shard" $
+        withEnv $ \s c _ -> do
+          [i1] <- addAll s [mem "first old shard"]
+          _ <- right =<< sync c s
+          let shard1 = takeDirectory (objectPath s i1)
+          now <- getPOSIXTime
+          setFileTimesHiRes shard1 (now - 60) (now - 60)
+          -- Prime fast-path state with aged mtime
+          r0 <- right =<< sync c s
+          r0 @?= SyncReport [] []
+          -- Second no-op hits the mtime fast path (no relist)
+          r1 <- right =<< sync c s
+          r1 @?= SyncReport [] []
+          -- External add in a new or existing shard is seen immediately
+          [i2] <- addAll s [mem "second added later"]
+          r2 <- right =<< sync c s
+          added r2 @?= [i2]
+          -- Trash i1 and remove its shard directory completely
+          right =<< trash s i1
+          whenExists <- doesFileExist (objectPath s i1)
+          assertBool "i1 trashed" (not whenExists)
+          if takeDirectory (objectPath s i2) /= shard1
+            then removeDirectoryRecursive shard1
+            else pure ()
+          r3 <- right =<< sync c s
+          removed r3 @?= [i1]
+          cachedIds c >>= (@?= Right (Set.singleton i2)),
+      testCase "detachCache makes closeCache a no-op" $
+        withTempDir $ \dir -> do
+          c <- right =<< openCache dir
+          detachCache c
+          closeCache c
+          -- Connection is still usable after detached closeCache
+          cachedIds c >>= (@?= Right Set.empty)
     ]
 
 -- reindex --------------------------------------------------------------
