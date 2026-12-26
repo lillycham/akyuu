@@ -1,0 +1,8 @@
+{
+  "name": "akyuu-http",
+  "version": "0.5.1",
+  "description": "Memories from an akyuu store over a shared Streamable HTTP daemon (http://127.0.0.1:7421/mcp), with session-start context, a status line, and /akyuu-note.",
+  "author": { "name": "Lilly Cham" },
+  "license": "MIT",
+  "homepage": "https://github.com/lillycham/akyuu"
+}

@@ -6,7 +6,12 @@
     {
       "name": "akyuu",
       "source": "./contrib/claude-code",
-      "description": "Memories from an akyuu store in every Claude Code session."
+      "description": "Memories from an akyuu store in every Claude Code session (stdio)."
+    },
+    {
+      "name": "akyuu-http",
+      "source": "./contrib/claude-code-http",
+      "description": "Memories from an akyuu store via a shared Streamable HTTP daemon (http://127.0.0.1:7421/mcp)."
     }
   ]
 }

@@ -38,8 +38,9 @@ test('a write through either server counts, a read does not', async ($, on) => {
   await $.tool.call({ tool: 'mcp__other__note', text: 'x' } as any)
   expect(lines.at(-1)).toBe('650 memories, 50 refs')
   await $.tool.call({ tool: 'mcp__plugin_akyuu_akyuu__note', text: 'x' } as any)
+  await $.tool.call({ tool: 'mcp__plugin_akyuu-http_akyuu__add', ref: 'b' } as any)
   await $.tool.call({ tool: 'mcp__akyuu__supersede', ref: 'a' } as any)
-  expect(lines.at(-1)).toBe('650 memories, 50 refs · 2 written here')
+  expect(lines.at(-1)).toBe('650 memories, 50 refs · 3 written here')
 })
 
 test('a store that does not answer says so', async ($, on) => {
