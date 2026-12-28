@@ -189,8 +189,8 @@ data Env = Env
     envEmbedding :: Embedding,
     envShingles :: IORef (Map.Map Id (Set Text)),
     -- | How to run a slow step that does not touch the store, the refs or the
-    -- cache: the embedding command. A server that holds a lock for each call
-    -- lets go of it here ('releasing').
+    -- cache: the embedding command. A server that holds a lock or a connection
+    -- for each call lets go of it here ('releasing', "Akyuu.MCP.Pool").
     envOutside :: forall a. IO a -> IO a
   }
 

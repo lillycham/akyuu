@@ -2,7 +2,7 @@
 --
 -- Runs one long-lived local HTTP server on @127.0.0.1@ so N concurrent agent
 -- threads can share a single @akyuu@ process, SQLite cache, and background
--- embedding worker.
+-- embedding worker. "Akyuu.MCP.Pool" says which calls run at once.
 --
 -- = Threat model
 --
@@ -20,7 +20,6 @@ module Akyuu.MCP.Http
   ( defaultPort,
     defaultHttpEmbedCapacity,
     Runner,
-    serialised,
     Session (..),
     encodeSessionId,
     decodeSessionId,
@@ -34,18 +33,17 @@ module Akyuu.MCP.Http
   )
 where
 
-import Akyuu.Cache (detachCache)
+import Akyuu.Cache (CacheError)
 import Akyuu.MCP.Config (McpConfig (mcpAgent, mcpToolSet, mcpTransport), ToolSet (Maintenance, Ordinary, Replicated, Topic), Transport (Http))
-import Akyuu.MCP.Protocol (McpTool, answerValue, httpSupportedVersions, logLine, maxRequestLine, parseErrorAnswer, sessionConfig)
+import Akyuu.MCP.Pool qualified as Pool
+import Akyuu.MCP.Protocol (McpTool, answerValue, httpSupportedVersions, maxRequestLine, parseErrorAnswer, sessionConfig)
 import Akyuu.MCP.Replica (runReplicaTool)
-import Akyuu.MCP.Run (runTool)
 import Akyuu.MCP.Tool (ToolResult)
 import Akyuu.NewMemory (checkField)
-import Akyuu.Ops (Env (envCache), releasing)
+import Akyuu.Ops (Env)
 import Akyuu.Sync.Topics qualified as Topics
 import Akyuu.Web.Http (WebResponse (WebResponse), errorResponse, hostAllowed, hostRefused, jsonResponse, securityHeaders, toWai, withHeaders, withLoopback)
 import Control.Concurrent (forkIO)
-import Control.Concurrent.MVar (MVar, newMVar, takeMVar, withMVar)
 import Control.Exception (bracket)
 import Control.Monad (void, when)
 import Data.Aeson (Value (Number, Object, String))
@@ -70,7 +68,6 @@ import Network.Wai (Application, Request, RequestBodyLength (KnownLength), Respo
 import Network.Wai.Handler.Warp qualified as Warp
 import System.IO (IOMode (ReadMode), withBinaryFile)
 import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
-import System.Timeout (timeout)
 
 foreign import ccall safe "akyuu_signal_watch_open"
   c_signalWatchOpen :: IO CInt
@@ -89,24 +86,8 @@ defaultPort = 7421
 defaultHttpEmbedCapacity :: Int
 defaultHttpEmbedCapacity = 128
 
--- | Tool execution seam. Standard v1 wraps 'runTool' with 'serialised'; a
--- future SQLite connection pool replaces only this runner.
+-- | How a tool call runs. A standard store uses 'Pool.runPooled'.
 type Runner c = McpConfig -> c -> IO ToolResult
-
--- | Serialise tool calls with a shared lock and log noticeable lock waits so
--- contention can be measured before introducing a connection pool. Logging
--- runs after releasing the lock so lock-wait logging itself cannot wedge the
--- store on a blocked stderr pipe.
-serialised :: MVar () -> Runner c -> Runner c
-serialised lock run cfg call = do
-  t0 <- getMonotonicTimeNSec
-  (waitMs, res) <- withMVar lock $ \_ -> do
-    t1 <- getMonotonicTimeNSec
-    r <- run cfg call
-    pure ((t1 - t0) `div` 1000000, r)
-  when (waitMs >= 100) $
-    logLine ("akyuu mcp: waited " <> T.pack (show waitMs) <> "ms for store lock")
-  pure res
 
 -- | Self-contained session metadata decoded from @Mcp-Session-Id@.
 data Session = Session
@@ -153,7 +134,7 @@ mintSessionId agent ver = do
 --
 -- Standard stores expose the configured tool set at @/mcp@ plus explicit
 -- @/mcp/ordinary@, @/mcp/topic@, and @/mcp/maintenance@ paths sharing one
--- store and lock. Replicated stores expose @/mcp@ and @/mcp/replicated@.
+-- store and pool. Replicated stores expose @/mcp@ and @/mcp/replicated@.
 routesFor :: McpConfig -> Map [Text] McpConfig
 routesFor base =
   let cfg = base {mcpTransport = Http}
@@ -305,25 +286,15 @@ serveHttpWithTimedDrain port cfg run drain ready =
             pure (remNs `div` 1000)
         drain remUs
 
--- | Serve a standard store over Streamable HTTP, serialising tool calls across
--- the shared SQLite cache connection. A call lets go of the lock while it waits
--- for the embedding command.
-serve :: McpConfig -> Env -> Int -> (Int -> IO ()) -> IO ()
-serve cfg env port ready = do
-  lock <- newMVar ()
-  let runner = serialised lock (\now -> runTool now (releasing lock env))
-      drain remUs = do
-        got <-
-          if remUs <= 0
-            then pure Nothing
-            else timeout remUs (takeMVar lock)
-        -- If an in-flight handler (such as a long `check`) outlasted the
-        -- shutdown deadline, skip closing SQLite so we do not pull the
-        -- connection out from under the live thread right before exit.
-        case got of
-          Nothing -> detachCache (envCache env)
-          Just () -> pure ()
-  serveHttpWithTimedDrain port cfg runner drain ready
+-- | Serve a standard store over Streamable HTTP. Reads run at once, writes run
+-- one after the other, and a @check@ holds up neither ("Akyuu.MCP.Pool"). The
+-- error is that the connections could not be opened.
+--
+-- At shutdown, calls that still run get what is left of the shutdown budget.
+serve :: McpConfig -> Env -> Int -> (Int -> IO ()) -> IO (Either CacheError ())
+serve cfg env port ready =
+  Pool.withPool Pool.defaultReaders env $ \pool ->
+    serveHttpWithTimedDrain port cfg (Pool.runPooled pool) (\remUs -> void (Pool.drain remUs pool)) ready
 
 -- | Serve a checkpoint replica over Streamable HTTP.
 serveReplica :: McpConfig -> Topics.LocalReplica -> Int -> (Int -> IO ()) -> IO ()

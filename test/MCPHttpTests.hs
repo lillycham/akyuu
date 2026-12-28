@@ -2,13 +2,17 @@
 
 module MCPHttpTests (mcpHttpTests) where
 
+import Akyuu.Cache (cachedIds)
+import Akyuu.Cache qualified as Cache
 import Akyuu.Config (loadConfigWithEnv)
 import Akyuu.MCP (McpConfig (mcpAgent, mcpHome, mcpToolSet, mcpTransport), ToolCall, ToolResult (ToolResult), ToolSet (Replicated), Transport (Http), defaultMcpConfig, maxRequestLine, runTool)
-import Akyuu.MCP.Http (Session (Session), application, decodeSessionId, encodeSessionId, routesFor, serialised)
-import Akyuu.Ops (Env (envConfig), IdSpec, releasing)
+import Akyuu.MCP.Http (Session (Session), application, decodeSessionId, encodeSessionId, routesFor)
+import Akyuu.MCP.Pool (Lane (Checking, Reading, Writing), Pool, drain, runPooled, withPool, withSlot)
+import Akyuu.Ops (Env (envCache, envConfig, envOutside, envStore), IdSpec)
 import Control.Concurrent (forkIO, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryReadMVar)
-import Control.Monad (forM, forM_)
+import Control.Concurrent.MVar (MVar, isEmptyMVar, modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar)
+import Control.Exception (SomeException, throwIO, try)
+import Control.Monad (forM, when)
 import Data.Aeson (Value (Array, Bool, Number, Object, String), object, (.=))
 import Data.Aeson qualified as A
 import Data.Aeson.KeyMap qualified as KM
@@ -17,6 +21,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Builder (toLazyByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (isPrefixOf)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -27,9 +32,11 @@ import Network.Wai qualified as Wai
 import Network.Wai.Internal (Response (ResponseBuilder), ResponseReceived (ResponseReceived))
 import OpsTests (withOpsEnv)
 import Support (at, right)
-import System.Directory (doesFileExist)
+import System.Directory (listDirectory)
 import System.Environment (getEnv)
 import System.FilePath ((</>))
+import System.IO.Error (ioeGetErrorString)
+import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
@@ -41,7 +48,8 @@ mcpHttpTests =
     [ sessionCases,
       headerCases,
       protocolCases,
-      storeCases
+      storeCases,
+      poolCases
     ]
 
 -- Helpers ---------------------------------------------------------------
@@ -277,8 +285,7 @@ storeCases =
     [ testCase "HOME is preserved for ~ tier rules when default cwd is Nothing, and relative cwd is rejected" $
         withOpsEnv $ \_ env -> do
           let baseCfg = defaultMcpConfig {mcpHome = "/h", mcpTransport = Http, mcpAgent = ""}
-          lock <- newMVar ()
-          let app = application 7421 (routesFor baseCfg) (serialised lock (\now -> runTool now env))
+          let app = application 7421 (routesFor baseCfg) (\now -> runTool now env)
               call name args = do
                 r <- runApp app "POST" ["mcp"] stdHeaders (rpc 1 "tools/call" (object ["name" .= (name :: Text), "arguments" .= args]))
                 rrStatus r @?= 200
@@ -310,47 +317,180 @@ storeCases =
           at ["result", "isError"] v3 @?= Just (Bool True)
           -- Note without cwd fails schema/arg check, with absolute cwd succeeds
           v4 <- call "note" (object ["body" .= ("hello" :: Text), "cwd" .= ("/h/devel/p" :: Text)])
-          at ["result", "isError"] v4 @?= Just (Bool False),
-      testCase "concurrent HTTP tool calls are serialised safely on one Env" $
-        withOpsEnv $ \_ env -> do
-          let baseCfg = defaultMcpConfig {mcpHome = "/h", mcpTransport = Http}
-          lock <- newMVar ()
-          let app = application 7421 (routesFor baseCfg) (serialised lock (\now -> runTool now env))
-          dones <- forM ([1 .. 8] :: [Int]) $ \n -> do
-            mv <- newEmptyMVar
-            _ <- forkIO $ do
-              let refName = "me/item-" <> T.pack (show n)
-                  body = rpc n "tools/call" (object ["name" .= ("add" :: Text), "arguments" .= object ["ref" .= refName, "kind" .= ("fact" :: Text), "body" .= ("body " <> T.pack (show n))]])
-              r <- runApp app "POST" ["mcp"] stdHeaders body
-              v <- decodeBody r
-              putMVar mv (rrStatus r, at ["result", "isError"] v)
-            pure mv
-          results <- mapM takeMVar dones
-          forM_ results $ \res -> res @?= (200, Just (Bool False)),
-      testCase "a search that waits for the embedding command does not hold up other calls" $
-        withOpsEnv $ \dir env -> do
-          let started = dir </> "started"
-              release = dir </> "release"
+          at ["result", "isError"] v4 @?= Just (Bool False)
+    ]
+
+-- Pool tests ------------------------------------------------------------
+
+poolCases :: TestTree
+poolCases =
+  testGroup
+    "connection pool"
+    [ testCase "a held check holds up neither the reads nor the writes" $
+        withPooledApp 4 id $ \pool app -> do
+          callOk app "add" (addArgs "me/one" "alpha")
+          second <- withSlot pool Checking $ \_ -> do
+            rs <- together [if even n then search app "alpha" else refList app | n <- [1 .. 16 :: Int]]
+            rs @?= replicate 16 ok
+            soon (callTool app "add" (addArgs "me/two" "beta")) >>= (@?= ok)
+            -- Another check has to wait.
+            second <- async (callTool app "check" (object []))
+            second <$ stillBusy second
+          result second >>= (@?= ok),
+      testCase "as many reads run at once as there are readers, and no more" $
+        withPooledApp 3 id $ \pool app -> do
+          -- Each one waits inside its slot for the others, so this ends only if
+          -- the three are in at the same time.
+          inside <- newMVar (0 :: Int)
+          full <- newEmptyMVar
+          release <- newEmptyMVar
+          held <- forM [1 .. 3 :: Int] $ \_ -> async . withSlot pool Reading $ \_ -> do
+            n <- modifyMVar inside (\n -> pure (n + 1, n + 1))
+            when (n == 3) (putMVar full ())
+            readMVar release
+          soon (takeMVar full)
+          fourth <- async (refList app)
+          stillBusy fourth
+          -- A write has its own lane.
+          soon (callTool app "add" (addArgs "me/one" "alpha")) >>= (@?= ok)
+          putMVar release ()
+          mapM_ result held
+          result fourth >>= (@?= ok),
+      testCase "many writes at once all succeed, one after the other" $
+        withPooledApp 4 id $ \pool app -> do
+          callOk app "add" (addArgs "me/list" "start")
+          running <- newIORef (0 :: Int)
+          most <- newIORef (0 :: Int)
+          -- The lock of the store gives up after one second. The lane has no limit.
+          rs <- together ([callTool' "topic" app "add_to" (object ["topic" .= ("me/list" :: Text), "text" .= ("line " <> tshow n)]) | n <- [1 .. 40 :: Int]] <> [ok <$ slotted running most pool | _ <- [1 .. 10 :: Int]])
+          rs @?= replicate 50 ok
+          readIORef most >>= (@?= 1)
+          t <- textOf =<< callRaw ["maintenance"] app "get" (object ["ref" .= ("me/list" :: Text)])
+          [n | n <- [1 .. 40 :: Int], ("line " <> tshow n) `notElem` T.lines t] @?= [],
+      testCase "a new memory is in every search that starts after its add" $
+        withPooledApp 4 id $ \_ app -> do
+          -- A sync with an old list of the store must not delete the row that
+          -- another sync just added.
+          rs <- together [mapM (addThenFind app w) [1 .. 12 :: Int] | w <- [1 .. 8 :: Int]]
+          concat rs @?= replicate 96 True,
+      testCase "searches that wait for the embedding command hold no reader" $
+        withSystemTempDirectory "akyuu-embed" $ \marks -> do
+          let release = marks </> "release"
               -- Stores vectors at once, and holds the vector of a query.
-              command = "[ \"$AKYUU_EMBED_ROLE\" = document ] || { touch " <> started <> "; while ! [ -e " <> release <> " ]; do sleep 0.02; done; }; echo '[1,0]'"
-              baseCfg = defaultMcpConfig {mcpHome = "/h", mcpTransport = Http}
+              command = "[ \"$AKYUU_EMBED_ROLE\" = document ] || { mktemp " <> marks <> "/started.XXXXXX >/dev/null; while ! [ -e " <> release <> " ]; do sleep 0.02; done; }; echo '[1,0]'"
+              waitStarted n = do
+                names <- listDirectory marks
+                if length (filter ("started" `isPrefixOf`) names) >= n then pure () else threadDelay 10000 >> waitStarted n
           path <- getEnv "PATH"
           cfg <- right =<< loadConfigWithEnv Nothing [("AKYUU_CONFIG", "/dev/null"), ("PATH", path), ("AKYUU_EMBED_COMMAND", command), ("AKYUU_EMBED_MODEL", "held")]
-          lock <- newMVar ()
-          let app = application 7421 (routesFor baseCfg) (serialised lock (\now -> runTool now (releasing lock env {envConfig = cfg})))
-              call name args = do
-                r <- runApp app "POST" ["mcp"] stdHeaders (rpc 1 "tools/call" (object ["name" .= (name :: Text), "arguments" .= args]))
-                at ["result", "isError"] <$> decodeBody r
-              add n = call "add" (object ["ref" .= ("me/" <> n :: Text), "kind" .= ("fact" :: Text), "body" .= n])
-              waitFor file = doesFileExist file >>= \there -> if there then pure () else threadDelay 10000 >> waitFor file
-          add "one" >>= (@?= Just (Bool False))
-          found <- newEmptyMVar
-          _ <- forkIO (call "search" (object ["query" .= ("one" :: Text)]) >>= putMVar found)
-          timeout 10000000 (waitFor started) >>= (@?= Just ())
-          timeout 10000000 (add "two") >>= (@?= Just (Just (Bool False)))
-          tryReadMVar found >>= (@?= Nothing)
-          writeFile release ""
-          timeout 10000000 (takeMVar found) >>= (@?= Just (Just (Bool False)))
-          -- The search took the lock back and gave it up once.
-          tryReadMVar lock >>= (@?= Just ())
+          withPooledApp 2 (\e -> e {envConfig = cfg}) $ \pool app -> do
+            callOk app "add" (addArgs "me/one" "one")
+            -- More of them than there are readers.
+            found <- forM [1 .. 5 :: Int] $ \_ -> async (search app "one")
+            soon (waitStarted 5)
+            soon (refList app) >>= (@?= ok)
+            soon (callTool app "add" (addArgs "me/two" "two")) >>= (@?= ok)
+            mapM_ stillBusy found
+            writeFile release ""
+            mapM result found >>= (@?= replicate 5 ok)
+            -- Every slot came back, once.
+            soon (drain 5000000 pool) >>= (@?= True),
+      testCase "a call that fails outside its slot does not give the slot back twice" $
+        withPooledApp 1 id $ \pool app -> do
+          r <- try (withSlot pool Reading (\env -> envOutside env (ioError (userError "no model"))))
+          either (\e -> ioeGetErrorString e) (\() -> "no error") r @?= "no model"
+          -- One reader: a lost slot would block this, and a second copy would
+          -- let the next two in together.
+          soon (refList app) >>= (@?= ok)
+          withSlot pool Reading (\_ -> async (refList app) >>= \r2 -> stillBusy r2 >> pure r2) >>= result >>= (@?= ok),
+      testCase "drain waits for the calls of every lane, and closes the connections" $
+        withPooledApp 2 id $ \pool _ -> do
+          release <- newEmptyMVar
+          entered <- forM [minBound .. maxBound] $ \lane -> do
+            here <- newEmptyMVar
+            done <- async . withSlot pool lane $ \env -> do
+              putMVar here ()
+              readMVar release
+              -- The connection must still be open here.
+              either (const False) (const True) <$> cachedIds (envCache env)
+            soon (takeMVar here)
+            pure done
+          drained <- async (drain 10000000 pool)
+          stillBusy drained
+          putMVar release ()
+          mapM result entered >>= (@?= [True, True, True])
+          result drained >>= (@?= True)
+          -- Nobody gets a connection after that.
+          late <- async (withSlot pool Reading (\_ -> pure ()))
+          stillBusy late,
+      testCase "drain leaves the connection of a call that is too slow open" $
+        withPooledApp 2 id $ \pool _ -> do
+          release <- newEmptyMVar
+          here <- newEmptyMVar
+          slow <- async . withSlot pool Checking $ \env -> do
+            putMVar here ()
+            takeMVar release
+            -- Both the connection of the slot and the one of the sync.
+            a <- cachedIds (envCache env)
+            b <- Cache.sync (envCache env) (envStore env)
+            pure (either (const False) (const True) a, either (const False) (const True) b)
+          soon (takeMVar here)
+          soon (drain 100000 pool) >>= (@?= False)
+          putMVar release ()
+          result slow >>= (@?= (True, True))
     ]
+  where
+    ok = Just (Bool False)
+    tshow = T.pack . show
+
+    -- An app on a pool of this many readers, on a new store.
+    withPooledApp :: Int -> (Env -> Env) -> (Pool -> Wai.Application -> IO a) -> IO a
+    withPooledApp n change act = withOpsEnv $ \_ env ->
+      right =<< withPool n (change env) (\pool -> act pool (application 7421 (routesFor defaultMcpConfig {mcpHome = "/h", mcpTransport = Http, mcpAgent = "tester"}) (runPooled pool)))
+
+    callRaw set app name args = do
+      r <- runApp app "POST" ("mcp" : set) stdHeaders (rpc 1 "tools/call" (object ["name" .= (name :: Text), "arguments" .= args]))
+      rrStatus r @?= 200
+      decodeBody r
+    callTool' set app name args = at ["result", "isError"] <$> callRaw [set] app name args
+    callTool = callTool' "maintenance"
+    callOk app name args = callTool app name args >>= (@?= ok)
+    addArgs :: Text -> Text -> Value
+    addArgs ref body = object ["ref" .= ref, "kind" .= ("fact" :: Text), "agent" .= ("tester" :: Text), "body" .= body]
+    search app q = callTool app "search" (object ["query" .= (q :: Text)])
+    refList app = callTool app "ref_list" (object [])
+    textOf v = case at ["result", "content"] v of
+      Just (Array arr) | (Object o : _) <- foldr (:) [] arr, Just (String t) <- KM.lookup "text" o -> pure t
+      other -> assertFailure ("expected text content, got " <> show other)
+
+    addThenFind app w n = do
+      let word = "w" <> tshow w <> "x" <> tshow n
+      callOk app "add" (addArgs ("me/" <> word) ("holds " <> word))
+      t <- textOf =<< callRaw ["maintenance"] app "search" (object ["query" .= word, "mode" .= ("text" :: Text)])
+      pure (("me/" <> word) `T.isInfixOf` t)
+
+    slotted running most pool = withSlot pool Writing $ \_ -> do
+      n <- atomicModifyIORef' running (\x -> (x + 1, x + 1))
+      atomicModifyIORef' most (\m -> (max m n, ()))
+      threadDelay 1000
+      atomicModifyIORef' running (\x -> (x - 1, ()))
+
+-- Run an action in its own thread. 'result' gives what it returned or threw.
+async :: IO a -> IO (MVar (Either SomeException a))
+async act = do
+  mv <- newEmptyMVar
+  mv <$ forkIO (try act >>= putMVar mv)
+
+result :: MVar (Either SomeException a) -> IO a
+result mv = soon (takeMVar mv) >>= either throwIO pure
+
+together :: [IO a] -> IO [a]
+together acts = mapM async acts >>= mapM result
+
+-- An action that must end. The limit is only for a test that hangs.
+soon :: IO a -> IO a
+soon act = maybe (assertFailure "still waiting after 20 seconds") pure =<< timeout 20000000 act
+
+-- The thread has no result yet, also after some time to get one.
+stillBusy :: MVar (Either SomeException a) -> IO ()
+stillBusy mv = threadDelay 100000 >> isEmptyMVar mv >>= assertBool "the call did not wait"

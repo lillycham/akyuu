@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `akyuu mcp --http` answers up to four reads at once, on up to four cores.
+  Writes run one after the other, and they do not wait for reads. A slow `check`
+  holds up only another `check`, and a search that waits for the embedding
+  command holds up nothing. Before, the server answered one call at a time.
+
 ## 0.5.2.0 (2026-12-22)
 
 ### Added
