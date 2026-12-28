@@ -20,6 +20,7 @@ import Akyuu.Query (Match (matchId), Neighbour (Neighbour), RefLink (RefLink), S
 import Akyuu.Query qualified as Query
 import Akyuu.Refs (Expected (MustBeAbsent, Unchecked), Name, Ref (Ref), RefError (Locked, NoSuchRef, Stale), mkName)
 import Akyuu.Refs qualified as Refs
+import Akyuu.Render (tierLinesWithin)
 import Akyuu.Store (StoreError (NotFound), objectPath)
 import Akyuu.Store qualified as Store
 import Akyuu.Supersede (SupersedeError (SupersedeRef, SupersedeStore))
@@ -105,6 +106,21 @@ damageCases =
           Ops.ctxOthers r @?= [name "me/other"]
           damage "me/profile"
           context' >>= assertBool "a wanted ref that is damaged is an error" . isLeft,
+      testCase "context says who asked for a ref that does not exist" $
+        withOpsEnv $ \_ env -> do
+          let missingOf extra = do
+                r <- right =<< Ops.contextFor env (name "policy/tiers") "always" Nothing extra
+                pure ([(from, n) | Ops.Absent from n <- Ops.ctxEntries r], T.unlines (tierLinesWithin Nothing r))
+          -- Without a manifest, only the caller can have asked.
+          (none, noneText) <- missingOf [name "me/typo"]
+          none @?= [(Ops.FromCaller, name "me/typo")]
+          assertBool (T.unpack noneText) ("== me/typo: there is no such ref." `T.isInfixOf` noneText)
+          _ <- right =<< addUnderRef env (name "policy/tiers") (note "always: me/stale" [])
+          -- A ref that both name is a fault of the manifest too.
+          (both, bothText) <- missingOf [name "me/typo", name "me/stale"]
+          both @?= [(Ops.FromManifest, name "me/stale"), (Ops.FromCaller, name "me/typo")]
+          assertBool (T.unpack bothText) ("== me/stale: the manifest names it, and there is no such ref." `T.isInfixOf` bothText)
+          assertBool (T.unpack bothText) ("== me/typo: there is no such ref." `T.isInfixOf` bothText),
       testCase "check and the web graph leave out an object that is not a memory, and gc stops" $
         withOpsEnv $ \_ env -> do
           i <- right =<< addUnderRef env (name "me/good") (note "good" [])

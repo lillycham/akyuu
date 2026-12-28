@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A search with an empty query, or with only white space, finds nothing in
+  every mode. Before, a search by words and meaning, or by meaning only, ran the
+  embedding command and gave an arbitrary list of memories.
+- `akyuu context` says that the manifest names a missing ref only if it does. A
+  missing ref that only the caller asked for (`--ref`, or `refs` over MCP) has
+  its own line.
+
 ## 0.5.2.0 (2026-12-22)
 
 ### Added

@@ -12,10 +12,12 @@ import Akyuu.Query (Match (matchId), SearchResult (corrections, matches), defaul
 import Akyuu.Refs (mkName, nameText)
 import Akyuu.Related (Reason (SimilarText), Related (relName, relReason), defaultConfig)
 import Akyuu.SearchEval (Case (Case, caseCategory, caseExpect, caseGuess, caseQuery), parseCases, passes)
+import Akyuu.Web.Read (readSearch)
 import Control.Concurrent (forkFinally, killThread, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (AsyncException (ThreadKilled), ErrorCall (ErrorCall), bracket, bracket_, finally, fromException, throwIO, try)
-import Control.Monad (unless)
+import Control.Monad (forM_, unless)
+import Data.Aeson (toJSON)
 import Data.ByteString qualified as BS
 import Data.Either (isLeft)
 import Data.IORef (newIORef, readIORef, writeIORef)
@@ -26,7 +28,7 @@ import Data.Time (diffUTCTime, getCurrentTime)
 import Data.Vector.Unboxed qualified as V
 import Database.SQLite.Simple (execute_, withConnection)
 import OpsTests (note, withOpsEnv)
-import Support (nid, right, withTempDir)
+import Support (at, nid, right, withTempDir)
 import System.Directory (doesFileExist)
 import System.Environment (getEnvironment)
 import System.FilePath ((</>))
@@ -499,6 +501,27 @@ searchCases =
           map matchId (matches r) @?= []
           m <- right =<< searchMemoriesMode env MeaningOnly defaultSearchOptions "beverage"
           take 1 (map matchId (matches m)) @?= [a],
+      testCase "a query without words finds nothing in any mode, and does not run the command" $
+        withOpsEnv $ \dir env0 -> do
+          let ran = dir </> "ran"
+          cfg <- configWithEnv [("AKYUU_EMBED_COMMAND", "[ \"$AKYUU_EMBED_ROLE\" = document ] || touch " <> T.unpack (shellQuote ran) <> "; echo '[1,0]'"), ("AKYUU_EMBED_MODEL", "fake-any")]
+          let env = env0 {envConfig = cfg}
+          a <- right =<< addMemory env (note "Lilly drinks tea every morning" [])
+          forM_ ["", "   ", "\t\n ", "\0", "\x3000"] $ \q -> do
+            forM_ [minBound .. maxBound] $ \mode -> do
+              r <- right =<< searchMemoriesMode env mode defaultSearchOptions q
+              (q, mode, matches r, corrections r) @?= (q, mode, [], [])
+            -- The same without a model: there is nothing to say about one.
+            r <- right =<< searchMemoriesMode env0 MeaningOnly defaultSearchOptions q
+            (matches r, corrections r) @?= ([], [])
+            -- The web view searches by its own path.
+            web <- right =<< readSearch env defaultSearchOptions q
+            at ["matches"] web @?= Just (toJSON ([] :: [Text]))
+          doesFileExist ran >>= (@?= False)
+          -- The command does run for a word, so the check above means something.
+          m <- right =<< searchMemoriesMode env MeaningOnly defaultSearchOptions "beverage"
+          map matchId (matches m) @?= [a]
+          doesFileExist ran >>= (@?= True),
       testCase "queued MCP writes return before a slow embedder finishes and settle before semantic search" $
         withOpsEnv $ \dir env -> do
           cfg <- fakeModelConfig

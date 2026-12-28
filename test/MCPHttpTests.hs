@@ -2,12 +2,19 @@
 
 module MCPHttpTests (mcpHttpTests) where
 
+import Akyuu.Cache (forget)
 import Akyuu.Config (loadConfigWithEnv)
+import Akyuu.Id (render)
 import Akyuu.MCP (McpConfig (mcpAgent, mcpHome, mcpToolSet, mcpTransport), ToolCall, ToolResult (ToolResult), ToolSet (Replicated), Transport (Http), defaultMcpConfig, maxRequestLine, runTool)
 import Akyuu.MCP.Http (Session (Session), application, decodeSessionId, encodeSessionId, routesFor, serialised)
-import Akyuu.Ops (Env (envConfig), IdSpec, releasing)
+import Akyuu.Memory (memoryId, renderMemory)
+import Akyuu.Ops (Env (envCache, envConfig, envStore), IdSpec, addUnderRef, releasing, searchMemories, supersedeMemory, withEnv)
+import Akyuu.Query (SearchResult (matches), defaultSearchOptions)
+import Akyuu.Refs (mkName)
+import Akyuu.Store qualified as Store
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryReadMVar)
+import Control.Exception (SomeException, throwIO, try)
 import Control.Monad (forM, forM_)
 import Data.Aeson (Value (Array, Bool, Number, Object, String), object, (.=))
 import Data.Aeson qualified as A
@@ -25,14 +32,16 @@ import Network.HTTP.Types (Header, Method, statusCode)
 import Network.Wai (RequestBodyLength (ChunkedBody, KnownLength), defaultRequest)
 import Network.Wai qualified as Wai
 import Network.Wai.Internal (Response (ResponseBuilder), ResponseReceived (ResponseReceived))
-import OpsTests (withOpsEnv)
-import Support (at, right)
+import OpsTests (note, withOpsEnv)
+import Support (at, mem, must, right)
 import System.Directory (doesFileExist)
 import System.Environment (getEnv)
 import System.FilePath ((</>))
+import System.IO.Error (ioeGetErrorString)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
+import Test.Tasty.QuickCheck (Gen, choose, elements, forAll, frequency, ioProperty, testProperty, (===))
 
 mcpHttpTests :: TestTree
 mcpHttpTests =
@@ -41,7 +50,9 @@ mcpHttpTests =
     [ sessionCases,
       headerCases,
       protocolCases,
-      storeCases
+      bodyCases,
+      storeCases,
+      externalCases
     ]
 
 -- Helpers ---------------------------------------------------------------
@@ -53,31 +64,21 @@ data RawResp = RawResp
   }
 
 runApp :: Wai.Application -> Method -> [Text] -> [Header] -> ByteString -> IO RawResp
-runApp app meth path hdrs body = do
-  chunksRef <- newIORef (if BS.null body then [] else [body])
-  let nextChunk = atomicModifyIORef' chunksRef (\cs -> case cs of [] -> ([], BS.empty); (c : rest) -> (rest, c))
-      req =
-        Wai.setRequestBodyChunks
-          nextChunk
-          defaultRequest
-            { Wai.requestMethod = meth,
-              Wai.pathInfo = path,
-              Wai.requestHeaders = hdrs,
-              Wai.requestHeaderHost = lookup "Host" hdrs,
-              Wai.requestBodyLength = KnownLength (fromIntegral (BS.length body))
-            }
-  out <- newIORef Nothing
-  ResponseReceived <- app req $ \resp -> do
-    r <- readWaiResponse resp
-    writeIORef out (Just r)
-    pure ResponseReceived
-  maybe (assertFailure "application did not respond") pure =<< readIORef out
+runApp app meth path hdrs body =
+  runAppWith app meth path hdrs (KnownLength (fromIntegral (BS.length body))) =<< piecesOf [body | not (BS.null body)]
 
 runAppChunked :: Wai.Application -> Method -> [Text] -> [Header] -> [ByteString] -> IO RawResp
-runAppChunked app meth path hdrs chunks = do
+runAppChunked app meth path hdrs chunks = runAppWith app meth path hdrs ChunkedBody =<< piecesOf chunks
+
+-- | An action that gives the next piece at each call, and then empty ones.
+piecesOf :: [ByteString] -> IO (IO ByteString)
+piecesOf chunks = do
   chunksRef <- newIORef chunks
-  let nextChunk = atomicModifyIORef' chunksRef (\cs -> case cs of [] -> ([], BS.empty); (c : rest) -> (rest, c))
-      req =
+  pure (atomicModifyIORef' chunksRef (\cs -> case cs of [] -> ([], BS.empty); (c : rest) -> (rest, c)))
+
+runAppWith :: Wai.Application -> Method -> [Text] -> [Header] -> RequestBodyLength -> IO ByteString -> IO RawResp
+runAppWith app meth path hdrs len nextChunk = do
+  let req =
         Wai.setRequestBodyChunks
           nextChunk
           defaultRequest
@@ -85,7 +86,7 @@ runAppChunked app meth path hdrs chunks = do
               Wai.pathInfo = path,
               Wai.requestHeaders = hdrs,
               Wai.requestHeaderHost = lookup "Host" hdrs,
-              Wai.requestBodyLength = ChunkedBody
+              Wai.requestBodyLength = len
             }
   out <- newIORef Nothing
   ResponseReceived <- app req $ \resp -> do
@@ -268,6 +269,88 @@ protocolCases =
         assertBool "replicated routes map" (length (routesFor defaultMcpConfig {mcpToolSet = Replicated}) == 2)
     ]
 
+-- Request body tests ----------------------------------------------------
+
+-- | Cut a body in pieces. No piece is empty: an empty one ends the body.
+genPieces :: ByteString -> Gen [ByteString]
+genPieces body
+  | BS.null body = pure []
+  | otherwise = do
+      n <- frequency [(3, choose (1, 4)), (1, choose (1, BS.length body))]
+      let (piece, rest) = BS.splitAt n body
+      (piece :) <$> genPieces rest
+
+bodyCases :: TestTree
+bodyCases =
+  testGroup
+    "request bodies"
+    [ testCase "the answer that the next test compares holds the text of the call" $ do
+        t <- rrBody <$> runApp echoApp "POST" ["mcp"] stdHeaders addCall
+        assertBool (show t) ("\\33590 \\127861 \\233" `T.isInfixOf` T.replace "\\\\" "\\" (decodeUtf8 (BL.toStrict t))),
+      testProperty "a body gives the same answer in any pieces, also cut inside a character" $
+        forAll (elements bodies) $ \body ->
+          forAll (genPieces body) $ \pieces -> ioProperty $ do
+            whole <- runApp echoApp "POST" ["mcp"] stdHeaders body
+            cut <- runAppChunked echoApp "POST" ["mcp"] stdHeaders pieces
+            pure ((rrStatus cut, rrBody cut) === (rrStatus whole, rrBody whole)),
+      testProperty "a body that ends too soon is a parse error, and no tool runs" $
+        forAll (choose (0, BS.length addCall - 1)) $ \n -> ioProperty $ do
+          (calls, app) <- countingApp
+          r <- runAppChunked app "POST" ["mcp"] stdHeaders [BS.take n addCall | n > 0]
+          code <- at ["error", "code"] <$> decodeBody r
+          ran <- readIORef calls
+          pure ((rrStatus r, code, ran) === (400, Just (Number (-32700)), 0)),
+      testCase "a body that is not UTF-8, or that has more after the JSON, is a parse error" $ do
+        (calls, app) <- countingApp
+        forM_ [BS.map (\c -> if c == 0x7e then 0xff else c) addCall, addCall <> addCall, addCall <> "x", "\0", "\xef\xbb\xbf"] $ \body -> do
+          r <- runAppChunked app "POST" ["mcp"] stdHeaders [body]
+          code <- at ["error", "code"] <$> decodeBody r
+          (rrStatus r, code) @?= (400, Just (Number (-32700)))
+        readIORef calls >>= (@?= 0),
+      testCase "a chunked body of exactly the limit runs, and one byte more is a 413" $ do
+        (calls, app) <- countingApp
+        let padded = addCall <> BS.replicate (maxRequestLine - BS.length addCall) 0x20
+        r1 <- runAppChunked app "POST" ["mcp"] stdHeaders (blocks padded)
+        rrStatus r1 @?= 200
+        readIORef calls >>= (@?= 1)
+        r2 <- runAppChunked app "POST" ["mcp"] stdHeaders (blocks padded <> [" "])
+        rrStatus r2 @?= 413
+        readIORef calls >>= (@?= 1),
+      testCase "a chunked body that never ends is refused at the limit" $ do
+        (calls, app) <- countingApp
+        given <- newIORef (0 :: Int)
+        let block = BS.replicate (1024 * 1024) 0x20
+            next = atomicModifyIORef' given (\n -> (n + 1, block))
+        r <- timeout 20000000 (runAppWith app "POST" ["mcp"] stdHeaders ChunkedBody next)
+        fmap rrStatus r @?= Just 413
+        readIORef given >>= (@?= maxRequestLine `div` BS.length block + 1)
+        readIORef calls >>= (@?= 0),
+      testCase "a client that goes away in the middle of a body runs no tool, and the next call works" $ do
+        (calls, app) <- countingApp
+        sent <- newIORef False
+        let next = do
+              before <- atomicModifyIORef' sent (True,)
+              if before then ioError (userError "the client went away") else pure (BS.take 20 addCall)
+        r <- try (runAppWith app "POST" ["mcp"] stdHeaders ChunkedBody next)
+        either (\e -> ioeGetErrorString e @?= "the client went away") (const (assertFailure "expected the error of the connection")) r
+        readIORef calls >>= (@?= 0)
+        after <- runApp app "POST" ["mcp"] stdHeaders addCall
+        rrStatus after @?= 200
+        readIORef calls >>= (@?= 1)
+    ]
+  where
+    addCall = rpc 7 "tools/call" (object ["name" .= ("add" :: Text), "arguments" .= object ["ref" .= ("me/tea" :: Text), "kind" .= ("fact" :: Text), "body" .= ("tea ~ \33590 \127861 \233" :: Text)]])
+    bodies = [addCall, BS.take 60 addCall, rpc 1 "ping" (object []), initReq "2025-11-25" "\33590", "[{}]", "{\"a\": \xe8\x8c}", ""]
+    -- The answer holds the call, so a character that a cut broke would show.
+    -- 'initialize' makes a random session id, but only in a header.
+    echoApp = application 7421 (routesFor defaultMcpConfig) (\_ (c :: ToolCall IdSpec) -> pure (ToolResult (T.pack (show c)) False Nothing))
+    countingApp = do
+      calls <- newIORef (0 :: Int)
+      pure (calls, application 7421 (routesFor defaultMcpConfig) (\_ (_ :: ToolCall IdSpec) -> ToolResult "ok" False Nothing <$ atomicModifyIORef' calls (\n -> (n + 1, ()))))
+    blocks b
+      | BS.null b = []
+      | otherwise = let (x, rest) = BS.splitAt (1024 * 1024) b in x : blocks rest
+
 -- Store and concurrency tests -------------------------------------------
 
 storeCases :: TestTree
@@ -354,3 +437,98 @@ storeCases =
           -- The search took the lock back and gave it up once.
           tryReadMVar lock >>= (@?= Just ())
     ]
+
+-- Writes from outside of the server --------------------------------------
+
+-- | The server shares its store with the CLI and with other servers. These tests
+-- write next to it, and then ask it at once: no write may need a wait.
+externalCases :: TestTree
+externalCases =
+  testGroup
+    "writes from outside of the server"
+    [ testCase "a search sees each outside change to the store at once" $
+        withServer $ \dir call -> withOther dir $ \other -> do
+          let topic = must (mkName "me/topic")
+              finds w = found call w
+          finds "alpha" >>= (@?= False)
+          -- The other process has its own connection to the same cache.
+          v1 <- right =<< addUnderRef other topic (note "alpha words" [])
+          finds "alpha" >>= (@?= True)
+          v2 <- right =<< supersedeMemory other topic Nothing (note "beta words" [])
+          getRef call "me/topic" >>= assertBool "the ref gives the new text" . T.isInfixOf "beta words"
+          old <- searchText call "alpha"
+          assertBool (T.unpack old) (("superseded by " <> T.take 19 (render v2)) `T.isInfixOf` old)
+          -- The rows go through the other cache, and then the object itself.
+          right =<< forget (envCache other) v1
+          finds "alpha" >>= (@?= True)
+          right =<< Store.trash (envStore other) v1
+          finds "alpha" >>= (@?= False)
+          -- A file that is damaged, and then repaired in place.
+          let m = mem "gamma words"
+              path = Store.objectPath (envStore other) (memoryId m)
+          _ <- right =<< Store.add (envStore other) m
+          BS.writeFile path "half a memory"
+          finds "gamma" >>= (@?= False)
+          finds "beta" >>= (@?= True)
+          BS.writeFile path (renderMemory m)
+          finds "gamma" >>= (@?= True),
+      testCase "each write is visible as soon as it returns, with many writers at once" $
+        withServer $ \dir call -> do
+          let rounds = [1 .. 5 :: Int]
+              word who n = who <> T.pack (show n) <> "word"
+              ref who n = "me/" <> word who n
+              seen who n = do
+                there <- found call (word who n)
+                assertBool (T.unpack (word who n) <> " is not visible after its write") there
+              viaOps who = withOther dir $ \other -> forM_ rounds $ \n -> do
+                _ <- right =<< addUnderRef other (must (mkName (ref who n))) (note ("holds " <> word who n) [])
+                seen who n
+                getRef call (ref who n) >>= assertBool "get gives the text" . T.isInfixOf (word who n)
+              viaStore who = do
+                s <- right =<< Store.openStore dir
+                forM_ rounds $ \n -> do
+                  _ <- right =<< Store.add s (mem ("holds " <> word who n))
+                  seen who n
+              viaHttp who = withOther dir $ \other -> forM_ rounds $ \n -> do
+                (failed, t) <- call "add" (object ["ref" .= ref who n, "kind" .= ("fact" :: Text), "agent" .= who, "body" .= ("holds " <> word who n)])
+                assertBool (T.unpack t) (not failed)
+                seen who n
+                -- The other way: the outside sees the write of the server.
+                r <- right =<< searchMemories other defaultSearchOptions (word who n)
+                length (matches r) @?= 1
+              writers = [("opsa", viaOps), ("opsb", viaOps), ("rawa", viaStore), ("rawb", viaStore), ("weba", viaHttp), ("webb", viaHttp)]
+          dones <- forM writers $ \(who, act) -> do
+            done <- newEmptyMVar
+            done <$ forkIO (try (act who) >>= putMVar done)
+          forM_ dones $ \done -> do
+            r <- timeout 60000000 (takeMVar done)
+            maybe (assertFailure "a writer did not end") (either (throwIO :: SomeException -> IO ()) pure) r
+          -- Nothing was lost under the later writes.
+          forM_ writers $ \(who, _) -> mapM_ (seen who) rounds
+    ]
+  where
+    withServer act = withOpsEnv $ \dir env -> do
+      lock <- newMVar ()
+      let app = application 7421 (routesFor defaultMcpConfig {mcpHome = "/h", mcpTransport = Http, mcpAgent = "server"}) (serialised lock (\now -> runTool now (releasing lock env)))
+      act dir $ \name args -> do
+        r <- runApp app "POST" ["mcp", "maintenance"] stdHeaders (rpc 1 "tools/call" (object ["name" .= (name :: Text), "arguments" .= args]))
+        rrStatus r @?= 200
+        v <- decodeBody r
+        case (at ["result", "isError"] v, at ["result", "content"] v) of
+          (Just (Bool failed), Just (Array arr)) | (Object o : _) <- foldr (:) [] arr, Just (String t) <- KM.lookup "text" o -> pure (failed, t)
+          _ -> assertFailure ("unexpected answer: " <> show v)
+    -- Another process: its own environment, with its own connection.
+    withOther :: FilePath -> (Env -> IO a) -> IO a
+    withOther dir act = right =<< withEnv dir (fmap Right . act)
+    searchText call w = do
+      (failed, t) <- call "search" (object ["query" .= (w :: Text), "mode" .= ("text" :: Text), "hops" .= (0 :: Int)])
+      assertBool (T.unpack t) (not failed)
+      pure t
+    -- The words are whole terms of the index, and near ones may match by the
+    -- fuzzy step, so look for the word in the marks of a hit.
+    found call w = T.isInfixOf ("[" <> w <> "]") <$> searchText call w
+    getRef :: (Text -> Value -> IO (Bool, Text)) -> Text -> IO Text
+    getRef call r = do
+      (failed, t) <- call "get" (object ["ref" .= r])
+      assertBool (T.unpack t) (not failed)
+      pure t
