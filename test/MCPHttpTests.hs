@@ -437,7 +437,28 @@ poolCases =
           soon (takeMVar here)
           soon (drain 100000 pool) >>= (@?= False)
           putMVar release ()
-          result slow >>= (@?= (True, True))
+          result slow >>= (@?= (True, True)),
+      testCase "drain waits for a call inside envOutside instead of treating it as idle" $
+        withPooledApp 2 id $ \pool _ -> do
+          here <- newEmptyMVar
+          release <- newEmptyMVar
+          call <- async . withSlot pool Reading $ \env -> do
+            envOutside env $ do
+              putMVar here ()
+              takeMVar release
+            either (const False) (const True) <$> cachedIds (envCache env)
+          soon (takeMVar here)
+          drained <- async (drain 10000000 pool)
+          stillBusy drained
+          putMVar release ()
+          result call >>= (@?= True)
+          result drained >>= (@?= True),
+      testCase "nested envOutside does not duplicate a slot" $
+        withPooledApp 1 id $ \pool app -> do
+          withSlot pool Reading $ \env ->
+            envOutside env (envOutside env (pure ()))
+          soon (refList app) >>= (@?= ok)
+          withSlot pool Reading (\_ -> async (refList app) >>= \r2 -> stillBusy r2 >> pure r2) >>= result >>= (@?= ok)
     ]
   where
     ok = Just (Bool False)

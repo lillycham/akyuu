@@ -91,6 +91,9 @@ data Slots = Slots
     slotsFree :: !(TVar [Cache]),
     -- | How many there are, free or in use. 'drain' takes them away.
     slotsOwned :: !(TVar Int),
+    -- | How many 'withSlot' calls are in flight on this lane, including calls
+    -- currently inside 'envOutside' without a checked-out connection.
+    slotsInFlight :: !(TVar Int),
     -- | The queue of the callers that wait. An 'MVar' is fair, and a retry of
     -- 'STM' is not.
     slotsTurn :: !(MVar ())
@@ -126,7 +129,7 @@ withPool readers env act =
     openSlots n = go n []
       where
         go :: Int -> [Cache] -> IO (Either CacheError Slots)
-        go 0 cs = Right <$> (Slots <$> newTVarIO cs <*> newTVarIO n <*> newMVar ())
+        go 0 cs = Right <$> (Slots <$> newTVarIO cs <*> newTVarIO n <*> newTVarIO 0 <*> newMVar ())
         go k cs = do
           r <- openSibling (storeRoot (envStore env)) (envCache env)
           case r of
@@ -141,11 +144,26 @@ withPool readers env act =
 -- action. If that action throws, the call has no connection any more, and a
 -- query then throws too.
 withSlot :: Pool -> Lane -> (Env -> IO a) -> IO a
-withSlot pool lane act = bracket (newIORef . Just =<< take') giveBack $ \held ->
+withSlot pool lane act = bracket acquire release $ \held ->
   act env {envCache = viaCache (envCache env) (inUse held), envOutside = outside held}
   where
     env = poolEnv pool
     slots = poolSlots pool lane
+
+    acquire = do
+      c <- withMVar (slotsTurn slots) $ \_ -> atomically $ do
+        free <- readTVar (slotsFree slots)
+        case free of
+          [] -> retry
+          x : xs -> do
+            writeTVar (slotsFree slots) xs
+            modifyTVar' (slotsInFlight slots) (+ 1)
+            pure x
+      newIORef (Just c)
+
+    release held = do
+      giveBack held
+      atomically (modifyTVar' (slotsInFlight slots) (subtract 1))
 
     take' = withMVar (slotsTurn slots) $ \_ -> atomically $ do
       free <- readTVar (slotsFree slots)
@@ -161,10 +179,14 @@ withSlot pool lane act = bracket (newIORef . Just =<< take') giveBack $ \held ->
 
     outside :: IORef (Maybe Cache) -> IO b -> IO b
     outside held slow = mask $ \restore -> do
-      giveBack held
-      r <- restore slow
-      writeIORef held . Just =<< take'
-      pure r
+      had <- readIORef held
+      case had of
+        Nothing -> restore slow
+        Just _ -> do
+          giveBack held
+          r <- restore slow
+          writeIORef held . Just =<< restore take'
+          pure r
 
     inUse held = maybe (ioError (userError "A call used the cache after it gave its connection back.")) pure =<< readIORef held
 
@@ -218,14 +240,19 @@ drain micros pool = do
   pure quiet
   where
     lanes = map (poolSlots pool) [minBound .. maxBound]
-    allHome s = (==) <$> readTVar (slotsOwned s) <*> (length <$> readTVar (slotsFree s))
+    allHome s = do
+      inFlight <- readTVar (slotsInFlight s)
+      owned <- readTVar (slotsOwned s)
+      free <- length <$> readTVar (slotsFree s)
+      pure (inFlight == 0 && owned == free)
 
 -- | Take the free connections of a lane for good. The result also says whether
--- that was all of them.
+-- that was all of them and no call is still in flight (including in 'envOutside').
 confiscate :: Slots -> STM (Bool, [Cache])
 confiscate s = do
   free <- readTVar (slotsFree s)
   owned <- readTVar (slotsOwned s)
+  inFlight <- readTVar (slotsInFlight s)
   writeTVar (slotsFree s) []
   writeTVar (slotsOwned s) (owned - length free)
-  pure (owned == length free, free)
+  pure (inFlight == 0 && owned == length free, free)
