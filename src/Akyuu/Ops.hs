@@ -70,6 +70,7 @@ module Akyuu.Ops
     unreviewPair,
     listReviewed,
     ContextEntry (..),
+    RefOrigin (..),
     ContextReport (..),
     contextFor,
     noteEpisode,
@@ -1094,10 +1095,19 @@ listReviewed env = runExceptT $ do
 data ContextEntry
   = -- | The ref, the memory that it points at now, and the memory.
     Present Name Id Memory
-  | -- | The manifest names the ref, and the store has no such ref.
-    Absent Name
+  | -- | The store has no such ref. The first part says who asked for it.
+    Absent RefOrigin Name
   | -- | The store has no manifest (the ref of the manifest does not exist).
     NoManifest Name
+  deriving (Eq, Show)
+
+-- | Why a ref is in the context.
+data RefOrigin
+  = -- | The manifest names it, in the tier or in an @at@ line. The caller may
+    -- have asked for it too.
+    FromManifest
+  | -- | Only the caller asked for it.
+    FromCaller
   deriving (Eq, Show)
 
 -- | What a session reads at the start: the memories of a tier and of the
@@ -1125,16 +1135,18 @@ contextFor env manifestRef tier place extra = runExceptT $ do
   mref <- lookupRef env manifestRef
   case mref of
     -- No manifest yet (a new store): the extra refs, and a hint.
-    Nothing -> report [NoManifest manifestRef] (nubOrd extra) []
+    Nothing -> report [NoManifest manifestRef] [] (nubOrd extra) []
     Just ref -> do
       m <- ExceptT (getMemory env (current ref))
       manifest <- either (throwE . BadInput . describeTierError) pure (parseManifest (memBody m))
-      wanted <- either (throwE . BadInput . describeExpandError) pure (expand manifest tier place extra)
-      report [] wanted [manifestRef]
+      let expanded = either (throwE . BadInput . describeExpandError) pure . expand manifest tier place
+      named <- expanded []
+      wanted <- expanded extra
+      report [] named wanted [manifestRef]
   where
-    report hints wanted hidden = do
+    report hints named wanted hidden = do
       entries <- forM wanted $ \n ->
-        lookupRef env n >>= maybe (pure (Absent n)) (\r -> Present n (current r) <$> ExceptT (getMemory env (current r)))
+        lookupRef env n >>= maybe (pure (Absent (if n `elem` named then FromManifest else FromCaller) n)) (\r -> Present n (current r) <$> ExceptT (getMemory env (current r)))
       names <- ExceptT (listRefNames env)
       pure ContextReport {ctxTier = tier, ctxEntries = hints <> entries, ctxOthers = filter (`notElem` (wanted <> hidden)) names}
 

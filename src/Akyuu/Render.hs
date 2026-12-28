@@ -63,7 +63,7 @@ import Akyuu.Id (Id, render)
 import Akyuu.Levels (Item (Brief, Summary), LogView (Plain, Resolution, Todo), Run (runFrom, runLevel, runMemories, runTo))
 import Akyuu.Levels qualified as Levels
 import Akyuu.Memory (Memory (memAgent, memBody, memCreated, memKind), edgeToHeader, headline, renderMemory)
-import Akyuu.Ops (CompareReport (CompareReport), CompareSide (CompareSide), ContextEntry (Absent, NoManifest, Present), ContextReport (ContextReport), EmbedReport (already, embedChanged, embedFailed, embedded), EmbedStatus (ebChanged, ebKey, ebProfile, ebVectors), EvalRow (evalCase, evalFound), SearchMode (Fused, MeaningOnly, TextOnly), StatusReport (stConfig, stEmbed, stGit, stManifest, stMemories, stPins, stPolicy, stRefs, stRoot), VerifyReport (badRefs, checkedObjects, corruptObjects, missingTargets, prunedTargets, refsToMissing, trashedTargets, unreadableObjects), verifyOk)
+import Akyuu.Ops (CompareReport (CompareReport), CompareSide (CompareSide), ContextEntry (Absent, NoManifest, Present), ContextReport (ContextReport), EmbedReport (already, embedChanged, embedFailed, embedded), EmbedStatus (ebChanged, ebKey, ebProfile, ebVectors), EvalRow (evalCase, evalFound), RefOrigin (FromCaller, FromManifest), SearchMode (Fused, MeaningOnly, TextOnly), StatusReport (stConfig, stEmbed, stGit, stManifest, stMemories, stPins, stPolicy, stRefs, stRoot), VerifyReport (badRefs, checkedObjects, corruptObjects, missingTargets, prunedTargets, refsToMissing, trashedTargets, unreadableObjects), verifyOk)
 import Akyuu.Query (Match (matchId, matchSnippet, matchSupersededBy), Neighbour (neighbourDir, neighbourId, neighbourKind), RefLink (linkDir, linkId, linkRef), SearchResult (context, corrections, matches))
 import Akyuu.Refs (Name, Ref (current, history), nameText)
 import Akyuu.Review (Review (reviewAgent, reviewAt, reviewNote))
@@ -556,7 +556,7 @@ tierPage budget k (ContextReport tier es others)
       | otherwise = let (p, rest) = takePage (used + size (snd x)) xs in (x : p, rest)
     size ls = sum (map ((+ 1) . T.length) ls)
     entryName (Present n _ _) = nameText n
-    entryName (Absent n) = nameText n
+    entryName (Absent _ n) = nameText n
     entryName (NoManifest n) = nameText n
 
 tierLines' :: ContextReport -> [Text]
@@ -565,7 +565,8 @@ tierLines' (ContextReport tier es others) =
 
 contextEntry :: ContextEntry -> [Text]
 contextEntry (Present n i m) = ["== " <> nameText n <> " (" <> render i <> ")"] <> T.lines (memBody m) <> [""]
-contextEntry (Absent n) = ["== " <> nameText n <> ": the manifest names it, and there is no such ref.", ""]
+contextEntry (Absent FromManifest n) = ["== " <> nameText n <> ": the manifest names it, and there is no such ref.", ""]
+contextEntry (Absent FromCaller n) = ["== " <> nameText n <> ": there is no such ref.", ""]
 contextEntry (NoManifest n) = ["== no manifest: the ref " <> nameText n <> " does not exist, so no tier is read. Run akyuu init to make a policy and a manifest, or add a memory with a line such as 'always: me/profile' under that ref.", ""]
 
 contextBrief :: ContextEntry -> [Text]
