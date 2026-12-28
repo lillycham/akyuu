@@ -197,7 +197,21 @@ nearCases =
         let g = build [(a, []), (c, [(Supersedes, a)]), (e, [])]
             long = sentence
          in kinds g [(a, long), (c, long <> " do not commit game data"), (e, long)] [c]
-              @?= [NearDuplicate, Unreferenced]
+              @?= [NearDuplicate, Unreferenced],
+      testCase "shared shingles count once per pair, even when many triples overlap" $ do
+        let g = build [(a, []), (b, [])]
+            left = sentence
+            right = sentence <> " and then it sleeps"
+            fs = check defaultCheckOptions (inputs g (Map.fromList [(a, left), (b, right)]) (held [a, b]) Set.empty)
+        [(findingKind f, findingIds f) | f <- fs, findingKind f == NearDuplicate]
+          @?= [(NearDuplicate, [a, b])],
+      testCase "a boilerplate shingle above the frequency cap does not create candidates" $ do
+        let ids = [nid n | n <- [30 .. 35]]
+            boilerplate = "the same long boilerplate text appears in every stored memory and should not create a candidate"
+            bodies = Map.fromList [(i, boilerplate <> " unique ending number " <> T.pack (show n)) | (i, n) <- zip ids [0 :: Int ..]]
+            g = build [(i, []) | i <- ids]
+        [findingKind f | f <- check defaultCheckOptions (inputs g bodies (held ids) Set.empty), findingKind f == NearDuplicate]
+          @?= []
     ]
 
 unreferencedCases :: TestTree

@@ -41,9 +41,12 @@ import Akyuu.Graph qualified as Graph
 import Akyuu.Id (Id, render)
 import Akyuu.Query (resolve)
 import Akyuu.Refs (Name, nameText)
+import Data.IntMap.Strict qualified as IntMap
+import Data.IntSet qualified as IntSet
 import Data.List (sortOn, tails)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -271,34 +274,49 @@ nearDuplicates o g hs bodies =
         findingWhy =
           T.pack (printf "These memories share %d%% of their text. Is one a copy of the other?" (round (100 * s) :: Int))
       }
-  | (a, b) <- Set.toAscList candidates,
-    Just sa <- [Map.lookup a sets],
+  | a <- Map.keys sets,
+    b <- candidatesFor a,
     Just sb <- [Map.lookup b sets],
-    let s = jaccard sa sb,
+    let sa = sets Map.! a
+        s = jaccard sa sb,
     s >= nearThreshold o,
     Map.lookup a norm /= Map.lookup b norm,
     not (sameLine g (Set.fromList [a, b]))
   ]
   where
-    texts = Map.fromList [(i, b) | i <- Set.toAscList hs, Just b <- [Map.lookup i bodies]]
-    norm = Map.map normalise texts
-    sets = Map.mapMaybe (\t -> if length (T.words t) >= minWords o then Just (shingles t) else Nothing) norm
+    norm = Map.fromList [(i, normalise b) | i <- Set.toAscList hs, Just b <- [Map.lookup i bodies]]
+    sets = Map.mapMaybe toShingles norm
+    toShingles t =
+      let ws = T.words t
+       in if length ws >= minWords o then Just (shinglesWords ws) else Nothing
     -- An inverted index. A triple in more than a tenth of the memories says
-    -- nothing, so it makes no pairs.
-    index = Map.fromListWith (flip (<>)) [(s, [(i, Set.size ss)]) | (i, ss) <- Map.toAscList sets, s <- Set.toList ss]
+    -- nothing, so it makes no pairs. Compact integer postings let each head
+    -- union its candidates once. A global set of pairs repeats the same pair
+    -- once for every shared triple and can grow quadratically before the
+    -- duplicate evidence is removed.
+    ranks = Map.fromAscList (zip (Map.keys sets) [0 ..])
+    idsByRank = IntMap.fromAscList [(rank, i) | (i, rank) <- Map.toAscList ranks]
+    index = Map.map (\posting -> (IntSet.size posting, posting)) postings
+    postings =
+      foldl'
+        (\acc (i, ss) -> foldl' (\m shingle -> Map.alter (Just . IntSet.insert (ranks Map.! i) . fromMaybe IntSet.empty) shingle m) acc (Set.toList ss))
+        Map.empty
+        (Map.toAscList sets)
     cap = max 5 (Map.size sets `div` 10)
-    candidates =
-      Set.fromList
-        [ (a, b)
-        | is <- Map.elems index,
-          length is <= cap,
-          ((a, na) : rest) <- tails is,
-          (b, nb) <- rest,
-          closeSizes na nb
-        ]
-    -- The common part is at most the smaller set, and the union is at least
-    -- the larger one. Sets of very different sizes cannot reach the threshold.
-    closeSizes m n = fromIntegral (min m n) / fromIntegral (max m n) >= nearThreshold o
+    candidatesFor a =
+      [ b
+      | rank <- IntSet.toAscList candidateRanks,
+        rank > ranks Map.! a,
+        Just b <- [IntMap.lookup rank idsByRank]
+      ]
+      where
+        candidateRanks =
+          IntSet.unions
+            [ posting
+            | shingle <- Set.toList (sets Map.! a),
+              Just (frequency, posting) <- [Map.lookup shingle index],
+              frequency <= cap
+            ]
 
 -- | Heads that nothing keeps: no ref, no pin, and no retaining link.
 unreferenced :: Graph -> Set Id -> Roots -> [Finding]
@@ -422,10 +440,12 @@ normalise = T.unwords . T.words . T.toLower
 -- | The sets of three words in a row. A text of fewer than three words gives
 -- one set item: the whole text.
 shingles :: Text -> Set Text
-shingles t = case T.words t of
-  ws
-    | length ws < 3 -> Set.singleton (T.unwords ws)
-    | otherwise -> Set.fromList [T.unwords [a, b, c] | (a : b : c : _) <- tails ws]
+shingles = shinglesWords . T.words
+
+shinglesWords :: [Text] -> Set Text
+shinglesWords ws
+  | length ws < 3 = Set.singleton (T.unwords ws)
+  | otherwise = Set.fromList [T.unwords [a, b, c] | (a : b : c : _) <- tails ws]
 
 -- | The size of the common part divided by the size of the union. Two empty
 -- sets give 0.
