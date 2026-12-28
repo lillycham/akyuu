@@ -119,6 +119,7 @@ import Akyuu.Episode (Walk)
 import Akyuu.Episode qualified as Episode
 import Akyuu.Error (AkyuuError (AmbiguousPrefix, BadConfig, BadIdSpec, BadInput, BadName, CacheFailed, GCFailed, LogInterrupted, NoRoot, NoSuchPrefix, Pruned, RefFailed, RootMissing, StoreFailed), cache, describe, fromBuild, fromSupersede, gc, pins, refs, snap, store, tombstone)
 import Akyuu.Fs (tryAs, tryWith)
+import Akyuu.Fts (ftsQuery)
 import Akyuu.GC (Policy, RunReport)
 import Akyuu.GC qualified as GC
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Follows, Supersedes), Graph)
@@ -620,7 +621,12 @@ withConfiguredVectors env act = case Embed.embedderFromConfig (envConfig env) of
 
 -- | The memories nearest to a query in meaning, if the embedding command is
 -- set and works. The other result is the notes for the person.
+--
+-- A query without words has no meaning to be near to, but a model gives it a
+-- vector all the same, and every memory would be a hit. So it ranks nothing,
+-- and the command does not run: each mode then finds what a text search does.
 meaningFor :: Env -> Bool -> Text -> IO (Maybe Query.Semantic, [Cache.Correction])
+meaningFor _ only q | T.null (ftsQuery q) = pure (Just (Query.Semantic [] only), [])
 meaningFor env only q = do
   loaded <- withConfiguredVectors env (\e vs -> Embed.loadVectors vs (Embed.embModel e))
   case loaded of

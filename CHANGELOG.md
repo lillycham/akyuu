@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A search with an empty query, or with only white space, finds nothing in
+  every mode. Before, a search by words and meaning, or by meaning only, ran the
+  embedding command and gave an arbitrary list of memories.
+
 ## 0.5.2.0 (2026-12-22)
 
 ### Added
