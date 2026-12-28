@@ -156,6 +156,9 @@ data CacheState = CacheState
     csShards :: !(Map FilePath (POSIXTime, Set Id)),
     csRecentShards :: !(Set FilePath),
     csRetryShards :: !(Set FilePath),
+    -- | 'index' added a row since the last 'sync'. The object can be gone
+    -- again, and then its shard lists the same names as at that sync.
+    csIndexed :: !Bool,
     csCachedIds :: !(Maybe (Set Id)),
     csGraph :: !(Maybe (Word64, Graph)),
     csAboutRefs :: !(Maybe (Word64, Map Id (Set Name)))
@@ -170,6 +173,7 @@ emptyCacheState =
       csShards = Map.empty,
       csRecentShards = Set.empty,
       csRetryShards = Set.empty,
+      csIndexed = False,
       csCachedIds = Nothing,
       csGraph = Nothing,
       csAboutRefs = Nothing
@@ -416,7 +420,7 @@ index cache i m = do
     Right () -> do
       let !nextCached = Set.insert i <$> prevCached
       atomicModifyIORef' (cacheState cache) $ \st ->
-        (st {csCachedIds = nextCached}, ())
+        (st {csCachedIds = nextCached, csIndexed = True}, ())
       pure (Right ())
 
 -- | Write the rows of a memory: the @memories@ row, one @edges@ row for each
@@ -541,6 +545,7 @@ sync cache st = runExceptT $ do
           || isNothing (csCachedIds st0)
           || anyIdChanged
           || vanished
+          || csIndexed st0
           || not (Set.null (csRetryShards st0))
   if not needDiff
     then do
@@ -580,6 +585,7 @@ sync cache st = runExceptT $ do
                 csShards = shards1,
                 csRecentShards = recent1,
                 csRetryShards = skippedShards,
+                csIndexed = False,
                 csCachedIds = Just have1,
                 csGraph = if didWrite then Nothing else csGraph st0,
                 csAboutRefs = if didWrite then Nothing else csAboutRefs st0
