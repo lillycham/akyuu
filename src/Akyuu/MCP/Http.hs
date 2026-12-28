@@ -34,15 +34,17 @@ module Akyuu.MCP.Http
   )
 where
 
+import Akyuu.Cache (detachCache)
 import Akyuu.MCP.Config (McpConfig (mcpAgent, mcpToolSet, mcpTransport), ToolSet (Maintenance, Ordinary, Replicated, Topic), Transport (Http))
 import Akyuu.MCP.Protocol (McpTool, answerValue, httpSupportedVersions, logLine, maxRequestLine, parseErrorAnswer, sessionConfig)
 import Akyuu.MCP.Replica (runReplicaTool)
 import Akyuu.MCP.Run (runTool)
 import Akyuu.MCP.Tool (ToolResult)
 import Akyuu.NewMemory (checkField)
-import Akyuu.Ops (Env, releasing)
+import Akyuu.Ops (Env (envCache), releasing)
 import Akyuu.Sync.Topics qualified as Topics
 import Akyuu.Web.Http (WebResponse (WebResponse), errorResponse, hostAllowed, hostRefused, jsonResponse, securityHeaders, toWai, withHeaders, withLoopback)
+import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (MVar, newMVar, takeMVar, withMVar)
 import Control.Exception (bracket)
 import Control.Monad (void, when)
@@ -54,12 +56,14 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Base16 qualified as B16
 import Data.ByteString.Char8 qualified as BC
 import Data.Char (isHexDigit, toLower)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
+import Foreign.C.Types (CInt (CInt))
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.HTTP.Types (Status (statusCode), status200, status202, status204, status400, status403, status404, status405, status406, status413, status415)
 import Network.Wai (Application, Request, RequestBodyLength (KnownLength), Response, getRequestBodyChunk, pathInfo, requestBodyLength, requestHeaderHost, requestHeaders, requestMethod)
@@ -67,6 +71,15 @@ import Network.Wai.Handler.Warp qualified as Warp
 import System.IO (IOMode (ReadMode), withBinaryFile)
 import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
 import System.Timeout (timeout)
+
+foreign import ccall safe "akyuu_signal_watch_open"
+  c_signalWatchOpen :: IO CInt
+
+foreign import ccall safe "akyuu_signal_watch_wait"
+  c_signalWatchWait :: CInt -> IO CInt
+
+foreign import ccall safe "akyuu_signal_watch_close"
+  c_signalWatchClose :: CInt -> IO ()
 
 -- | Default port for @akyuu mcp --http@.
 defaultPort :: Int
@@ -81,16 +94,19 @@ defaultHttpEmbedCapacity = 128
 type Runner c = McpConfig -> c -> IO ToolResult
 
 -- | Serialise tool calls with a shared lock and log noticeable lock waits so
--- contention can be measured before introducing a connection pool.
+-- contention can be measured before introducing a connection pool. Logging
+-- runs after releasing the lock so lock-wait logging itself cannot wedge the
+-- store on a blocked stderr pipe.
 serialised :: MVar () -> Runner c -> Runner c
 serialised lock run cfg call = do
   t0 <- getMonotonicTimeNSec
-  withMVar lock $ \_ -> do
+  (waitMs, res) <- withMVar lock $ \_ -> do
     t1 <- getMonotonicTimeNSec
-    let waitMs = (t1 - t0) `div` 1000000
-    when (waitMs >= 100) $
-      logLine ("akyuu mcp: waited " <> T.pack (show waitMs) <> "ms for store lock")
-    run cfg call
+    r <- run cfg call
+    pure ((t1 - t0) `div` 1000000, r)
+  when (waitMs >= 100) $
+    logLine ("akyuu mcp: waited " <> T.pack (show waitMs) <> "ms for store lock")
+  pure res
 
 -- | Self-contained session metadata decoded from @Mcp-Session-Id@.
 data Session = Session
@@ -228,34 +244,66 @@ application port routes run req respond
 serveHttp :: (McpTool c) => Int -> McpConfig -> Runner c -> (Int -> IO ()) -> IO ()
 serveHttp port cfg run ready = serveHttpWithDrain port cfg run (pure ()) ready
 
+-- | Total wall-clock shutdown budget (in nanoseconds) shared between Warp's
+-- graceful shutdown and the post-Warp drain, leaving room for EmbedQueue
+-- drain under launchd's 20 s SIGKILL limit.
+totalShutdownBudgetNs :: Int
+totalShutdownBudgetNs = 14 * 1000000000
+
 -- | Like 'serveHttp', running a caller-provided drain action (such as taking
 -- the store lock) after Warp stops accepting connections and before returning.
 serveHttpWithDrain :: (McpTool c) => Int -> McpConfig -> Runner c -> IO () -> (Int -> IO ()) -> IO ()
 serveHttpWithDrain port cfg run drain ready =
+  serveHttpWithTimedDrain port cfg run (const drain) ready
+
+-- | Internal variant of 'serveHttpWithDrain' that passes the remaining
+-- shutdown budget (in microseconds) to the drain action.
+serveHttpWithTimedDrain :: (McpTool c) => Int -> McpConfig -> Runner c -> (Int -> IO ()) -> (Int -> IO ()) -> IO ()
+serveHttpWithTimedDrain port cfg run drain ready =
   withLoopback port $ \sock actualPort -> do
     let routes = routesFor cfg
-        installShutdown closeSock = do
-          let onSignal = do
-                void (installHandler sigTERM (Catch (pure ())) Nothing)
-                void (installHandler sigINT (Catch (pure ())) Nothing)
-                closeSock
-          void (installHandler sigTERM (Catch onSignal) Nothing)
-          void (installHandler sigINT (Catch onSignal) Nothing)
-        settings =
-          Warp.setHost "127.0.0.1"
-            . Warp.setPort actualPort
-            . Warp.setServerName ""
-            . Warp.setGracefulShutdownTimeout (Just 10)
-            . Warp.setInstallShutdownHandler installShutdown
-            . Warp.setBeforeMainLoop (ready actualPort)
-            $ Warp.defaultSettings
-        saveSignals = (,) <$> installHandler sigTERM (Catch (pure ())) Nothing <*> installHandler sigINT (Catch (pure ())) Nothing
+    firedRef <- newIORef False
+    shutdownStartRef <- newIORef Nothing
+    let saveSignals = (,) <$> installHandler sigTERM (Catch (pure ())) Nothing <*> installHandler sigINT (Catch (pure ())) Nothing
         restoreSignals (oldTerm, oldInt) = do
           void (installHandler sigTERM oldTerm Nothing)
           void (installHandler sigINT oldInt Nothing)
-    bracket saveSignals restoreSignals $ \_ -> do
-      Warp.runSettingsSocket settings sock (application actualPort routes run)
-      drain
+    bracket saveSignals restoreSignals $ \_ ->
+      bracket c_signalWatchOpen c_signalWatchClose $ \kq -> do
+        let installShutdown closeSock = do
+              let onSignal = do
+                    firstSignal <- atomicModifyIORef' firedRef (\b -> (True, not b))
+                    when firstSignal $ do
+                      now <- getMonotonicTimeNSec
+                      void (atomicModifyIORef' shutdownStartRef (\prev -> (maybe (Just now) Just prev, ())))
+                      void (installHandler sigTERM (Catch (pure ())) Nothing)
+                      void (installHandler sigINT (Catch (pure ())) Nothing)
+                      closeSock
+              void (installHandler sigTERM (Catch onSignal) Nothing)
+              void (installHandler sigINT (Catch onSignal) Nothing)
+              when (kq >= 0) $
+                void $
+                  forkIO $ do
+                    sig <- c_signalWatchWait kq
+                    when (sig > 0) onSignal
+            settings =
+              Warp.setHost "127.0.0.1"
+                . Warp.setPort actualPort
+                . Warp.setServerName ""
+                . Warp.setGracefulShutdownTimeout (Just 8)
+                . Warp.setInstallShutdownHandler installShutdown
+                . Warp.setBeforeMainLoop (ready actualPort)
+                $ Warp.defaultSettings
+        Warp.runSettingsSocket settings sock (application actualPort routes run)
+        started <- readIORef shutdownStartRef
+        remUs <- case started of
+          Nothing -> pure (totalShutdownBudgetNs `div` 1000)
+          Just t0 -> do
+            t1 <- getMonotonicTimeNSec
+            let elapsed = fromIntegral (t1 - t0) :: Int
+                remNs = max 0 (totalShutdownBudgetNs - elapsed)
+            pure (remNs `div` 1000)
+        drain remUs
 
 -- | Serve a standard store over Streamable HTTP, serialising tool calls across
 -- the shared SQLite cache connection. A call lets go of the lock while it waits
@@ -264,8 +312,18 @@ serve :: McpConfig -> Env -> Int -> (Int -> IO ()) -> IO ()
 serve cfg env port ready = do
   lock <- newMVar ()
   let runner = serialised lock (\now -> runTool now (releasing lock env))
-      drain = void (timeout 10000000 (takeMVar lock))
-  serveHttpWithDrain port cfg runner drain ready
+      drain remUs = do
+        got <-
+          if remUs <= 0
+            then pure Nothing
+            else timeout remUs (takeMVar lock)
+        -- If an in-flight handler (such as a long `check`) outlasted the
+        -- shutdown deadline, skip closing SQLite so we do not pull the
+        -- connection out from under the live thread right before exit.
+        case got of
+          Nothing -> detachCache (envCache env)
+          Just () -> pure ()
+  serveHttpWithTimedDrain port cfg runner drain ready
 
 -- | Serve a checkpoint replica over Streamable HTTP.
 serveReplica :: McpConfig -> Topics.LocalReplica -> Int -> (Int -> IO ()) -> IO ()

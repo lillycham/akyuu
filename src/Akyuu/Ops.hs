@@ -43,6 +43,7 @@ module Akyuu.Ops
     searchMemories,
     SearchMode (..),
     searchMemoriesMode,
+    searchMemoriesWithRefs,
     EmbedReport (..),
     embedMissing,
     pruneEmbeddings,
@@ -52,6 +53,7 @@ module Akyuu.Ops
     searchTuning,
     neighboursOf,
     refLinksOf,
+    neighboursAndLinks,
     parseDuration,
     dryRunGC,
     runGC,
@@ -149,7 +151,7 @@ import Akyuu.Topic qualified as Topic
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, putMVar, takeMVar)
 import Control.Exception (bracket, bracket_, finally, uninterruptibleMask_)
-import Control.Monad (filterM, forM, forM_, unless, void, when)
+import Control.Monad (filterM, foldM, forM, forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), except, runExceptT, throwE, withExceptT)
 import Data.Bifunctor (bimap, first)
@@ -562,25 +564,32 @@ data SearchMode = TextOnly | Fused | MeaningOnly
 
 -- | 'searchMemories' with a mode.
 searchMemoriesMode :: Env -> SearchMode -> SearchOptions -> Text -> IO (Either AkyuuError SearchResult)
-searchMemoriesMode env mode o q = runExceptT $ do
-  synced env
-  t <- liftIO (searchTuning env)
+searchMemoriesMode env mode o q = fmap fst <$> searchMemoriesWithRefs env mode o q
+
+-- | 'searchMemoriesMode' returning the ref values read after any embedder
+-- wait, so callers that render ref names only scan @refs/@ once without
+-- observing stale ref values from before 'envOutside' released the lock.
+searchMemoriesWithRefs :: Env -> SearchMode -> SearchOptions -> Text -> IO (Either AkyuuError (SearchResult, Either AkyuuError [(Name, Id)]))
+searchMemoriesWithRefs env mode o q = runExceptT $ do
   (sem, notes) <- liftIO (if mode == TextOnly then pure (Nothing, []) else meaningFor env (mode == MeaningOnly) q)
+  synced env
+  refsRes <- liftIO (listRefValues env)
+  t <- liftIO (searchTuningWith refsRes)
   r <- cache (Query.searchWith (envCache env) t {Query.tuneSemantic = sem} o q)
-  linked <- if Query.searchHops o >= 1 && About `Set.member` Query.searchFollow o then linkedFrom env (map Query.matchId (Query.matches r)) else pure Set.empty
+  linked <- if Query.searchHops o >= 1 && About `Set.member` Query.searchFollow o then linkedFromWith env refsRes (map Query.matchId (Query.matches r)) else pure Set.empty
   let hits = Set.fromList (map Query.matchId (Query.matches r))
-  pure r {Query.corrections = Query.corrections r <> notes, Query.context = Query.context r <> (linked `Set.difference` hits)}
+  pure (r {Query.corrections = Query.corrections r <> notes, Query.context = Query.context r <> (linked `Set.difference` hits)}, refsRes)
 
 -- | The memories that the about-ref links of these memories reach now: the
 -- current value of each ref. A ref that does not exist reaches nothing.
-linkedFrom :: Env -> [Id] -> ExceptT AkyuuError IO (Set Id)
-linkedFrom env is = do
+linkedFromWith :: Env -> Either AkyuuError [(Name, Id)] -> [Id] -> ExceptT AkyuuError IO (Set Id)
+linkedFromWith env refsRes is = do
   ms <- liftIO (traverse (Store.get (envStore env)) is)
   let names = Set.unions [memAboutRefs m | Right m <- ms]
   if Set.null names
     then pure Set.empty
     else do
-      values <- Map.fromList <$> ExceptT (listRefValues env)
+      values <- Map.fromList <$> except refsRes
       pure (Set.fromList (mapMaybe (`Map.lookup` values) (Set.toList names)))
 
 -- | Open the table of vectors of this store for an action. When a background
@@ -711,9 +720,12 @@ evalSearch env setRef k = runExceptT $ do
 -- ref holds ranks higher, and a newer one ranks higher. If the refs cannot be
 -- read, the ranking does not use them: a search must not fail for that.
 searchTuning :: Env -> IO Query.Tuning
-searchTuning env = do
+searchTuning env = listRefValues env >>= searchTuningWith
+
+searchTuningWith :: Either AkyuuError [(Name, Id)] -> IO Query.Tuning
+searchTuningWith refsRes = do
   now <- getCurrentTime
-  held <- either (const Set.empty) (Set.fromList . map snd) <$> listRefValues env
+  let held = either (const Set.empty) (Set.fromList . map snd) refsRes
   pure Query.defaultTuning {Query.tuneBoost = Query.Boost {Query.boostNow = Just now, Query.boostHeld = held}}
 
 -- | The edges of a memory ('Akyuu.Query.neighbourList'), after a sync of
@@ -746,6 +758,17 @@ refLinksOf env i = runExceptT $ do
   links <- ExceptT (aboutRefLinks env)
   values <- ExceptT (listRefValues env)
   pure (Query.refLinkList i links (Map.fromList values))
+
+-- | Both edges and about-ref links of a memory, syncing the cache once.
+neighboursAndLinks :: Env -> Id -> IO (Either AkyuuError ([Neighbour], [RefLink]))
+neighboursAndLinks env i = runExceptT $ do
+  synced env
+  g <- cache (Cache.loadGraph (envCache env))
+  let ns = Query.neighbourList i g
+  when (null ns && not (i `Set.member` Graph.nodes g)) (void (missing env i))
+  links <- cache (Cache.loadAboutRefs (envCache env))
+  values <- ExceptT (listRefValues env)
+  pure (ns, Query.refLinkList i links (Map.fromList values))
 
 -- | The plan of a GC run now, with this policy. This writes nothing.
 dryRunGC :: Env -> Policy -> IO (Either AkyuuError (Set Id))
@@ -985,12 +1008,23 @@ checkStoreWith env generations o = runExceptT $ do
   g <- snap (Snapshot.viewGraph (envCache env) s)
   roots <- gc (GC.readRoots GC.defaultPolicy {GC.keepGenerations = generations} (envRefs env) s)
   judged <- either (const []) (map fst) <$> liftIO (Review.listReviews s)
-  ms <- liftIO (traverse (\i -> fmap ((,) i) . either (const Nothing) Just <$> Store.get s i) (Set.toAscList (Graph.heads g)))
+  (bodies, links) <- liftIO (foldM readHead (Map.empty, Map.empty) (Set.toAscList (Graph.heads g)))
   values <- ExceptT (listRefValues env)
-  let read' = catMaybes ms
-      bodies = Map.fromList [(i, memBody m) | (i, m) <- read']
-      links = Map.fromList [(i, memAboutRefs m) | (i, m) <- read', not (Set.null (memAboutRefs m))]
   pure (Check.check o (Check.Inputs g bodies roots (Set.fromList judged) links (Map.fromList values)))
+  where
+    -- Keep only the fields used by check. A list of full Memory values here
+    -- also retains their decoded edges and headers while the body and link
+    -- maps are built.
+    readHead (!bodies, !links) i = do
+      memory <- either (const Nothing) Just <$> Store.get (envStore env) i
+      case memory of
+        Nothing -> pure (bodies, links)
+        Just m -> do
+          let !body = memBody m
+              !about = memAboutRefs m
+              !bodies' = Map.insert i body bodies
+              !links' = if Set.null about then links else Map.insert i about links
+          pure (bodies', links')
 
 -- Compare --------------------------------------------------------------
 

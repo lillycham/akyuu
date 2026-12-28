@@ -40,6 +40,7 @@ module Akyuu.Store
     getVerified,
     exists,
     list,
+    listShard,
     listPrefix,
 
     -- * Integrity and GC
@@ -48,6 +49,8 @@ module Akyuu.Store
     trashWith,
 
     -- * Layout
+    shardName,
+    isShardName,
     objectPath,
     trashPath,
   )
@@ -112,6 +115,10 @@ storeRoot (Store root) = root
 -- as two lower case hex digits.
 shard :: Id -> FilePath
 shard = T.unpack . TE.decodeUtf8 . B16.encode . BS.take 1 . toBytes
+
+-- | Exported alias for 'shard'.
+shardName :: Id -> FilePath
+shardName = shard
 
 -- | The path of the file for an 'Id'.
 --
@@ -212,6 +219,13 @@ list s = tryIO $ do
   pure $ mapMaybe toId names
   where
     base = storeRoot s </> "store"
+
+-- | All 'Id' values in one shard directory (for example @"9f"@). A shard that
+-- vanishes during the read counts as empty.
+listShard :: Store -> FilePath -> IO (Either StoreError [Id])
+listShard s d = tryIO $ do
+  names <- ifMissing [] (listDirectory (storeRoot s </> "store" </> d))
+  pure (mapMaybe toId names)
 
 -- | All 'Id' values in the store whose text form starts with @prefix@ (for
 -- example @"sha256-9f3a"@). When the prefix fixes the two-digit shard name,

@@ -2,33 +2,35 @@
 
 module CacheTests (cacheTests) where
 
-import Akyuu.Cache (Cache, CacheError (CacheSQL), Hit (hitId, hitSnippet), Summary (Summary, sumFirstLine, sumId), SyncReport (SyncReport, added, removed), cachePath, cachedIds, closeCache, firstLine, forget, index, indexedBody, loadAboutRefs, loadGraph, openCache, reindex, search, snippetClose, snippetOpen, summaries, sync)
+import Akyuu.Cache (Cache, CacheError (CacheSQL), Hit (hitId, hitSnippet), Summary (Summary, sumFirstLine, sumId), SyncReport (SyncReport, added, removed), cachePath, cachedIds, closeCache, detachCache, firstLine, forget, index, indexedBody, loadAboutRefs, loadGraph, openCache, reindex, search, snippetClose, snippetOpen, summaries, sync)
 import Akyuu.Fts (ftsQuery)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, dangling, nodes)
 import Akyuu.Id (Id)
-import Akyuu.Memory (Memory (memAgent, memBody, memCreated, memKind), memoryGraph, memoryId, withAboutRefs)
+import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memKind), memoryGraph, memoryId, renderMemory, withAboutRefs)
 import Akyuu.Refs (mkName)
-import Akyuu.Store (Store, add, objectPath, openStore, trash)
+import Akyuu.Store (Store, add, objectPath, openStore, shardName, trash)
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (bracket, bracket_)
-import Control.Monad (forM, forM_)
+import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.ByteString qualified as BS
-import Data.Either (isRight)
+import Data.Either (isLeft, isRight)
 import Data.List (isInfixOf, nub, sort, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (diffUTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import Database.SQLite.Simple (Error (ErrorBusy), Only (fromOnly), SQLError (sqlError), execute_, query_, withConnection)
 import MemoryTests (genMemory, shrinkMemory)
 import Support (mem, memWith, nid, right, withTempDir)
-import System.Directory (createDirectoryIfMissing, createFileLink, doesFileExist, removeFile)
+import System.Directory (createDirectoryIfMissing, createFileLink, doesDirectoryExist, doesFileExist, removeDirectory, removeDirectoryRecursive, removeFile, renameDirectory)
 import System.FilePath (takeDirectory, (</>))
+import System.Posix.Files (getFileStatus, modificationTimeHiRes, setFileTimesHiRes)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
-import Test.Tasty.QuickCheck (Arbitrary (arbitrary), Gen, conjoin, elements, forAll, forAllShrink, ioProperty, listOf, shrinkList, testProperty, withMaxSuccess, (.&&.), (===))
+import Test.Tasty.QuickCheck (Arbitrary (arbitrary), Gen, Property, classify, conjoin, elements, forAll, forAllShrink, frequency, ioProperty, listOf, shrinkList, testProperty, withMaxSuccess, (.&&.), (===))
 
 cacheTests :: TestTree
 cacheTests =
@@ -44,6 +46,7 @@ cacheTests =
       summaryTests,
       searchTests,
       properties,
+      modelTests,
       sqliteTests,
       aboutRefTests
     ]
@@ -453,7 +456,115 @@ syncTests =
               r <- sync c s
               t1 <- getCurrentTime
               r @?= Right (SyncReport [] [])
-              assertBool "no-op sync did not wait on writer lock" (diffUTCTime t1 t0 < 1)
+              assertBool "no-op sync did not wait on writer lock" (diffUTCTime t1 t0 < 1),
+      testCase "retries a BadMemory object after in-place repair" $
+        withEnv $ \s c _ -> do
+          let m = mem "repaired in place"
+              i = memoryId m
+          plant s i "not a valid memory"
+          r1 <- right =<< sync c s
+          added r1 @?= []
+          -- Overwriting an existing file in place does not change the shard
+          -- directory mtime; csRetryShards must still retry it on next sync.
+          BS.writeFile (objectPath s i) (renderMemory m)
+          r2 <- right =<< sync c s
+          added r2 @?= [i]
+          cachedIds c >>= (@?= Right (Set.singleton i)),
+      testCase "invalidates memoised loadGraph and loadAboutRefs on external cache commit" $
+        withEnv $ \_ c dir -> do
+          n <- right (mkName "me/external")
+          let m1 = mem "first"
+              m2 = withAboutRefs (Set.singleton n) (memWith "second" [Edge About (memoryId m1)])
+          right =<< index c (memoryId m1) m1
+          -- Warm memoised views on c
+          loadGraph c >>= (@?= Right (expectedGraph [m1]))
+          loadAboutRefs c >>= (@?= Right Map.empty)
+          -- Commit through a separate Cache connection
+          bracket (right =<< openCache dir) closeCache $ \other ->
+            right =<< index other (memoryId m2) m2
+          -- c must observe the external commit via PRAGMA data_version
+          loadGraph c >>= (@?= Right (expectedGraph [m1, m2]))
+          loadAboutRefs c >>= (@?= Right (Map.singleton (memoryId m2) (Set.singleton n))),
+      testCase "sync still restores rows deleted externally even if loadGraph observed data_version first" $
+        withEnv $ \s c dir -> do
+          [i] <- addAll s [mem "survives external delete"]
+          _ <- right =<< sync c s
+          -- Backdate shard mtime so the fast path is active
+          now <- getPOSIXTime
+          setFileTimesHiRes (takeDirectory (objectPath s i)) (now - 60) (now - 60)
+          _ <- right =<< sync c s
+          -- Another connection deletes the row from SQLite
+          bracket (right =<< openCache dir) closeCache $ \other ->
+            right =<< forget other i
+          -- loadGraph observes the new PRAGMA data_version before sync runs
+          _ <- right =<< loadGraph c
+          -- sync must still diff and re-insert i
+          r <- right =<< sync c s
+          added r @?= [i]
+          cachedIds c >>= (@?= Right (Set.singleton i)),
+      testCase "sync still restores rows deleted externally after an intervening failed sync" $
+        withEnv $ \s c dir -> do
+          [i] <- addAll s [mem "survives failed sync"]
+          _ <- right =<< sync c s
+          now <- getPOSIXTime
+          setFileTimesHiRes (takeDirectory (objectPath s i)) (now - 60) (now - 60)
+          _ <- right =<< sync c s
+          bracket (right =<< openCache dir) closeCache $ \other ->
+            right =<< forget other i
+          -- Force sync to fail after refreshDataVersion by moving store/ away
+          let storeDir = dir </> "store"
+              awayDir = dir </> "store-away"
+          bracket_ (renameDirectory storeDir awayDir) (renameDirectory awayDir storeDir) $ do
+            failed <- sync c s
+            assertBool "sync fails while store/ is missing" (isLeft failed)
+          -- Subsequent sync must still re-insert i
+          r <- right =<< sync c s
+          added r @?= [i]
+          cachedIds c >>= (@?= Right (Set.singleton i)),
+      testCase "mtime fast path handles no-op, add, trash, and vanished shard" $
+        withEnv $ \s c _ -> do
+          [i1] <- addAll s [mem "first old shard"]
+          _ <- right =<< sync c s
+          let shard1 = takeDirectory (objectPath s i1)
+          now <- getPOSIXTime
+          setFileTimesHiRes shard1 (now - 60) (now - 60)
+          -- Prime fast-path state with aged mtime
+          r0 <- right =<< sync c s
+          r0 @?= SyncReport [] []
+          -- Second no-op hits the mtime fast path (no relist)
+          r1 <- right =<< sync c s
+          r1 @?= SyncReport [] []
+          -- External add in a new or existing shard is seen immediately
+          [i2] <- addAll s [mem "second added later"]
+          r2 <- right =<< sync c s
+          added r2 @?= [i2]
+          -- Trash i1 and remove its shard directory completely
+          right =<< trash s i1
+          whenExists <- doesFileExist (objectPath s i1)
+          assertBool "i1 trashed" (not whenExists)
+          if takeDirectory (objectPath s i2) /= shard1
+            then removeDirectoryRecursive shard1
+            else pure ()
+          r3 <- right =<< sync c s
+          removed r3 @?= [i1]
+          cachedIds c >>= (@?= Right (Set.singleton i2)),
+      testCase "removes a memory that was indexed and then swept between two syncs" $
+        withEnv $ \s c _ -> do
+          _ <- right =<< sync c s
+          i <- addIndexed s c (mem "short lived")
+          -- Another process sweeps it. The shard now lists what it did at the
+          -- last sync, and only the cache differs.
+          right =<< trash s i
+          r <- right =<< sync c s
+          removed r @?= [i]
+          search c "lived" 10 >>= (@?= Right []),
+      testCase "detachCache makes closeCache a no-op" $
+        withTempDir $ \dir -> do
+          c <- right =<< openCache dir
+          detachCache c
+          closeCache c
+          -- Connection is still usable after detached closeCache
+          cachedIds c >>= (@?= Right Set.empty)
     ]
 
 -- reindex --------------------------------------------------------------
@@ -741,3 +852,222 @@ properties =
   where
     -- The first pair for each 'Id': the store holds one object for equal content.
     nubOn' f = foldr (\x acc -> x : filter ((/= f x) . f) acc) []
+
+-- Model ----------------------------------------------------------------
+
+-- What a process, or another one next to it, can do to a store and its cache.
+-- The number names a memory of 'population'. An action that does not apply
+-- (a trash of an object that is not there) does nothing, so that any part of a
+-- failing list is a list too, and QuickCheck can shrink it.
+data Action
+  = -- | 'add' to the store and 'index', as this process does.
+    AddIndexed Int
+  | -- | 'add' to the store only, as another process does.
+    AddStore Int
+  | Trash Int
+  | -- | Put a file that is not a memory at the name of an object.
+    PlantBad Int
+  | -- | Write the right bytes in the file of 'PlantBad', which does not change
+    -- the time of the directory.
+    Repair Int
+  | -- | Change the rows through this connection, or through the other one.
+    Index Side Int
+  | Forget Side Int
+  | LoadGraph Side
+  | LoadAboutRefs Side
+  | Reindex Side
+  | Sync Side
+  | -- | A 'sync' while @store/@ cannot be read.
+    SyncFails Side
+  | -- | Give every shard a time in the past, so that 'sync' trusts the times
+    -- of the shards and does not list them.
+    Age
+  | -- | Remove the directory of a shard, if it is empty.
+    DropShard Int
+  | -- | A change of a shard that does not change its time: the write is in the
+    -- same tick of the clock of the file system as the one before it. It adds
+    -- the object, or sweeps it if it is there.
+    SameTick Int
+  deriving (Eq, Show)
+
+-- | Two connections to one cache file: each has its own memory of the state.
+data Side = Mine | Other
+  deriving (Eq, Show)
+
+-- | What the store and the cache must hold. The cache has one set of rows for
+-- both connections.
+data Model = Model
+  { -- | The objects of the store, and whether the file is a memory.
+    inStore :: Map.Map Int Bool,
+    inCache :: Set.Set Int
+  }
+
+-- | The memories of the model: 4 shards with 2 memories each, so that a shard
+-- can change and keep a part, and can empty. Some have edges, inside and
+-- outside of the population, and some have links to refs.
+population :: Map.Map Int Memory
+population = Map.fromList (zip [0 ..] (concat (take 4 (filter ((== 2) . length) (map (take 2) (Map.elems shards))))))
+  where
+    shards = Map.fromListWith (flip (<>)) [(shardName (memoryId m), [m]) | m <- map candidate [0 .. 199 :: Int]]
+    candidate n = withAboutRefs (links n) (memWith ("memory " <> T.pack (show n)) (edges n))
+    edges n = [Edge Supersedes (memoryId (mem "base")) | even n] <> [Edge About (nid (n `mod` 7)) | n `mod` 3 == 0]
+    links n = Set.fromList [r | n `mod` 4 < 2, Right r <- [mkName "me/shared", mkName ("me/r" <> T.pack (show n))]]
+
+genActions :: Gen [Action]
+genActions =
+  fmap concat . listOf $
+    frequency
+      [ (4, (\x -> [Age, Sync x]) <$> side),
+        (4, one (AddIndexed <$> key)),
+        (4, one (AddStore <$> key)),
+        (5, one (Trash <$> key)),
+        (2, one (PlantBad <$> key)),
+        (2, one (Repair <$> key)),
+        (1, one (Index <$> side <*> key)),
+        (2, one (Forget <$> side <*> key)),
+        (2, one (LoadGraph <$> side)),
+        (2, one (LoadAboutRefs <$> side)),
+        (1, one (Reindex <$> side)),
+        (8, one (Sync <$> side)),
+        (1, one (SyncFails <$> side)),
+        (1, pure [Age]),
+        (2, (\k -> [Trash k, DropShard k]) <$> key),
+        (2, (\k x -> [PlantBad k, Sync x, Repair k]) <$> key <*> side),
+        (3, one (SameTick <$> key))
+      ]
+  where
+    one = fmap pure
+    key = elements (Map.keys population)
+    side = frequency [(3, pure Mine), (1, pure Other)]
+
+-- | Some 'sync' finds nothing to do, with only old shards that this connection
+-- has seen: the path that reads no directory.
+reachesFastPath :: [Action] -> Bool
+reachesFastPath (Age : Sync a : Sync b : _) | a == b = True
+reachesFastPath (_ : rest) = reachesFastPath rest
+reachesFastPath [] = False
+
+modelTests :: TestTree
+modelTests =
+  testGroup
+    "model"
+    [ testCase "the population has 4 shards of 2 memories" $ do
+        Map.size population @?= 8
+        Set.size (Set.fromList (map (shardName . memoryId) (Map.elems population))) @?= 4,
+      testProperty "after any actions, sync makes the cache match the store" $
+        withMaxSuccess 200 $
+          forAllShrink genActions (shrinkList (const [])) $ \actions ->
+            classify (reachesFastPath actions) "a sync that lists no shard" (runModel actions)
+    ]
+
+runModel :: [Action] -> Property
+runModel actions = ioProperty $
+  withEnv $ \s mine dir ->
+    bracket (right =<< openCache dir) closeCache $ \other -> do
+      start <- getPOSIXTime
+      -- A last sync of each side, so that no list ends without a check.
+      let steps = zip [1 :: Int ..] (actions <> [Sync Mine, Sync Other])
+      _ <- foldM (step s mine other dir start) (Model Map.empty Set.empty) steps
+      pure True
+
+step :: Store -> Cache -> Cache -> FilePath -> POSIXTime -> Model -> (Int, Action) -> IO Model
+step s mine other dir start model (n, action) = case action of
+  AddIndexed k -> do
+    addTo k
+    right =<< index mine (ident k) (memory k)
+    pure (stored k) {inCache = Set.insert k (inCache model)}
+  AddStore k -> stored k <$ addTo k
+  Trash k
+    | k `Map.member` inStore model -> do
+        right =<< trash s (ident k)
+        pure model {inStore = Map.delete k (inStore model)}
+  PlantBad k
+    | k `Map.notMember` inStore model -> do
+        plant s (ident k) "this is not a memory"
+        pure model {inStore = Map.insert k False (inStore model)}
+  Repair k
+    | Map.lookup k (inStore model) == Just False -> do
+        BS.writeFile (objectPath s (ident k)) (renderMemory (memory k))
+        pure model {inStore = Map.insert k True (inStore model)}
+  Index side k -> do
+    right =<< index (on side) (ident k) (memory k)
+    pure model {inCache = Set.insert k (inCache model)}
+  Forget side k -> do
+    right =<< forget (on side) (ident k)
+    pure model {inCache = Set.delete k (inCache model)}
+  LoadGraph side -> model <$ checkGraph (on side) model
+  LoadAboutRefs side -> model <$ checkLinks (on side) model
+  Reindex side -> do
+    r <- right =<< reindex (on side) s
+    let after = model {inCache = Map.keysSet (Map.filter id (inStore model))}
+    same "the report of reindex" (Set.fromList (added r), removed r) (idents (inCache after), [])
+    checkAll (on side) after
+  Sync side -> do
+    r <- right =<< sync (on side) s
+    -- A row whose object is damaged stays: the row is right, because an
+    -- object never changes.
+    let good = Map.keysSet (Map.filter id (inStore model))
+        kept = inCache model `Set.intersection` Map.keysSet (inStore model)
+        after = model {inCache = good <> kept}
+    same "what sync added" (sort (added r)) (Set.toList (idents (inCache after `Set.difference` inCache model)))
+    same "what sync removed" (sort (removed r)) (Set.toList (idents (inCache model `Set.difference` inCache after)))
+    checkAll (on side) after
+  SyncFails side -> do
+    let away = dir </> "store-away"
+    r <- bracket_ (renameDirectory (dir </> "store") away) (renameDirectory away (dir </> "store")) (sync (on side) s)
+    unless (isLeft r) (assertFailure (at' "sync worked without a store"))
+    pure model
+  Age -> do
+    -- A new time at each step. A write between two of them sets the time to
+    -- now, and no two states of a shard then have the same time.
+    let old = start - 100000 + fromIntegral n
+    forM_ (Set.fromList (map shardOf (Map.keys population))) $ \d -> do
+      there <- doesDirectoryExist d
+      when there (setFileTimesHiRes d old old)
+    pure model
+  DropShard k
+    | not (any ((== shardOf k) . shardOf) (Map.keys (inStore model))) -> do
+        there <- doesDirectoryExist (shardOf k)
+        when there (removeDirectory (shardOf k))
+        pure model
+  SameTick k -> do
+    there <- doesDirectoryExist (shardOf k)
+    if not there
+      then pure model
+      else do
+        before <- modificationTimeHiRes <$> getFileStatus (shardOf k)
+        now <- getPOSIXTime
+        -- Two writes share a tick only if they are near in time.
+        if now - before > 1
+          then pure model
+          else do
+            after <- step s mine other dir start model (n, if k `Map.member` inStore model then Trash k else AddStore k)
+            setFileTimesHiRes (shardOf k) before before
+            pure after
+  _ -> pure model
+  where
+    on Mine = mine
+    on Other = other
+    memory k = population Map.! k
+    ident = memoryId . memory
+    idents = Set.map ident
+    shardOf = takeDirectory . objectPath s . ident
+    addTo k = right =<< (() <$) <$> add s (memory k)
+    -- An 'add' of an object that is there does not write it, so a damaged one
+    -- stays damaged.
+    stored k = model {inStore = Map.insertWith (\_ old -> old) k True (inStore model)}
+    at' what = "step " <> show n <> ", " <> show action <> ": " <> what
+    same :: (Eq a, Show a) => String -> a -> a -> IO ()
+    same what got want = unless (got == want) (assertFailure (at' (what <> "\n  got:  " <> show got <> "\n  want: " <> show want)))
+    checkAll c m = do
+      ids <- right =<< cachedIds c
+      same "cachedIds" ids (idents (inCache m))
+      checkGraph c m
+      checkLinks c m
+      pure m
+    checkGraph c m = do
+      g <- right =<< loadGraph c
+      same "loadGraph" g (expectedGraph (map memory (Set.toList (inCache m))))
+    checkLinks c m = do
+      ls <- right =<< loadAboutRefs c
+      same "loadAboutRefs" ls (Map.fromList [(ident k, rs) | k <- Set.toList (inCache m), let rs = memAboutRefs (memory k), not (Set.null rs)])

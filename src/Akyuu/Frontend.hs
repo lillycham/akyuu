@@ -34,7 +34,7 @@ import Akyuu.Check (CheckOptions, Finding, FindingKind, Severity, filterFindings
 import Akyuu.Episode (Walk (walkEnd), WalkEnd (Interrupted))
 import Akyuu.Error (AkyuuError)
 import Akyuu.Id (Id)
-import Akyuu.Ops (ContextReport, Env, SearchMode, checkStoreWith, contextFor, listRefValues, neighboursOf, readLog, readLogSince, refLinksOf, searchMemoriesMode, sourcePointers)
+import Akyuu.Ops (ContextReport, Env, SearchMode, checkStoreWith, contextFor, listRefValues, neighboursAndLinks, readLog, readLogSince, searchMemoriesWithRefs, sourcePointers)
 import Akyuu.Query (SearchOptions)
 import Akyuu.Refs (Name)
 import Akyuu.Render (heldBy, neighbourLines, refLinkLines, searchLinesWith, sourceShowLines, tierLinesWithin, tierPage)
@@ -110,15 +110,14 @@ sourceShow env roots i before after = runExceptT $ do
 -- be read, the hits show no refs: a search must not fail for that.
 searchLines :: (Id -> Text) -> Env -> SearchMode -> SearchOptions -> Text -> IO (Either AkyuuError [Text])
 searchLines fmt env mode o q = runExceptT $ do
-  r <- ExceptT (searchMemoriesMode env mode o q)
-  held <- liftIO (either (const Map.empty) heldBy <$> listRefValues env)
+  (r, refsRes) <- ExceptT (searchMemoriesWithRefs env mode o q)
+  let held = either (const Map.empty) heldBy refsRes
   pure (searchLinesWith fmt held r)
 
 -- | The edges of a memory and its about-ref links, in both directions.
 neighbourText :: (Id -> Text) -> Env -> Id -> IO (Either AkyuuError [Text])
 neighbourText fmt env i = runExceptT $ do
-  ns <- ExceptT (neighboursOf env i)
-  ls <- ExceptT (refLinksOf env i)
+  (ns, ls) <- ExceptT (neighboursAndLinks env i)
   pure (neighbourLines fmt ns <> refLinkLines fmt ls)
 
 -- | The findings of @check@ with the roots of this many generations, only of
