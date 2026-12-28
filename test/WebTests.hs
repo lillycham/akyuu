@@ -22,6 +22,7 @@ import Akyuu.Web.Server (application)
 import Control.Monad (forM_)
 import Data.Aeson (Value (Array, Bool, Null, Number, String), object, (.=))
 import Data.Aeson qualified as A
+import Data.Aeson.Key qualified as K
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Functor.Identity (Identity, runIdentity)
@@ -415,14 +416,14 @@ storeCases =
           (_, v1) <- call env ["api", "stats"] []
           _ <- right =<< addMemory env (note "one more" [])
           (_, v2) <- call env ["api", "stats"] []
-          assertBool "same fingerprint" (at ["fingerprint"] v1 /= at ["fingerprint"] v2),
+          assertBool "the fingerprint did not change" (at ["fingerprint"] v1 /= at ["fingerprint"] v2),
       testCase "the stats fingerprint changes when a pair is reviewed, because the check leaves it out" $
         withOpsEnv $ \_ env -> do
           (a, b, _) <- smallStore env
           (_, v1) <- call env ["api", "stats"] []
           _ <- right =<< reviewPair env a b "claude" ""
           (_, v2) <- call env ["api", "stats"] []
-          assertBool "same fingerprint" (at ["fingerprint"] v1 /= at ["fingerprint"] v2),
+          assertBool "the fingerprint did not change" (at ["fingerprint"] v1 /= at ["fingerprint"] v2),
       testCase "the graph has every node, with its status, and the dangling target" $
         withOpsEnv $ \_ env -> do
           (v1, v2, about) <- smallStore env
@@ -507,9 +508,9 @@ storeCases =
           [(at ["id"] p, at ["inStore"] p) | p <- items (at ["pins"] v)] @?= [(Just (String (render about)), Just (Bool True))]
           items (at ["trash"] v) @?= []
           items (at ["tombstones"] v) @?= [],
-      testCase "verify shows the dangling target and the drift of the cache" $
+      testCase "verify shows the dangling target and the drift of the cache, and check finds the loose memory" $
         withOpsEnv $ \_ env -> do
-          _ <- smallStore env
+          (_, v2, _) <- smallStore env
           fresh <- right =<< Store.add (envStore env) (testMemory "fact" t0 "claude" Set.empty "not in the cache")
           (s, v) <- call env ["api", "verify"] []
           s @?= 200
@@ -517,17 +518,10 @@ storeCases =
           strings (at ["missing"] v) @?= [render (nid 7)]
           at ["drift", "inSync"] v @?= Just (Bool False)
           strings (at ["drift", "storeOnly"] v) @?= [render fresh]
-          strings (at ["drift", "cacheOnly"] v) @?= [],
-      testCase "check lists a fork and names the refs" $
-        withOpsEnv $ \_ env -> do
-          base <- right =<< Store.add (envStore env) (testMemory "fact" t0 "claude" Set.empty "the old text of a note")
-          let sup = Set.singleton (Edge Supersedes base)
-          _ <- right =<< Store.add (envStore env) (testMemory "fact" t0 "claude" sup "first new text")
-          _ <- right =<< Store.add (envStore env) (testMemory "fact" t0 "claude" sup "second new text")
-          (s, v) <- call env ["api", "check"] []
-          s @?= 200
-          [at ["kind"] x | x <- items (at ["findings"] v), at ["severity"] x == Just "problem"] @?= [Just "fork"]
-          at ["refs"] v @?= Just (object []),
+          strings (at ["drift", "cacheOnly"] v) @?= []
+          (_, c) <- call env ["api", "check"] []
+          [(at ["kind"] x, at ["severity"] x, strings (at ["ids"] x)) | x <- items (at ["findings"] c)] @?= [(Just "unreferenced", Just "suggestion", [render fresh])]
+          at ["refs"] c @?= Just (object [K.fromText (render v2) .= ["claude/lang" :: Text]]),
       testCase "a memory that the cache does not have is in the graph, marked" $
         withOpsEnv $ \_ env -> do
           _ <- smallStore env

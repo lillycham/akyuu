@@ -54,6 +54,15 @@ logFixture local = do
       result <- Logs.appendLog local (name "me/log") (viewVersion view) (newTopic body) >>= right
       headMemoryId <$> onlyHead result
 
+-- The one element of a list, or a failed test.
+only :: [a] -> IO a
+only [x] = pure x
+only xs = assertFailure ("Expected one element, got " <> show (length xs) <> ".")
+
+firstOf :: [a] -> IO a
+firstOf (x : _) = pure x
+firstOf [] = assertFailure "Expected an element, got none."
+
 replicaReadTests :: TestTree
 replicaReadTests = testGroup "replica read models" [contextTests, searchTests, webTests]
 
@@ -67,19 +76,19 @@ contextTests =
         snapshot <- Topics.captureSnapshot local >>= right
         report <- Context.configuredAt snapshot config >>= right
         Context.contextReady report @?= True
-        length (Context.contextLogs report) @?= 1
-        let first = head (Context.contextLogs report)
-            CheckpointId checkpoint = snapshotId snapshot
+        first <- only (Context.contextLogs report)
+        let CheckpointId checkpoint = snapshotId snapshot
         map Logs.itemId (Logs.pageItems first) @?= reverse (drop 3 ids)
         second <- Context.configuredAt snapshot config {Context.logOptions = Logs.LogPageOptions 2 2 1 (Just (Context.contextLogVersion report))} >>= right
-        map (memBody . Logs.itemMemory) (Logs.pageItems (head (Context.contextLogs second))) @?= ["abc summary"]
-        assertBool "plain context omits its checkpoint" (Id.render checkpoint `T.isInfixOf` Context.renderReport second)
-        assertBool "plain context omits source evidence" (all (\digest -> Id.render digest `T.isInfixOf` Context.renderReport second) (take 3 ids))
+        summaries <- only (Context.contextLogs second)
+        map (memBody . Logs.itemMemory) (Logs.pageItems summaries) @?= ["abc summary"]
+        assertBool "plain context does not name its checkpoint" (Id.render checkpoint `T.isInfixOf` Context.renderReport second)
+        assertBool "plain context does not name every source" (all (\digest -> Id.render digest `T.isInfixOf` Context.renderReport second) (take 3 ids))
         assertBool "log checkpoint differs" (all ((== Context.contextCheckpoint report) . viewCheckpoint . Logs.pageTopic) (Context.contextLogs report)),
       testCase "damaged log history is a diagnostic, never a chosen partial summary" $ withLocal $ \root local -> do
-        ids <- logFixture local
+        oldest <- logFixture local >>= firstOf
         snapshot <- Topics.captureSnapshot local >>= right
-        BS.writeFile (root </> "objects" </> T.unpack (Id.render (head ids))) "damaged"
+        BS.writeFile (root </> "objects" </> T.unpack (Id.render oldest)) "damaged"
         report <- Context.configuredAt snapshot options >>= right
         Context.contextReady report @?= False
         Context.contextLogs report @?= []
@@ -171,7 +180,7 @@ contextTests =
         policy <- Topics.readTopic local (Context.policyRef options) >>= right
         void (Topics.replaceTopic local (Context.policyRef options) (viewVersion policy) (newTopic "Later policy") >>= right)
         report <- Context.configuredAt snapshot options >>= right
-        entry <- onlyHead (head (Context.contextEntries report))
+        entry <- firstOf (Context.contextEntries report) >>= onlyHead
         memBody (headMemory entry) @?= "Original policy",
       testCase "policy change between validation and commit rejects the resolution" $ withLocal $ \_ local -> do
         controls local "always:"
@@ -203,9 +212,9 @@ searchTests =
       testCase "one matching branch returns every alternative" $ withLocal $ \root local -> do
         void (forkTopic False root local)
         Search.SearchReport _ _ hits _ <- Search.searchTopics local "local" 10 >>= right
-        length hits @?= 1
-        length (viewHeads (Search.hitTopic (head hits))) @?= 2
-        Set.size (Search.matchedHeads (head hits)) @?= 1,
+        hit <- only hits
+        length (viewHeads (Search.hitTopic hit)) @?= 2
+        Set.size (Search.matchedHeads hit) @?= 1,
       testCase "words in different branches do not create a fabricated match" $ withLocal $ \root local -> do
         void (forkTopic False root local)
         Search.SearchReport _ _ hits _ <- Search.searchTopics local "local remote" 10 >>= right
@@ -230,8 +239,8 @@ searchTests =
       testCase "limit applies to topics after branch grouping" $ withLocal $ \root local -> do
         void (forkTopic False root local)
         Search.SearchReport _ _ hits _ <- Search.searchTopics local "branch" 1 >>= right
-        length hits @?= 1
-        Set.size (Search.matchedHeads (head hits)) @?= 2,
+        hit <- only hits
+        Set.size (Search.matchedHeads hit) @?= 2,
       testCase "invalid limits and blank queries fail explicitly" $ withLocal $ \_ local -> do
         Search.searchTopics local "word" 0 >>= assertInvalid
         Search.searchTopics local "word" 101 >>= assertInvalid

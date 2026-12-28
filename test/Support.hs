@@ -4,6 +4,7 @@
 module Support
   ( withTempDir,
     treeOf,
+    assertKilled,
     right,
     must,
     at,
@@ -22,11 +23,14 @@ import Akyuu.Graph (Edge (Edge), EdgeType, Graph, singleton)
 import Akyuu.Id (Id, fromDigest)
 import Akyuu.Memory (Memory, mkMemory)
 import Akyuu.Ops (NewMemory (NewMemory))
-import Control.Monad (forM)
+import Control.Concurrent (threadDelay)
+import Control.Exception (IOException, try)
+import Control.Monad (forM, when)
 import Data.Aeson (Value (Object))
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
 import Data.List (isPrefixOf, sort)
 import Data.Maybe (fromMaybe)
 import Data.Set (Set)
@@ -34,10 +38,13 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
-import System.Directory (doesDirectoryExist, listDirectory)
+import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
 import System.FilePath ((</>))
+import System.IO.Error (isDoesNotExistError)
 import System.IO.Temp (withSystemTempDirectory)
-import Test.Tasty.HUnit (assertFailure)
+import System.Posix.Signals (nullSignal, signalProcess)
+import System.Timeout (timeout)
+import Test.Tasty.HUnit (assertBool, assertFailure)
 import Test.Tasty.QuickCheck (Gen, elements, listOf)
 
 -- A fresh directory for one test. It is removed when the test ends.
@@ -61,6 +68,22 @@ treeOf root = sort <$> go ""
                 then ((r, "<dir>") :) <$> go r
                 else (\bs -> [(r, bs)]) <$> BS.readFile (root </> r)
           )
+
+-- | Check that a process that must be dead never writes its marker file. The
+-- pid file names the process. A process that is gone cannot write, so the wait
+-- ends as soon as it is gone. One that lives, or that did not write its pid,
+-- gets the full time (in microseconds) to show itself.
+assertKilled :: Int -> FilePath -> FilePath -> IO ()
+assertKilled window pidFile marker = do
+  _ <- timeout window gone
+  doesFileExist marker >>= assertBool "the process lived on and wrote its marker" . not
+  where
+    gone = do
+      written <- try (BS.readFile pidFile) :: IO (Either IOException BS.ByteString)
+      alive <- case written of
+        Right bytes | Just (pid, _) <- BC.readInt bytes, pid > 1 -> either (not . isDoesNotExistError) (const True) <$> try (signalProcess nullSignal (fromIntegral pid))
+        _ -> pure True
+      when alive (threadDelay 5000 >> gone)
 
 -- Take the 'Right' of a result, or fail the test with the error.
 right :: (Show e) => Either e a -> IO a

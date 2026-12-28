@@ -271,12 +271,12 @@ stampTests :: TestTree
 stampTests =
   testGroup
     "time stamps"
-    [ testProperty "format matches formatTime" $ forAll genTime $ \time ->
-        formatStamp time === formatTime defaultTimeLocale timeFormat time,
-      testProperty "parse matches parseTimeM on formatted times" $ forAll genTime $ \time ->
-        let text = formatTime defaultTimeLocale timeFormat time
+    [ testProperty "format matches formatTime" $ forAll genTime $ \stamp ->
+        formatStamp stamp === formatTime defaultTimeLocale timeFormat stamp,
+      testProperty "parse matches parseTimeM on formatted times" $ forAll genTime $ \stamp ->
+        let text = formatTime defaultTimeLocale timeFormat stamp
          in parseStamp text === slowParse text,
-      testProperty "parse matches parseTimeM on changed text" $ forAll genTime $ \time -> forAll (genChanged (formatTime defaultTimeLocale timeFormat time)) $ \text ->
+      testProperty "parse matches parseTimeM on changed text" $ forAll genTime $ \stamp -> forAll (genChanged (formatTime defaultTimeLocale timeFormat stamp)) $ \text ->
         parseStamp text === slowParse text
     ]
   where

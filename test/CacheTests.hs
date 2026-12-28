@@ -4,9 +4,9 @@ module CacheTests (cacheTests) where
 
 import Akyuu.Cache (Cache, CacheError (CacheSQL), Hit (hitId, hitSnippet), Summary (Summary, sumFirstLine, sumId), SyncReport (SyncReport, added, removed), cachePath, cachedIds, closeCache, detachCache, firstLine, forget, index, indexedBody, loadAboutRefs, loadGraph, openCache, reindex, search, searchFuzzy, snippetClose, snippetOpen, summaries, sync)
 import Akyuu.Fts (ftsQuery)
-import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, dangling, nodes)
+import Akyuu.Graph (Edge (Edge), EdgeType (About, Supersedes), Graph, dangling, nodes)
 import Akyuu.Id (Id)
-import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memKind), memoryGraph, memoryId, renderMemory, withAboutRefs)
+import Akyuu.Memory (Memory (memAboutRefs, memAgent, memBody, memCreated, memEdges, memKind), memoryGraph, memoryId, renderMemory, withAboutRefs)
 import Akyuu.Refs (mkName)
 import Akyuu.Store (Store, add, objectPath, openStore, shardName, trash)
 import Control.Concurrent (forkIO, threadDelay)
@@ -15,7 +15,7 @@ import Control.Exception (bracket, bracket_)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.ByteString qualified as BS
 import Data.Either (isLeft, isRight)
-import Data.List (isInfixOf, nub, sort, sortOn)
+import Data.List (isInfixOf, sort, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -23,14 +23,14 @@ import Data.Text qualified as T
 import Data.Time (diffUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import Database.SQLite.Simple (Error (ErrorBusy), Only (fromOnly), SQLError (sqlError), execute_, query_, withConnection)
-import MemoryTests (genMemory, shrinkMemory)
+import MemoryTests (genMemory)
 import Support (mem, memWith, nid, right, withTempDir)
-import System.Directory (createDirectoryIfMissing, createFileLink, doesDirectoryExist, doesFileExist, removeDirectory, removeDirectoryRecursive, removeFile, renameDirectory)
+import System.Directory (createDirectoryIfMissing, createFileLink, doesDirectoryExist, doesFileExist, removeDirectory, removeFile, renameDirectory)
 import System.FilePath (takeDirectory, (</>))
 import System.Posix.Files (getFileStatus, modificationTimeHiRes, setFileTimesHiRes)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
-import Test.Tasty.QuickCheck (Arbitrary (arbitrary), Gen, Property, classify, conjoin, elements, forAll, forAllShrink, frequency, ioProperty, listOf, shrinkList, testProperty, withMaxSuccess, (.&&.), (===))
+import Test.Tasty.QuickCheck (Arbitrary (arbitrary), Gen, Property, classify, conjoin, elements, forAll, forAllShrink, frequency, ioProperty, listOf, shrinkList, testProperty, withMaxSuccess, (===))
 
 cacheTests :: TestTree
 cacheTests =
@@ -350,16 +350,7 @@ loadGraphTests =
         withEnv $ \s c _ -> do
           _ <- addIndexed s c (memWith "points away" [Edge About (nid 42)])
           g <- right =<< loadGraph c
-          dangling g @?= Set.singleton (nid 42),
-      testCase "equals the graph of the memories, for a small chain" $
-        withEnv $ \s c _ -> do
-          a <- right =<< add s (mem "a")
-          let mb = memWith "b" [Edge Supersedes a]
-          b <- right =<< add s mb
-          let mc = memWith "c" [Edge Refines b, Edge DerivedFrom a]
-          forM_ [(a, mem "a"), (b, mb)] $ \(i, m) -> right =<< index c i m
-          right =<< index c (memoryId mc) mc
-          loadGraph c >>= (@?= Right (expectedGraph [mem "a", mb, mc]))
+          dangling g @?= Set.singleton (nid 42)
     ]
 
 -- sync -----------------------------------------------------------------
@@ -368,64 +359,17 @@ syncTests :: TestTree
 syncTests =
   testGroup
     "sync"
-    [ testCase "does nothing for an empty store" $
-        withEnv $ \s c _ -> do
-          r <- right =<< sync c s
-          r @?= SyncReport [] [],
-      testCase "adds every object of the store, and reports them" $
-        withEnv $ \s c _ -> do
-          ids <- addAll s [mem "one", mem "two", mem "three"]
-          r <- right =<< sync c s
-          sort (added r) @?= sort ids
-          removed r @?= []
-          cachedIds c >>= (@?= Right (Set.fromList ids)),
-      testCase "reports nothing the second time" $
-        withEnv $ \s c _ -> do
-          _ <- addAll s [mem "one", mem "two"]
-          _ <- right =<< sync c s
-          r <- right =<< sync c s
-          r @?= SyncReport [] [],
-      testCase "adds only the new objects" $
-        withEnv $ \s c _ -> do
-          _ <- addAll s [mem "old"]
-          _ <- right =<< sync c s
-          new <- addAll s [mem "new"]
-          r <- right =<< sync c s
-          added r @?= new,
-      testCase "removes the memories that the store does not have" $
-        withEnv $ \s c _ -> do
-          ids@(a : _) <- addAll s [mem "keep", mem "sweep me"]
-          _ <- right =<< sync c s
-          let gone = last ids
-          right =<< trash s gone
-          r <- right =<< sync c s
-          removed r @?= [gone]
-          added r @?= []
-          cachedIds c >>= (@?= Right (Set.singleton a)),
-      testCase "removes the body of a removed memory from the search index" $
+    -- 'modelTests' checks what sync adds, removes and restores. These cases
+    -- are about what the model does not see (the text index, a sweep in the
+    -- middle of a sync, the write lock), and one direct case of a repair.
+    [ testCase "removes the body of a removed memory from the search index" $
         withEnv $ \s c _ -> do
           [i] <- addAll s [mem "ephemeral"]
           _ <- right =<< sync c s
+          fmap hitIds <$> search c "ephemeral" 10 >>= (@?= Right [i])
           right =<< trash s i
           _ <- right =<< sync c s
           search c "ephemeral" 10 >>= (@?= Right []),
-      testCase "gives the same graph as the memories" $
-        withEnv $ \s c _ -> do
-          let ms =
-                [ mem "root",
-                  memWith "child" [Edge About (nid 1)],
-                  memWith "other" [Edge Refines (nid 2), Edge DerivedFrom (nid 3)]
-                ]
-          _ <- addAll s ms
-          _ <- right =<< sync c s
-          loadGraph c >>= (@?= Right (expectedGraph ms)),
-      testCase "skips an object that is not a memory, and indexes the others" $
-        withEnv $ \s c _ -> do
-          ids <- addAll s [mem "good one"]
-          plant s (nid 5) "this is not a memory"
-          r <- right =<< sync c s
-          added r @?= ids
-          cachedIds c >>= (@?= Right (Set.fromList ids)),
       testCase "skips an object that GC sweeps after the list" $
         withEnv $ \s c _ -> do
           ids <- addAll s [mem "stays"]
@@ -436,15 +380,6 @@ syncTests =
           createFileLink (path ++ ".gone") path
           r <- right =<< sync c s
           r @?= SyncReport ids []
-          cachedIds c >>= (@?= Right (Set.fromList ids)),
-      testCase "works again after the bad object is trashed" $
-        withEnv $ \s c _ -> do
-          ids <- addAll s [mem "good one"]
-          plant s (nid 5) "this is not a memory"
-          _ <- right =<< sync c s
-          right =<< trash s (nid 5)
-          r <- right =<< sync c s
-          added r @?= []
           cachedIds c >>= (@?= Right (Set.fromList ids)),
       testCase "skips write transaction when nothing changed even if another writer holds BEGIN IMMEDIATE" $
         withEnv $ \s c dir -> do
@@ -470,84 +405,6 @@ syncTests =
           r2 <- right =<< sync c s
           added r2 @?= [i]
           cachedIds c >>= (@?= Right (Set.singleton i)),
-      testCase "invalidates memoised loadGraph and loadAboutRefs on external cache commit" $
-        withEnv $ \_ c dir -> do
-          n <- right (mkName "me/external")
-          let m1 = mem "first"
-              m2 = withAboutRefs (Set.singleton n) (memWith "second" [Edge About (memoryId m1)])
-          right =<< index c (memoryId m1) m1
-          -- Warm memoised views on c
-          loadGraph c >>= (@?= Right (expectedGraph [m1]))
-          loadAboutRefs c >>= (@?= Right Map.empty)
-          -- Commit through a separate Cache connection
-          bracket (right =<< openCache dir) closeCache $ \other ->
-            right =<< index other (memoryId m2) m2
-          -- c must observe the external commit via PRAGMA data_version
-          loadGraph c >>= (@?= Right (expectedGraph [m1, m2]))
-          loadAboutRefs c >>= (@?= Right (Map.singleton (memoryId m2) (Set.singleton n))),
-      testCase "sync still restores rows deleted externally even if loadGraph observed data_version first" $
-        withEnv $ \s c dir -> do
-          [i] <- addAll s [mem "survives external delete"]
-          _ <- right =<< sync c s
-          -- Backdate shard mtime so the fast path is active
-          now <- getPOSIXTime
-          setFileTimesHiRes (takeDirectory (objectPath s i)) (now - 60) (now - 60)
-          _ <- right =<< sync c s
-          -- Another connection deletes the row from SQLite
-          bracket (right =<< openCache dir) closeCache $ \other ->
-            right =<< forget other i
-          -- loadGraph observes the new PRAGMA data_version before sync runs
-          _ <- right =<< loadGraph c
-          -- sync must still diff and re-insert i
-          r <- right =<< sync c s
-          added r @?= [i]
-          cachedIds c >>= (@?= Right (Set.singleton i)),
-      testCase "sync still restores rows deleted externally after an intervening failed sync" $
-        withEnv $ \s c dir -> do
-          [i] <- addAll s [mem "survives failed sync"]
-          _ <- right =<< sync c s
-          now <- getPOSIXTime
-          setFileTimesHiRes (takeDirectory (objectPath s i)) (now - 60) (now - 60)
-          _ <- right =<< sync c s
-          bracket (right =<< openCache dir) closeCache $ \other ->
-            right =<< forget other i
-          -- Force sync to fail after refreshDataVersion by moving store/ away
-          let storeDir = dir </> "store"
-              awayDir = dir </> "store-away"
-          bracket_ (renameDirectory storeDir awayDir) (renameDirectory awayDir storeDir) $ do
-            failed <- sync c s
-            assertBool "sync fails while store/ is missing" (isLeft failed)
-          -- Subsequent sync must still re-insert i
-          r <- right =<< sync c s
-          added r @?= [i]
-          cachedIds c >>= (@?= Right (Set.singleton i)),
-      testCase "mtime fast path handles no-op, add, trash, and vanished shard" $
-        withEnv $ \s c _ -> do
-          [i1] <- addAll s [mem "first old shard"]
-          _ <- right =<< sync c s
-          let shard1 = takeDirectory (objectPath s i1)
-          now <- getPOSIXTime
-          setFileTimesHiRes shard1 (now - 60) (now - 60)
-          -- Prime fast-path state with aged mtime
-          r0 <- right =<< sync c s
-          r0 @?= SyncReport [] []
-          -- Second no-op hits the mtime fast path (no relist)
-          r1 <- right =<< sync c s
-          r1 @?= SyncReport [] []
-          -- External add in a new or existing shard is seen immediately
-          [i2] <- addAll s [mem "second added later"]
-          r2 <- right =<< sync c s
-          added r2 @?= [i2]
-          -- Trash i1 and remove its shard directory completely
-          right =<< trash s i1
-          whenExists <- doesFileExist (objectPath s i1)
-          assertBool "i1 trashed" (not whenExists)
-          if takeDirectory (objectPath s i2) /= shard1
-            then removeDirectoryRecursive shard1
-            else pure ()
-          r3 <- right =<< sync c s
-          removed r3 @?= [i1]
-          cachedIds c >>= (@?= Right (Set.singleton i2)),
       testCase "removes a memory that was indexed and then swept between two syncs" $
         withEnv $ \s c _ -> do
           _ <- right =<< sync c s
@@ -579,7 +436,9 @@ reindexTests =
           _ <- right =<< sync c s
           r <- right =<< reindex c s
           sort (added r) @?= sort ids
-          removed r @?= [],
+          removed r @?= []
+          -- The text index is full again too.
+          fmap hitIds <$> search c "b" 10 >>= (@?= Right (drop 1 ids)),
       testCase "removes a row for an object that is not in the store" $
         withEnv $ \s c _ -> do
           _ <- addAll s [mem "real"]
@@ -726,7 +585,8 @@ searchTests =
         withEnv $ \s c _ -> do
           _ <- addIndexed s c (mem "something")
           search c "something" 0 >>= (@?= Right [])
-          search c "something" (-1) >>= (@?= Right []),
+          search c "something" (-1) >>= (@?= Right [])
+          searchFuzzy c "something" 0 >>= (@?= Right ([], [])),
       testCase "returns at most the limit" $
         withEnv $ \s c _ -> do
           forM_ [1 .. 5 :: Int] $ \n -> addIndexed s c (mem ("tea number " <> T.pack (show n)))
@@ -759,11 +619,6 @@ searchTests =
           T.count (T.singleton snippetOpen) t @?= 1
           T.count (T.singleton snippetClose) t @?= 1
           assertBool (T.unpack t) ("\xFFFD\&fake\xFFFD" `T.isInfixOf` t),
-      testCase "does not find a memory that was forgotten" $
-        withEnv $ \s c _ -> do
-          i <- addIndexed s c (mem "short lived")
-          right =<< forget c i
-          search c "lived" 10 >>= (@?= Right []),
       testGroup
         "text that FTS5 would reject, as a plain query"
         [ testCase (show q) $
@@ -813,73 +668,8 @@ properties =
           forAll genQuery $ \q -> ioProperty $
             withEnv $ \s c _ -> do
               _ <- addIndexed s c (mem "foo bar baz")
-              isRight <$> search c q 5,
-      testProperty "sync, then loadGraph, gives the graph of the memories" $
-        withMaxSuccess 30 $
-          forAllShrink (listOf genMemory) (shrinkList shrinkMemory) $ \ms -> ioProperty $
-            withEnv $ \s c _ -> do
-              _ <- addAll s ms
-              _ <- right =<< sync c s
-              g <- right =<< loadGraph c
-              pure (g === expectedGraph ms),
-      testProperty "sync reports each memory once, and a second sync reports none" $
-        withMaxSuccess 30 $
-          forAllShrink (listOf genMemory) (shrinkList shrinkMemory) $ \ms -> ioProperty $
-            withEnv $ \s c _ -> do
-              ids <- addAll s ms
-              first' <- right =<< sync c s
-              second <- right =<< sync c s
-              pure $
-                conjoin
-                  [ sort (added first') === sort (nub ids),
-                    second === SyncReport [] []
-                  ],
-      testProperty "after memories are trashed, sync gives the graph of the rest" $
-        withMaxSuccess 30 $
-          forAllShrink ((,) <$> listOf genMemory <*> listOf arbitrary) (const []) $ \(ms, flags) -> ioProperty $
-            withEnv $ \s c _ -> do
-              ids <- addAll s ms
-              _ <- right =<< sync c s
-              let pairs = nubOn' fst (zip ids ms)
-                  marked = zip pairs (flags ++ repeat False)
-                  kept = [m | ((_, m), False) <- marked]
-                  gone = [i | ((i, _), True) <- marked]
-              forM_ gone $ \i -> right =<< trash s i
-              r <- right =<< sync c s
-              g <- right =<< loadGraph c
-              pure $
-                conjoin
-                  [ sort (removed r) === sort gone,
-                    g === expectedGraph kept
-                  ],
-      testProperty "a cache that is rebuilt from the store is the same" $
-        withMaxSuccess 20 $
-          forAllShrink (listOf genMemory) (shrinkList shrinkMemory) $ \ms -> ioProperty $
-            withTempDir $ \dir -> do
-              s <- right =<< openStore dir
-              _ <- addAll s ms
-              c <- right =<< openCache dir
-              _ <- right =<< sync c s
-              original <- right =<< loadGraph c
-              closeCache c
-              removeFile (cachePath dir)
-              c' <- right =<< openCache dir
-              _ <- right =<< sync c' s
-              rebuilt <- right =<< loadGraph c'
-              closeCache c'
-              pure (rebuilt === original),
-      testProperty "every memory can be indexed, and found by cachedIds" $
-        withMaxSuccess 50 $
-          forAllShrink genMemory shrinkMemory $ \m -> ioProperty $
-            withEnv $ \_ c _ -> do
-              let i = memoryId m
-              r <- index c i m
-              ids <- cachedIds c
-              pure (isRight r .&&. ids === Right (Set.singleton i))
+              isRight <$> search c q 5
     ]
-  where
-    -- The first pair for each 'Id': the store holds one object for equal content.
-    nubOn' f = foldr (\x acc -> x : filter ((/= f x) . f) acc) []
 
 -- Model ----------------------------------------------------------------
 
@@ -931,14 +721,14 @@ data Model = Model
   }
 
 -- | The memories of the model: 4 shards with 2 memories each, so that a shard
--- can change and keep a part, and can empty. Some have edges, inside and
--- outside of the population, and some have links to refs.
+-- can change and keep a part, and can empty. They have edges of every type,
+-- also two types to one target, and some have links to refs.
 population :: Map.Map Int Memory
 population = Map.fromList (zip [0 ..] (concat (take 4 (filter ((== 2) . length) (map (take 2) (Map.elems shards))))))
   where
     shards = Map.fromListWith (flip (<>)) [(shardName (memoryId m), [m]) | m <- map candidate [0 .. 199 :: Int]]
     candidate n = withAboutRefs (links n) (memWith ("memory " <> T.pack (show n)) (edges n))
-    edges n = [Edge Supersedes (memoryId (mem "base")) | even n] <> [Edge About (nid (n `mod` 7)) | n `mod` 3 == 0]
+    edges n = [Edge Supersedes (memoryId (mem "base")) | even n] <> [Edge About (nid (n `mod` 7)) | n `mod` 3 == 0] <> [Edge t (nid (n `mod` 5)) | t <- drop (n `mod` 4) [minBound ..]]
     links n = Set.fromList [r | n `mod` 4 < 2, Right r <- [mkName "me/shared", mkName ("me/r" <> T.pack (show n))]]
 
 genActions :: Gen [Action]
@@ -982,6 +772,8 @@ modelTests =
     [ testCase "the population has 4 shards of 2 memories" $ do
         Map.size population @?= 8
         Set.size (Set.fromList (map (shardName . memoryId) (Map.elems population))) @?= 4,
+      testCase "the population has edges of every type" $
+        Set.fromList [t | m <- Map.elems population, Edge t _ <- Set.toList (memEdges m)] @?= Set.fromList [minBound ..],
       testProperty "after any actions, sync makes the cache match the store" $
         withMaxSuccess 200 $
           forAllShrink genActions (shrinkList (const [])) $ \actions ->

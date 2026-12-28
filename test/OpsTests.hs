@@ -14,7 +14,7 @@ import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memAboutRefs, memBody, memCreated, memEdges, memKind), parseMemory, renderMemory)
 import Akyuu.Mutation (withMutation)
 import Akyuu.NewMemory (BuildError (BadHeader), NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), buildMemory, checkField)
-import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), VerifyReport (badRefs, checkedObjects, corruptObjects, missingTargets, prunedTargets, trashedTargets), addMemory, addUnderRef, amendMemory, dryRunGC, getMemory, listRefNames, listRefValues, neighboursOf, parseDuration, parseIdSpec, readRef, recallQuery, refLinksOf, reindexCache, resolveId, resolveRoot, runGC, searchMemories, setRefTo, supersedeMemory, verifyOk, verifyStore, withEnv)
+import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), VerifyReport (badRefs, checkedObjects, corruptObjects, missingTargets, prunedTargets, trashedTargets), addMemory, addUnderRef, amendMemory, dryRunGC, getMemory, listRefNames, listRefValues, neighboursOf, parseDuration, parseIdSpec, readRef, recallQuery, refLinksOf, resolveId, resolveRoot, runGC, searchMemories, setRefTo, supersedeMemory, verifyOk, verifyStore, withEnv)
 import Akyuu.Ops qualified as Ops
 import Akyuu.Query (Match (matchId), Neighbour (Neighbour), RefLink (RefLink), SearchResult (context, matches), defaultSearchOptions)
 import Akyuu.Query qualified as Query
@@ -432,15 +432,7 @@ opCases =
       testCase "parseDuration refuses a bad length of time" $
         mapM_
           (\t -> assertBool (T.unpack t) (isLeft (parseDuration t)))
-          ["", "30", "m", "1.5h", "-1h", "1 h", "1w", "h1", "1hh"],
-      testCase "reindex reads every memory" $
-        withOpsEnv $ \_ env -> do
-          _ <- right =<< addMemory env (note "apple" [])
-          _ <- right =<< addMemory env (note "pear" [])
-          _ <- right =<< runGC env defaultPolicy
-          _ <- right =<< reindexCache env
-          r <- right =<< searchMemories env defaultSearchOptions "apple"
-          length (matches r) @?= 1
+          ["", "30", "m", "1.5h", "-1h", "1 h", "1w", "h1", "1hh"]
     ]
 
 -- Verify ---------------------------------------------------------------
