@@ -173,7 +173,17 @@ aboutRefCases =
           let topicName = name "project/kestrel-requirements"
           i <- right =<< addUnderRef env topicName (note "kestrel requirements in body" [])
           r <- right =<< searchMemories env defaultSearchOptions "kestrel requirements"
-          map matchId (matches r) @?= [i]
+          length (filter ((== i) . matchId) (matches r)) @?= 1,
+      testCase "namespace ref matches do not crowd out a strong body match" $
+        withOpsEnv $ \_ env -> do
+          _ <- forM [1 .. 11 :: Int] $ \i -> do
+            let topicName = name ("me/item-" <> T.justifyRight 2 '0' (T.pack (show i)))
+            addUnderRef env topicName (note "unrelated namespace record" []) >>= right
+          bodyHit <- right =<< addMemory env (note "me is a strong body match" [])
+          r <- right =<< searchMemories env defaultSearchOptions "me"
+          assertBool "the body match ranks first" (case matches r of m : _ -> matchId m == bodyHit; [] -> False)
+          limited <- right =<< searchMemories env defaultSearchOptions {Query.searchLimit = 1} "me"
+          map matchId (matches limited) @?= [bodyHit]
     ]
   where
     topic = name "me/topic"

@@ -681,18 +681,29 @@ searchTests =
           exact <- addIndexed s c (mem "fts reference")
           longer <- addIndexed s c (mem "FTS5 manual")
           (hits, notes) <- right =<< searchFuzzy c "fts" 10
-          Set.fromList (hitIds hits) @?= Set.fromList [exact, longer]
+          hitIds hits @?= [exact, longer]
           notes @?= [],
-      testCase "short words do not widen and empty or punctuation queries stay safe" $
+      testCase "short words do not widen punctuation into one-letter prefixes" $
         withEnv $ \s c _ -> do
-          short <- addIndexed s c (mem "a apple")
+          short <- addIndexed s c (mem "a only")
+          longer <- addIndexed s c (mem "apple only")
           (hits, notes) <- right =<< searchFuzzy c "a" 10
           hitIds hits @?= [short]
           notes @?= []
-          searchFuzzy c "   " 10 >>= (@?= Right ([], []))
-          (punctuated, _) <- right =<< searchFuzzy c "a," 10
+          (punctuated, punctuationNotes) <- right =<< searchFuzzy c "a," 10
           hitIds punctuated @?= [short]
-          searchFuzzy c "..." 10 >>= (@?= Right ([], [])),
+          punctuationNotes @?= []
+          searchFuzzy c "   " 10 >>= (@?= Right ([], []))
+          searchFuzzy c "..." 10 >>= (@?= Right ([], []))
+          longer `Set.member` Set.fromList (hitIds punctuated) @?= False,
+      testCase "exact hits come before prefix-only hits when the result has room" $
+        withEnv $ \s c _ -> do
+          exact <- addIndexed s c (mem "tea")
+          prefixed <- mapM (\n -> addIndexed s c (mem ("team " <> T.pack (show n)))) [1 .. 5 :: Int]
+          (hits, _) <- right =<< searchFuzzy c "tea" 10
+          take 1 (hitIds hits) @?= [exact]
+          assertBool "prefix-only hits follow the exact hit" (all (`elem` hitIds hits) prefixed)
+          Set.fromList (hitIds hits) @?= Set.fromList (exact : prefixed),
       testCase "needs all the words" $
         withEnv $ \s c _ -> do
           a <- addIndexed s c (mem "tea and biscuits")

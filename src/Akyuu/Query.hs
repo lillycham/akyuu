@@ -48,7 +48,8 @@ import Akyuu.Graph qualified as Graph
 import Akyuu.Id (Id)
 import Akyuu.Refs (Name, nameText)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT)
-import Data.Char (toLower)
+import Data.Char (isAlphaNum, toLower)
+import Data.Containers.ListUtils (nubOrd)
 import Data.List (partition, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -170,8 +171,8 @@ search c = searchWith c defaultTuning
 -- | What 'searchWith' does besides the text match.
 data Tuning = Tuning
   { -- | Forgive a word that the index does not have: search it as a prefix,
-    -- or as a near term ('Akyuu.Cache.searchFuzzy'). A word that exists is
-    -- never changed.
+    -- or as a near term ('Akyuu.Cache.searchFuzzy'). Also allow ref-name
+    -- prefixes. A word that exists in the body is not changed.
     tuneFuzzy :: Bool,
     -- | The signals that reorder the hits.
     tuneBoost :: Boost,
@@ -235,9 +236,10 @@ rankHits b created hits = map snd (sortOn (Down . fst) (zip scores hits))
 
 -- | 'search' with a 'Tuning'.
 --
--- The text index is asked for @4 * 'searchLimit'@ hits. They are reordered
--- by 'rankHits', the current memories go before the old versions
--- ('headsFirst'), and the list is cut to the limit.
+-- The text index and ref-name matcher are asked for @4 * 'searchLimit'@ hits.
+-- Ref names rank by specificity, and 'Akyuu.Embed.fuse' combines them with
+-- body hits. 'rankHits' reorders body hits first. Current memories then go
+-- before old versions ('headsFirst'), and the list is cut to the limit.
 searchWith :: Cache -> Tuning -> SearchOptions -> Text -> IO (Either CacheError SearchResult)
 searchWith c t o q = runExceptT $ do
   let n = fetchCount (searchLimit o)
@@ -256,57 +258,80 @@ searchWith c t o q = runExceptT $ do
       then pure Map.empty
       else ExceptT (Cache.createdTimes c (map hitId hits))
   let textRanked = rankHits (tuneBoost t) created hits
-  refHits <- if semOnly then pure [] else refNameHits c (tuneRefs t) q n
+  refHits <- if semOnly then pure [] else refNameHits c (tuneFuzzy t) (tuneRefs t) q n
   let textById = Map.fromList [(hitId h, h) | h <- textRanked]
-      refIds = Set.fromList (map hitId refHits)
-      withRefs = map (\h -> Map.findWithDefault h (hitId h) textById) refHits <> [h | h <- textRanked, hitId h `Set.notMember` refIds]
+      refById = Map.fromList [(hitId h, h) | h <- refHits]
+      textAndRefsOrder = fuse [map hitId textRanked, map hitId refHits]
+      textAndRefs = mapMaybe (\i -> Map.lookup i textById `orElse` Map.lookup i refById) textAndRefsOrder
   (joined, byMeaning) <- case tuneSemantic t of
-    Nothing -> pure (withRefs, 0)
+    Nothing -> pure (textAndRefs, 0)
     Just (Semantic ids only) -> do
-      let textOrder = map hitId withRefs
+      let textOrder = map hitId textAndRefs
           textIdSet = Set.fromList textOrder
-          order = if only then nubIds (ids <> map hitId refHits) else fuse [textOrder, ids]
+          order = if only then nubOrd ids else fuse [textOrder, ids]
           absent = [i | i <- order, i `Set.notMember` textIdSet]
       firsts <-
         if null absent
           then pure Map.empty
           else Map.map Cache.sumFirstLine <$> ExceptT (Cache.summariesFor c absent)
-      let known = Map.fromList [(hitId h, h) | h <- withRefs]
+      let known = Map.union textById refById
           make i = case Map.lookup i known of
             Just h -> Just h
             Nothing -> Hit i <$> Map.lookup i firsts
           found = mapMaybe make order
       pure (found, length [h | h <- found, hitId h `Map.notMember` known])
-  let joinedWithRefs = if tuneSemantic t == Nothing then withRefs else joined
-      ranked = headsFirst g joinedWithRefs
+  let ranked = headsFirst g joined
       shown = take (searchLimit o) ranked
       hitIdSet = Set.fromList (map hitId hits <> map hitId refHits)
       added = length [h | h <- shown, hitId h `Set.notMember` hitIdSet]
   pure (searchResult o g shown) {corrections = notes <> [AddedByMeaning added | byMeaning > 0, added > 0]}
+  where
+    orElse (Just x) _ = Just x
+    orElse Nothing y = y
 
 -- | Find refs whose slash, dash, underscore or dot separated name tokens
 -- cover every query word. Prefixes use the same two-character minimum as
 -- 'Akyuu.Cache.searchFuzzy'.
-refNameHits :: Cache -> [(Name, Id)] -> Text -> Int -> ExceptT CacheError IO [Hit]
-refNameHits c refs q n
+refNameHits :: Cache -> Bool -> [(Name, Id)] -> Text -> Int -> ExceptT CacheError IO [Hit]
+refNameHits c fuzzy refs q n
   | n <= 0 || null words' = pure []
   | otherwise = do
-      let ids = nubIds [i | (name, i) <- refs, matchesName words' (nameText name)]
+      let ranked = sortOn fst (mapMaybe (\(name, i) -> fmap (\score -> (score, i)) (specificity words' (nameText name))) refs)
+          ids = take n (nubOrd (map snd ranked))
       firsts <- if null ids then pure Map.empty else Map.map Cache.sumFirstLine <$> ExceptT (Cache.summariesFor c ids)
       pure [Hit i snippet | i <- ids, Just snippet <- [Map.lookup i firsts]]
   where
-    words' = filter (not . T.null) (T.words (T.map (\ch -> if ch == '\0' then ' ' else ch) q))
-    matchesName ws name = all (\w -> any (tokenMatches (T.toLower w)) (nameTokens name <> [T.toLower name])) ws
-    tokenMatches w token = token == w || (T.length w >= 2 && w `T.isPrefixOf` token)
-    nameTokens = filter (not . T.null) . T.split (\ch -> ch `elem` ("/-_." :: String)) . T.map toLower
+    words' = queryTokens q
+    specificity :: [Text] -> Text -> Maybe Int
+    specificity ws rawName =
+      let segments = map queryTokens (T.split (== '/') (T.toLower rawName))
+          allTokens = concat segments
+          lastTokens = case reverse segments of
+            [] -> []
+            x : _ -> x
+          exact tokens = all (\w -> w `elem` tokens) ws
+          prefix tokens = all (\w -> any (w `T.isPrefixOf`) tokens) ws
+          prefixLast = prefix lastTokens
+          exactAny = exact allTokens
+          prefixAny = prefix allTokens
+       in if ws == allTokens
+            then Just 0
+            else
+              if ws == lastTokens
+                then Just 1
+                else
+                  if exactAny
+                    then Just (if any (`elem` lastTokens) ws then 2 else 5)
+                    else
+                      if fuzzy && prefixLast && all ((>= 2) . T.length) ws
+                        then Just 3
+                        else
+                          if fuzzy && prefixAny && all ((>= 2) . T.length) ws
+                            then Just (if any (\w -> any (w `T.isPrefixOf`) lastTokens) ws then 4 else 5)
+                            else Nothing
 
-nubIds :: [Id] -> [Id]
-nubIds = go Set.empty
-  where
-    go _ [] = []
-    go seen (i : is)
-      | i `Set.member` seen = go seen is
-      | otherwise = i : go (Set.insert i seen) is
+queryTokens :: Text -> [Text]
+queryTokens = T.words . T.map (\ch -> if isAlphaNum ch then toLower ch else ' ')
 
 -- Neighbours -----------------------------------------------------------
 
