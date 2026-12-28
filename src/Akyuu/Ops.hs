@@ -151,7 +151,7 @@ import Akyuu.Topic qualified as Topic
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, putMVar, takeMVar)
 import Control.Exception (bracket, bracket_, finally, uninterruptibleMask_)
-import Control.Monad (filterM, forM, forM_, unless, void, when)
+import Control.Monad (filterM, foldM, forM, forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), except, runExceptT, throwE, withExceptT)
 import Data.Bifunctor (bimap, first)
@@ -1008,12 +1008,23 @@ checkStoreWith env generations o = runExceptT $ do
   g <- snap (Snapshot.viewGraph (envCache env) s)
   roots <- gc (GC.readRoots GC.defaultPolicy {GC.keepGenerations = generations} (envRefs env) s)
   judged <- either (const []) (map fst) <$> liftIO (Review.listReviews s)
-  ms <- liftIO (traverse (\i -> fmap ((,) i) . either (const Nothing) Just <$> Store.get s i) (Set.toAscList (Graph.heads g)))
+  (bodies, links) <- liftIO (foldM readHead (Map.empty, Map.empty) (Set.toAscList (Graph.heads g)))
   values <- ExceptT (listRefValues env)
-  let read' = catMaybes ms
-      bodies = Map.fromList [(i, memBody m) | (i, m) <- read']
-      links = Map.fromList [(i, memAboutRefs m) | (i, m) <- read', not (Set.null (memAboutRefs m))]
   pure (Check.check o (Check.Inputs g bodies roots (Set.fromList judged) links (Map.fromList values)))
+  where
+    -- Keep only the fields used by check. A list of full Memory values here
+    -- also retains their decoded edges and headers while the body and link
+    -- maps are built.
+    readHead (!bodies, !links) i = do
+      memory <- either (const Nothing) Just <$> Store.get (envStore env) i
+      case memory of
+        Nothing -> pure (bodies, links)
+        Just m -> do
+          let !body = memBody m
+              !about = memAboutRefs m
+              !bodies' = Map.insert i body bodies
+              !links' = if Set.null about then links else Map.insert i about links
+          pure (bodies', links')
 
 -- Compare --------------------------------------------------------------
 
