@@ -43,7 +43,7 @@ import Akyuu.Config qualified as Config
 import Akyuu.Disabled qualified as Disabled
 import Akyuu.Embed qualified as Embed
 import Akyuu.EmbedQueue qualified as EmbedQueue
-import Akyuu.Error (AkyuuError (BadConfig, BadInput, BadName, ReplicaFailed, SyncFailed), describe, fromBuild)
+import Akyuu.Error (AkyuuError (BadConfig, BadInput, BadName, CacheFailed, ReplicaFailed, SyncFailed), describe, fromBuild)
 import Akyuu.Frontend (checkFindings, contextLines, contextOf, neighbourText, readLogWithin, searchLines, sourceShow, walkInterrupted)
 import Akyuu.Fs (tryWith)
 import Akyuu.GC (Policy (Policy, gracePeriod, keepGenerations, trashTTL), defaultPolicy)
@@ -53,6 +53,7 @@ import Akyuu.Id qualified as Id
 import Akyuu.Levels (LogView (Plain, Resolution, Todo), defaultKeep, defaultSize)
 import Akyuu.MCP qualified as MCP
 import Akyuu.MCP.Http qualified as McpHttp
+import Akyuu.MCP.Pool qualified as McpPool
 import Akyuu.Memory (renderMemory)
 import Akyuu.NewMemory (NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), checkField)
 import Akyuu.Ops (Embedding (Queued), Env (envConfig, envEmbedding, envStore), IdSpec, SearchMode (Fused, MeaningOnly, TextOnly), addMemory, addUnderRef, amendMemory, appendEpisode, compareMemories, dryRunGC, embedMissing, evalSearch, getMemory, initStore, listPinned, listRefValues, listReviewed, noteEpisode, parseDuration, parseIdSpec, pinMemory, policyRefOf, pruneEmbeddings, readLevels, readRef, reindexCache, resolveId, resolveRoot, reviewPair, runGC, setRefTo, sourcePointers, statusOf, summariseLog, supersedeMemory, tiersRefOf, unfoldMemory, unpinMemory, unreviewPair, verifyOk, verifyStore, withEnvConfig)
@@ -80,11 +81,11 @@ import Akyuu.Tier (Place (Place), defaultTier)
 import Akyuu.Web.Page qualified as Page
 import Akyuu.Web.Read qualified as Read
 import Akyuu.Web.Server qualified as Server
-import Control.Concurrent (myThreadId)
+import Control.Concurrent (myThreadId, setNumCapabilities)
 import Control.Exception (Exception (fromException, toException), IOException, asyncExceptionFromException, asyncExceptionToException, bracket, catch, throwTo, try)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Trans.Except (ExceptT (ExceptT), except, runExceptT, throwE)
+import Control.Monad.Trans.Except (ExceptT (ExceptT), except, runExceptT, throwE, withExceptT)
 import Data.Aeson (Value, eitherDecodeStrict', encode, object, toJSON, (.=))
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
@@ -98,6 +99,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, decodeUtf8', encodeUtf8)
 import Data.Time (NominalDiffTime, UTCTime, defaultTimeLocale, getCurrentTime, parseTimeM)
 import Data.Version (showVersion)
+import GHC.Conc (getNumProcessors)
 import GHC.IO.Encoding (setFileSystemEncoding, setLocaleEncoding)
 import Options.Applicative (Alternative (many, some, (<|>)), CompletionResult (execCompletion), Parser, ParserInfo, ParserResult (CompletionInvoked, Failure, Success), ReadM, argument, auto, command, defaultPrefs, eitherReader, execParserPure, flag', footer, fullDesc, help, helper, hsubparser, info, infoOption, long, metavar, option, optional, progDesc, readerError, renderFailure, short, showDefault, showDefaultWith, strArgument, strOption, switch, value, (<**>))
 import Paths_akyuu qualified as Pkg
@@ -943,16 +945,17 @@ runCommand env c = runExceptT $ case c of
             EmbedQueue.withEmbedQueue (Embed.vectorsPath (Store.storeRoot (envStore env))) e $ \q ->
               MCP.serve server env {envEmbedding = Queued q}
       McpHttp port ->
-        liftIO $ case Embed.embedderFromConfig cfg of
-          Nothing -> McpHttp.serve server env port announceMcp
-          Just e ->
-            EmbedQueue.withEmbedQueueOptions
-              McpHttp.defaultHttpEmbedCapacity
-              EmbedQueue.defaultDrainTimeoutMicros
-              EmbedQueue.defaultJoinTimeoutMicros
-              (Embed.vectorsPath (Store.storeRoot (envStore env)))
-              e
-              $ \q -> McpHttp.serve server env {envEmbedding = Queued q} port announceMcp
+        withExceptT CacheFailed . ExceptT $
+          useCores >> case Embed.embedderFromConfig cfg of
+            Nothing -> McpHttp.serve server env port announceMcp
+            Just e ->
+              EmbedQueue.withEmbedQueueOptions
+                McpHttp.defaultHttpEmbedCapacity
+                EmbedQueue.defaultDrainTimeoutMicros
+                EmbedQueue.defaultJoinTimeoutMicros
+                (Embed.vectorsPath (Store.storeRoot (envStore env)))
+                e
+                $ \q -> McpHttp.serve server env {envEmbedding = Queued q} port announceMcp
     pure (Output BS.empty True False)
   Serve port -> do
     liftIO (Server.serve env port announce)
@@ -1301,6 +1304,12 @@ withMcpTerm action = do
       install = installHandler sigTERM (Catch onTerm) Nothing
       restore old = void (installHandler sigTERM old Nothing)
   catch (bracket install restore (const action)) (\McpTerm -> pure ())
+
+-- | Let the reads of a server run on more than one core, at most one for each
+-- reader. The program starts with one: a short command gains nothing from more,
+-- and its garbage collector would pay for them.
+useCores :: IO ()
+useCores = setNumCapabilities . min McpPool.defaultReaders =<< getNumProcessors
 
 -- | Print the Streamable HTTP MCP URL to stdout and a status line to stderr.
 announceMcp :: Int -> IO ()

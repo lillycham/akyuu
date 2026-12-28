@@ -120,6 +120,7 @@ library
                    , Akyuu.MCP.Call
                    , Akyuu.MCP.Config
                    , Akyuu.MCP.Http
+                   , Akyuu.MCP.Pool
                    , Akyuu.MCP.Protocol
                    , Akyuu.MCP.Replica
                    , Akyuu.MCP.Run

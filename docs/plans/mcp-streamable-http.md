@@ -72,6 +72,7 @@ type Runner c = McpConfig -> c -> IO ToolResult
 ```
 
 - **v1 (serialized):** wrap `runTool` with `serialised :: MVar () -> Runner c -> Runner c`, logging lock-wait durations when notable so we can measure contention. `Disabled.isDisabled`, header checks, body reading, and JSON decoding stay outside the lock.
+- **Pooling (done, `Akyuu.MCP.Pool`):** lanes of connections for reads, writes and `check`. The `Cache`s share one sync state, because two syncs that overlap can delete a row that is new. The plan was:
 - **Future pooling seam:** replacing `serialised` with `pooled :: Pool Env -> Runner (ToolCall IdSpec)` (one `Cache` per pooled `Env`, shared `envStore`, `envEmbedding`, and `envShingles`) requires no changes to `Akyuu.Ops` or `Akyuu.MCP.Http`—`meaningFor` opens `vectors.sqlite` independently of `Cache`, so embedder waits leave the critical section automatically.
 - **Replica server:** `Topics.LocalReplica` has no shared SQLite connection and uses file locks for writes, so `serveReplicaHttp` can run directly (or share the same `Runner` interface).
 - **EmbedQueue capacity:** use a higher queue capacity (e.g. `128`) in HTTP mode to accommodate bursts from N concurrent threads.
