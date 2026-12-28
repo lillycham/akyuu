@@ -46,8 +46,9 @@ import Akyuu.Embed (fuse)
 import Akyuu.Graph (Dir (In, Out), EdgeType (Supersedes), Graph)
 import Akyuu.Graph qualified as Graph
 import Akyuu.Id (Id)
-import Akyuu.Refs (Name)
+import Akyuu.Refs (Name, nameText)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT)
+import Data.Char (toLower)
 import Data.List (partition, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -56,6 +57,7 @@ import Data.Ord (Down (Down))
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Time (UTCTime, diffUTCTime)
 
 -- Search ---------------------------------------------------------------
@@ -86,7 +88,8 @@ defaultSearchOptions =
 data Match = Match
   { -- | The memory that matched.
     matchId :: Id,
-    -- | The piece of the body around the match, from 'Akyuu.Cache.search'.
+    -- | The piece of body text around the match, or the first line when only
+    -- the ref name matched.
     matchSnippet :: Text,
     -- | The memories that have a 'Supersedes' edge to this one. If the set
     -- is not empty, the match is an old version, and an agent should read
@@ -174,7 +177,10 @@ data Tuning = Tuning
     tuneBoost :: Boost,
     -- | Memories in the order of their meaning, from 'Akyuu.Embed'. 'Nothing'
     -- is a text search only.
-    tuneSemantic :: Maybe Semantic
+    tuneSemantic :: Maybe Semantic,
+    -- | Current ref names and the memories they hold. A ref name can match
+    -- every query word, even when those words do not occur in the body.
+    tuneRefs :: [(Name, Id)]
   }
   deriving (Eq, Show)
 
@@ -190,7 +196,7 @@ data Semantic = Semantic
 
 -- | Fuzzy on, and no boost: the order is the order of the text index.
 defaultTuning :: Tuning
-defaultTuning = Tuning {tuneFuzzy = True, tuneBoost = noBoost, tuneSemantic = Nothing}
+defaultTuning = Tuning {tuneFuzzy = True, tuneBoost = noBoost, tuneSemantic = Nothing, tuneRefs = []}
 
 -- | Signals from outside the text index that rank a hit higher.
 data Boost = Boost
@@ -250,28 +256,57 @@ searchWith c t o q = runExceptT $ do
       then pure Map.empty
       else ExceptT (Cache.createdTimes c (map hitId hits))
   let textRanked = rankHits (tuneBoost t) created hits
+  refHits <- if semOnly then pure [] else refNameHits c (tuneRefs t) q n
+  let textById = Map.fromList [(hitId h, h) | h <- textRanked]
+      refIds = Set.fromList (map hitId refHits)
+      withRefs = map (\h -> Map.findWithDefault h (hitId h) textById) refHits <> [h | h <- textRanked, hitId h `Set.notMember` refIds]
   (joined, byMeaning) <- case tuneSemantic t of
-    Nothing -> pure (textRanked, 0)
+    Nothing -> pure (withRefs, 0)
     Just (Semantic ids only) -> do
-      let textIds = map hitId textRanked
-          textIdSet = Set.fromList textIds
-          order = if only then ids else fuse [textIds, ids]
+      let textOrder = map hitId withRefs
+          textIdSet = Set.fromList textOrder
+          order = if only then nubIds (ids <> map hitId refHits) else fuse [textOrder, ids]
           absent = [i | i <- order, i `Set.notMember` textIdSet]
       firsts <-
         if null absent
           then pure Map.empty
           else Map.map Cache.sumFirstLine <$> ExceptT (Cache.summariesFor c absent)
-      let known = Map.fromList [(hitId h, h) | h <- textRanked]
+      let known = Map.fromList [(hitId h, h) | h <- withRefs]
           make i = case Map.lookup i known of
             Just h -> Just h
             Nothing -> Hit i <$> Map.lookup i firsts
           found = mapMaybe make order
       pure (found, length [h | h <- found, hitId h `Map.notMember` known])
-  let ranked = headsFirst g joined
+  let joinedWithRefs = if tuneSemantic t == Nothing then withRefs else joined
+      ranked = headsFirst g joinedWithRefs
       shown = take (searchLimit o) ranked
-      hitIdSet = Set.fromList (map hitId hits)
+      hitIdSet = Set.fromList (map hitId hits <> map hitId refHits)
       added = length [h | h <- shown, hitId h `Set.notMember` hitIdSet]
   pure (searchResult o g shown) {corrections = notes <> [AddedByMeaning added | byMeaning > 0, added > 0]}
+
+-- | Find refs whose slash, dash, underscore or dot separated name tokens
+-- cover every query word. Prefixes use the same two-character minimum as
+-- 'Akyuu.Cache.searchFuzzy'.
+refNameHits :: Cache -> [(Name, Id)] -> Text -> Int -> ExceptT CacheError IO [Hit]
+refNameHits c refs q n
+  | n <= 0 || null words' = pure []
+  | otherwise = do
+      let ids = nubIds [i | (name, i) <- refs, matchesName words' (nameText name)]
+      firsts <- if null ids then pure Map.empty else Map.map Cache.sumFirstLine <$> ExceptT (Cache.summariesFor c ids)
+      pure [Hit i snippet | i <- ids, Just snippet <- [Map.lookup i firsts]]
+  where
+    words' = filter (not . T.null) (T.words (T.map (\ch -> if ch == '\0' then ' ' else ch) q))
+    matchesName ws name = all (\w -> any (tokenMatches (T.toLower w)) (nameTokens name <> [T.toLower name])) ws
+    tokenMatches w token = token == w || (T.length w >= 2 && w `T.isPrefixOf` token)
+    nameTokens = filter (not . T.null) . T.split (\ch -> ch `elem` ("/-_." :: String)) . T.map toLower
+
+nubIds :: [Id] -> [Id]
+nubIds = go Set.empty
+  where
+    go _ [] = []
+    go seen (i : is)
+      | i `Set.member` seen = go seen is
+      | otherwise = i : go (Set.insert i seen) is
 
 -- Neighbours -----------------------------------------------------------
 

@@ -14,7 +14,7 @@ import Akyuu.Id qualified as Id
 import Akyuu.Memory (Memory (memAboutRefs, memBody, memCreated, memEdges, memKind), parseMemory, renderMemory)
 import Akyuu.Mutation (withMutation)
 import Akyuu.NewMemory (BuildError (BadHeader), NewMemory (NewMemory, newAboutRefs, newAgent, newBody, newEdges, newKind), buildMemory, checkField)
-import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), VerifyReport (badRefs, checkedObjects, corruptObjects, missingTargets, prunedTargets, trashedTargets), addMemory, addUnderRef, amendMemory, dryRunGC, getMemory, listRefNames, listRefValues, neighboursOf, parseDuration, parseIdSpec, readRef, refLinksOf, reindexCache, resolveId, resolveRoot, runGC, searchMemories, setRefTo, supersedeMemory, verifyOk, verifyStore, withEnv)
+import Akyuu.Ops (Env (envCache, envStore), IdSpec (Full, Prefix), VerifyReport (badRefs, checkedObjects, corruptObjects, missingTargets, prunedTargets, trashedTargets), addMemory, addUnderRef, amendMemory, dryRunGC, getMemory, listRefNames, listRefValues, neighboursOf, parseDuration, parseIdSpec, readRef, recallQuery, refLinksOf, reindexCache, resolveId, resolveRoot, runGC, searchMemories, setRefTo, supersedeMemory, verifyOk, verifyStore, withEnv)
 import Akyuu.Ops qualified as Ops
 import Akyuu.Query (Match (matchId), Neighbour (Neighbour), RefLink (RefLink), SearchResult (context, matches), defaultSearchOptions)
 import Akyuu.Query qualified as Query
@@ -24,6 +24,7 @@ import Akyuu.Store (StoreError (NotFound), objectPath)
 import Akyuu.Store qualified as Store
 import Akyuu.Supersede (SupersedeError (SupersedeRef, SupersedeStore))
 import Akyuu.Tombstone (Tombstone (Tombstone))
+import Akyuu.Topic (Entry (entryId, entryTopic))
 import Akyuu.Web.Model qualified as Web
 import Akyuu.Web.Read qualified as Web
 import Control.Concurrent (forkIO)
@@ -157,7 +158,22 @@ aboutRefCases =
           i <- right =<< addMemory env (linked "a lighthouse keeper" [topic])
           r <- right =<< searchMemories env defaultSearchOptions "lighthouse"
           map matchId (matches r) @?= [i]
-          assertBool "the current memory of the ref is in the context" (t2 `Set.member` context r)
+          assertBool "the current memory of the ref is in the context" (t2 `Set.member` context r),
+      testCase "search and recall find a ref name absent from the body" $
+        withOpsEnv $ \_ env -> do
+          let topicName = name "project/kestrel_requirements.v2"
+          i <- right =<< addUnderRef env topicName (note "body contains unrelated words" [])
+          r <- right =<< searchMemories env defaultSearchOptions "kestrel requirements"
+          map matchId (matches r) @?= [i]
+          entries <- right =<< recallQuery env 10 "requirements"
+          map entryId entries @?= [i]
+          map entryTopic entries @?= [Just topicName],
+      testCase "a ref and body match produce one result" $
+        withOpsEnv $ \_ env -> do
+          let topicName = name "project/kestrel-requirements"
+          i <- right =<< addUnderRef env topicName (note "kestrel requirements in body" [])
+          r <- right =<< searchMemories env defaultSearchOptions "kestrel requirements"
+          map matchId (matches r) @?= [i]
     ]
   where
     topic = name "me/topic"

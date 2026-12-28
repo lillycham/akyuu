@@ -1015,13 +1015,14 @@ data Correction
 
 -- | 'search' that forgives a word that the index does not have.
 --
--- A word that is a term of the index is searched as it is, so a query of
--- words that exist gives the same hits as 'search'. For each other word:
+-- Exact terms stay in the query when a prefix also exists. This lets a short
+-- known term such as @fts@ match both @fts@ and @fts5@. For each word:
 --
--- 1. If it is the start of a term, it is a prefix.
--- 2. Else, if some terms are within a few edits ('Akyuu.Fuzzy.nearTerms'),
+-- 1. If an exact term and longer terms share its prefix, it matches both.
+-- 2. Else, if it is the start of a term, it is a prefix.
+-- 3. Else, if some terms are within a few edits ('Akyuu.Fuzzy.nearTerms'),
 --    it is any of them.
--- 3. Else it is searched as it is, and the memory does not match.
+-- 4. Else it is searched as it is, and the memory does not match.
 --
 -- The second part of the result lists each change, so a caller can show it.
 -- The memory must still hold all the words (or the words that stand for
@@ -1057,16 +1058,18 @@ searchFuzzy cache q n
       exact <- has c (quote w)
       case exact of
         Left e -> pure (Left e)
-        Right True -> pure (Right (quote w, []))
-        Right False -> do
+        Right hasExact -> do
           pre <- if T.length w >= 2 then has c (quote w <> "*") else pure (Right False)
           case pre of
             Left e -> pure (Left e)
-            Right True -> pure (Right (quote w <> "*", [PrefixOf w]))
-            Right False -> do
-              vocab <- loadVocab c vocabRef
-              pure $ case vocab of
-                Left e -> Left e
-                Right v -> case Fuzzy.nearTerms 4 (T.toLower w) v of
-                  [] -> Right (quote w, [])
-                  ts -> Right ("(" <> T.intercalate " OR " (map quote ts) <> ")", [SpelledAs w ts])
+            Right hasPrefix
+              | hasExact && hasPrefix -> pure (Right ("(" <> quote w <> " OR " <> quote w <> "*)", []))
+              | hasExact -> pure (Right (quote w, []))
+              | hasPrefix -> pure (Right (quote w <> "*", [PrefixOf w]))
+              | otherwise -> do
+                  vocab <- loadVocab c vocabRef
+                  pure $ case vocab of
+                    Left e -> Left e
+                    Right v -> case Fuzzy.nearTerms 4 (T.toLower w) v of
+                      [] -> Right (quote w, [])
+                      ts -> Right ("(" <> T.intercalate " OR " (map quote ts) <> ")", [SpelledAs w ts])

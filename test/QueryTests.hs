@@ -5,7 +5,7 @@ module QueryTests (queryTests) where
 import Akyuu.Cache (Hit (Hit, hitId), closeCache, index, openCache)
 import Akyuu.Graph (Dir (In, Out), Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, predecessors, successors, withinHops)
 import Akyuu.Id (Id)
-import Akyuu.Query (Match (matchId, matchSnippet, matchSupersededBy), Neighbour (Neighbour, neighbourDir, neighbourId, neighbourKind), RefLink (RefLink), SearchOptions (SearchOptions, searchFollow, searchHops, searchLimit), SearchResult (SearchResult, context, matches), defaultSearchOptions, headsFirst, neighbourList, neighbours, refLinkList, resolve, search, searchResult)
+import Akyuu.Query (Match (matchId, matchSnippet, matchSupersededBy), Neighbour (Neighbour, neighbourDir, neighbourId, neighbourKind), RefLink (RefLink), SearchOptions (SearchOptions, searchFollow, searchHops, searchLimit), SearchResult (SearchResult, context, matches), defaultSearchOptions, defaultTuning, headsFirst, neighbourList, neighbours, refLinkList, resolve, search, searchResult, searchWith, tuneRefs)
 import Akyuu.Refs (mkName)
 import Akyuu.Store (add, openStore)
 import Control.Exception (bracket)
@@ -222,6 +222,23 @@ ioCases =
           bracket (right =<< openCache dir) closeCache $ \cache -> do
             r <- right =<< search cache defaultSearchOptions "nothing"
             r @?= SearchResult [] Set.empty [],
+      testCase "search matches ref tokens across separators and does not duplicate body hits" $
+        withTempDir $ \dir -> do
+          s <- right =<< openStore dir
+          bracket (right =<< openCache dir) closeCache $ \cache -> do
+            let name = either (error . show) id (mkName "project/kestrel-requirements")
+                m1 = memWith "kestrel requirements in both places" []
+                m2 = memWith "kestrel requirements are also in the body" []
+            i1 <- right =<< add s m1
+            right =<< index cache i1 m1
+            i2 <- right =<< add s m2
+            right =<< index cache i2 m2
+            let tuning = defaultTuning {tuneRefs = [(name, i1)]}
+            r <- right =<< searchWith cache tuning defaultSearchOptions "kestrel requirements"
+            Set.fromList (map matchId (matches r)) @?= Set.fromList [i1, i2]
+            length (filter ((== i2) . matchId) (matches r)) @?= 1
+            limited <- right =<< searchWith cache tuning defaultSearchOptions {searchLimit = 1} "kestrel requirements"
+            map matchId (matches limited) @?= [i1],
       testCase "search with a limit of 1 gives the current memory, not the old version" $
         withTempDir $ \dir -> do
           s <- right =<< openStore dir
