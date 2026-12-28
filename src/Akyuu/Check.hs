@@ -277,13 +277,18 @@ nearDuplicates o g hs bodies =
   | a <- Map.keys sets,
     b <- candidatesFor a,
     Just sb <- [Map.lookup b sets],
-    let sa = sets Map.! a
-        s = jaccard sa sb,
+    let sa = sets Map.! a,
+    closeSizes sa sb,
+    let s = jaccard sa sb,
     s >= nearThreshold o,
     Map.lookup a norm /= Map.lookup b norm,
     not (sameLine g (Set.fromList [a, b]))
   ]
   where
+    closeSizes sa sb =
+      let na = Set.size sa
+          nb = Set.size sb
+       in fromIntegral (min na nb) >= nearThreshold o * fromIntegral (max na nb)
     norm = Map.fromList [(i, normalise b) | i <- Set.toAscList hs, Just b <- [Map.lookup i bodies]]
     sets = Map.mapMaybe toShingles norm
     toShingles t =

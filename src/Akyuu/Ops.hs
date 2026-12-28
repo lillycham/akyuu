@@ -1015,14 +1015,16 @@ checkStoreWith env generations o = runExceptT $ do
     -- Keep only the fields used by check. A list of full Memory values here
     -- also retains their decoded edges and headers while the body and link
     -- maps are built.
-    readHead (bodies, links) i = do
+    readHead (!bodies, !links) i = do
       memory <- either (const Nothing) Just <$> Store.get (envStore env) i
-      pure $ case memory of
-        Nothing -> (bodies, links)
-        Just m ->
-          ( Map.insert i (memBody m) bodies,
-            if Set.null (memAboutRefs m) then links else Map.insert i (memAboutRefs m) links
-          )
+      case memory of
+        Nothing -> pure (bodies, links)
+        Just m -> do
+          let !body = memBody m
+              !about = memAboutRefs m
+              !bodies' = Map.insert i body bodies
+              !links' = if Set.null about then links else Map.insert i about links
+          pure (bodies', links')
 
 -- Compare --------------------------------------------------------------
 
