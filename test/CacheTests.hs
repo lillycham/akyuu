@@ -2,7 +2,7 @@
 
 module CacheTests (cacheTests) where
 
-import Akyuu.Cache (Cache, CacheError (CacheSQL), Hit (hitId, hitSnippet), Summary (Summary, sumFirstLine, sumId), SyncReport (SyncReport, added, removed), cachePath, cachedIds, closeCache, detachCache, firstLine, forget, index, indexedBody, loadAboutRefs, loadGraph, openCache, reindex, search, snippetClose, snippetOpen, summaries, sync)
+import Akyuu.Cache (Cache, CacheError (CacheSQL), Hit (hitId, hitSnippet), Summary (Summary, sumFirstLine, sumId), SyncReport (SyncReport, added, removed), cachePath, cachedIds, closeCache, detachCache, firstLine, forget, index, indexedBody, loadAboutRefs, loadGraph, openCache, reindex, search, searchFuzzy, snippetClose, snippetOpen, summaries, sync)
 import Akyuu.Fts (ftsQuery)
 import Akyuu.Graph (Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, dangling, nodes)
 import Akyuu.Id (Id)
@@ -676,6 +676,34 @@ searchTests =
         withEnv $ \s c _ -> do
           i <- addIndexed s c (mem "The graph is derived from the store")
           fmap hitIds <$> search c "derive" 10 >>= (@?= Right [i]),
+      testCase "prefix search keeps an exact term and widens to longer terms" $
+        withEnv $ \s c _ -> do
+          exact <- addIndexed s c (mem "fts reference")
+          longer <- addIndexed s c (mem "FTS5 manual")
+          (hits, notes) <- right =<< searchFuzzy c "fts" 10
+          hitIds hits @?= [exact, longer]
+          notes @?= [],
+      testCase "short words do not widen punctuation into one-letter prefixes" $
+        withEnv $ \s c _ -> do
+          short <- addIndexed s c (mem "a only")
+          longer <- addIndexed s c (mem "apple only")
+          (hits, notes) <- right =<< searchFuzzy c "a" 10
+          hitIds hits @?= [short]
+          notes @?= []
+          (punctuated, punctuationNotes) <- right =<< searchFuzzy c "a," 10
+          hitIds punctuated @?= [short]
+          punctuationNotes @?= []
+          searchFuzzy c "   " 10 >>= (@?= Right ([], []))
+          searchFuzzy c "..." 10 >>= (@?= Right ([], []))
+          longer `Set.member` Set.fromList (hitIds punctuated) @?= False,
+      testCase "exact hits come before prefix-only hits when the result has room" $
+        withEnv $ \s c _ -> do
+          exact <- addIndexed s c (mem "tea")
+          prefixed <- mapM (\n -> addIndexed s c (mem ("team " <> T.pack (show n)))) [1 .. 5 :: Int]
+          (hits, _) <- right =<< searchFuzzy c "tea" 10
+          take 1 (hitIds hits) @?= [exact]
+          assertBool "prefix-only hits follow the exact hit" (all (`elem` hitIds hits) prefixed)
+          Set.fromList (hitIds hits) @?= Set.fromList (exact : prefixed),
       testCase "needs all the words" $
         withEnv $ \s c _ -> do
           a <- addIndexed s c (mem "tea and biscuits")

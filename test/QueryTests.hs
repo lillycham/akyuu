@@ -5,7 +5,7 @@ module QueryTests (queryTests) where
 import Akyuu.Cache (Hit (Hit, hitId), closeCache, index, openCache)
 import Akyuu.Graph (Dir (In, Out), Edge (Edge), EdgeType (About, DerivedFrom, Refines, Supersedes), Graph, predecessors, successors, withinHops)
 import Akyuu.Id (Id)
-import Akyuu.Query (Match (matchId, matchSnippet, matchSupersededBy), Neighbour (Neighbour, neighbourDir, neighbourId, neighbourKind), RefLink (RefLink), SearchOptions (SearchOptions, searchFollow, searchHops, searchLimit), SearchResult (SearchResult, context, matches), defaultSearchOptions, headsFirst, neighbourList, neighbours, refLinkList, resolve, search, searchResult)
+import Akyuu.Query (Match (matchId, matchSnippet, matchSupersededBy), Neighbour (Neighbour, neighbourDir, neighbourId, neighbourKind), RefLink (RefLink), SearchOptions (SearchOptions, searchFollow, searchHops, searchLimit), SearchResult (SearchResult, context, matches), defaultSearchOptions, defaultTuning, headsFirst, neighbourList, neighbours, refLinkList, resolve, search, searchResult, searchWith, tuneFuzzy, tuneRefs)
 import Akyuu.Refs (mkName)
 import Akyuu.Store (add, openStore)
 import Control.Exception (bracket)
@@ -14,7 +14,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Support (build, genGraph, memWith, nid, right, universe, withTempDir)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase, (@?=))
+import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 import Test.Tasty.QuickCheck (Gen, Property, Testable, chooseInt, conjoin, counterexample, elements, forAll, sublistOf, testProperty, (===))
 
 queryTests :: TestTree
@@ -222,6 +222,29 @@ ioCases =
           bracket (right =<< openCache dir) closeCache $ \cache -> do
             r <- right =<< search cache defaultSearchOptions "nothing"
             r @?= SearchResult [] Set.empty [],
+      testCase "search matches ref tokens across separators and does not duplicate body hits" $
+        withTempDir $ \dir -> do
+          s <- right =<< openStore dir
+          bracket (right =<< openCache dir) closeCache $ \cache -> do
+            let name = either (error . show) id (mkName "project/kestrel-requirements")
+                m1 = memWith "neutral body text" []
+                m2 = memWith "kestrel requirements are also in the body" []
+            i1 <- right =<< add s m1
+            right =<< index cache i1 m1
+            i2 <- right =<< add s m2
+            right =<< index cache i2 m2
+            let tuning = defaultTuning {tuneRefs = [(name, i1)]}
+            r <- right =<< searchWith cache tuning defaultSearchOptions "kestrel requirements"
+            Set.fromList (map matchId (matches r)) @?= Set.fromList [i1, i2]
+            length (filter ((== i1) . matchId) (matches r)) @?= 1
+            limited <- right =<< searchWith cache tuning defaultSearchOptions {searchLimit = 1} "kestrel requirements"
+            map matchId (matches limited) @?= [i2]
+            hyphenated <- right =<< searchWith cache tuning defaultSearchOptions "kestrel-requirements"
+            assertBool "hyphenated query finds the ref" (i1 `elem` map matchId (matches hyphenated))
+            punctuated <- right =<< searchWith cache tuning defaultSearchOptions "kestrel, requirements?"
+            assertBool "punctuated query finds the ref" (i1 `elem` map matchId (matches punctuated))
+            exactOnly <- right =<< searchWith cache (tuning {tuneFuzzy = False}) defaultSearchOptions "kest"
+            assertBool "exact-only search rejects a ref prefix" (i1 `notElem` map matchId (matches exactOnly)),
       testCase "search with a limit of 1 gives the current memory, not the old version" $
         withTempDir $ \dir -> do
           s <- right =<< openStore dir

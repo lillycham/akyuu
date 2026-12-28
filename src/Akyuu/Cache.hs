@@ -108,10 +108,11 @@ import Control.Monad (forM_, guard, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (ExceptT), runExceptT, withExceptT)
 import Data.Bifunctor (first)
+import Data.Char (isAlphaNum)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -1015,13 +1016,15 @@ data Correction
 
 -- | 'search' that forgives a word that the index does not have.
 --
--- A word that is a term of the index is searched as it is, so a query of
--- words that exist gives the same hits as 'search'. For each other word:
+-- Exact hits come first. When room remains, pure alphanumeric words of at
+-- least two characters may add prefix-only hits. For each word:
 --
--- 1. If it is the start of a term, it is a prefix.
--- 2. Else, if some terms are within a few edits ('Akyuu.Fuzzy.nearTerms'),
+-- 1. If the word exists, search it exactly. Add longer terms only after exact
+--    hits, and only when the result has room.
+-- 2. If the word does not exist but starts a term, search it as a prefix.
+-- 3. Else, if some terms are within a few edits ('Akyuu.Fuzzy.nearTerms'),
 --    it is any of them.
--- 3. Else it is searched as it is, and the memory does not match.
+-- 4. Else it is searched as it is, and the memory does not match.
 --
 -- The second part of the result lists each change, so a caller can show it.
 -- The memory must still hold all the words (or the words that stand for
@@ -1036,8 +1039,18 @@ searchFuzzy cache q n
         planned <- traverse (ExceptT . plan c vocabRef) ws
         -- A group in parentheses needs an explicit AND: the space between two
         -- phrases is an AND, but between a group and a phrase it is a syntax error.
-        hits <- ExceptT (runFts cache (T.intercalate " AND " (map fst planned)) n)
-        pure (hits, concatMap snd planned)
+        exactHits <- ExceptT (runFts cache (T.intercalate " AND " [term | (term, _, _) <- planned]) n)
+        let notes = concat [note | (_, note, _) <- planned]
+            expanded = [fromMaybe base more | (base, _, more) <- planned]
+        hits <-
+          if length exactHits >= n || all isNothing [more | (_, _, more) <- planned]
+            then pure exactHits
+            else do
+              widened <- ExceptT (runFts cache (T.intercalate " AND " expanded) n)
+              let exactIds = Set.fromList (map hitId exactHits)
+                  extra = take (n - length exactHits) [h | h <- widened, hitId h `Set.notMember` exactIds]
+              pure (exactHits <> extra)
+        pure (hits, notes)
   where
     ws = T.words (T.map (\ch -> if ch == '\0' then ' ' else ch) q)
     quote w = "\"" <> T.replace "\"" "\"\"" w <> "\""
@@ -1057,16 +1070,23 @@ searchFuzzy cache q n
       exact <- has c (quote w)
       case exact of
         Left e -> pure (Left e)
-        Right True -> pure (Right (quote w, []))
-        Right False -> do
-          pre <- if T.length w >= 2 then has c (quote w <> "*") else pure (Right False)
-          case pre of
-            Left e -> pure (Left e)
-            Right True -> pure (Right (quote w <> "*", [PrefixOf w]))
-            Right False -> do
-              vocab <- loadVocab c vocabRef
-              pure $ case vocab of
+        Right hasExact
+          | hasExact -> do
+              pre <- if widenable w then has c (quote w <> "*") else pure (Right False)
+              pure $ case pre of
                 Left e -> Left e
-                Right v -> case Fuzzy.nearTerms 4 (T.toLower w) v of
-                  [] -> Right (quote w, [])
-                  ts -> Right ("(" <> T.intercalate " OR " (map quote ts) <> ")", [SpelledAs w ts])
+                Right True -> Right (quote w, [], Just ("(" <> quote w <> " OR " <> quote w <> "*)"))
+                Right False -> Right (quote w, [], Nothing)
+          | otherwise -> do
+              pre <- if widenable w then has c (quote w <> "*") else pure (Right False)
+              case pre of
+                Left e -> pure (Left e)
+                Right True -> pure (Right (quote w <> "*", [PrefixOf w], Nothing))
+                Right False -> do
+                  vocab <- loadVocab c vocabRef
+                  pure $ case vocab of
+                    Left e -> Left e
+                    Right v -> case Fuzzy.nearTerms 4 (T.toLower w) v of
+                      [] -> Right (quote w, [], Nothing)
+                      ts -> Right ("(" <> T.intercalate " OR " (map quote ts) <> ")", [SpelledAs w ts], Nothing)
+    widenable w = T.length w >= 2 && T.all isAlphaNum w

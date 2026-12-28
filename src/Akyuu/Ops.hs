@@ -726,7 +726,7 @@ searchTuningWith :: Either AkyuuError [(Name, Id)] -> IO Query.Tuning
 searchTuningWith refsRes = do
   now <- getCurrentTime
   let held = either (const Set.empty) (Set.fromList . map snd) refsRes
-  pure Query.defaultTuning {Query.tuneBoost = Query.Boost {Query.boostNow = Just now, Query.boostHeld = held}}
+  pure Query.defaultTuning {Query.tuneBoost = Query.Boost {Query.boostNow = Just now, Query.boostHeld = held}, Query.tuneRefs = either (const []) id refsRes}
 
 -- | The edges of a memory ('Akyuu.Query.neighbourList'), after a sync of
 -- the cache.
