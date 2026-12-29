@@ -8,7 +8,7 @@ import Control.Concurrent (forkIO, killThread, newEmptyMVar, putMVar, takeMVar, 
 import Control.Exception (finally)
 import Control.Monad (void)
 import Data.ByteString.Char8 qualified as BC
-import Support (withTempDir)
+import Support (assertKilled, withTempDir)
 import System.Directory (createDirectory, doesFileExist, findExecutable)
 import System.Environment (getEnv, getEnvironment, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
@@ -35,7 +35,7 @@ isolated name script action = do
       executable <- getExecutablePath
       inherited <- getEnvironment
       path <- getEnv "PATH"
-      let environment = [("PATH", bin <> ":" <> path), ("AKYUU_SYNC_WORKER_ROOT", root), ("AKYUU_TEST_MARKER", root </> "survived"), ("AKYUU_TEST_STARTED", root </> "started"), ("AKYUU_TEST_DISK", root)] <> filter (\(key, _) -> key `notElem` ["PATH", "AKYUU_SYNC_WORKER_ROOT", "AKYUU_TEST_MARKER", "AKYUU_TEST_STARTED", "AKYUU_TEST_DISK"]) inherited
+      let environment = [("PATH", bin <> ":" <> path), ("AKYUU_SYNC_WORKER_ROOT", root), ("AKYUU_TEST_MARKER", root </> "survived"), ("AKYUU_TEST_STARTED", root </> "started"), ("AKYUU_TEST_CHILD", root </> "child"), ("AKYUU_TEST_DISK", root)] <> filter (\(key, _) -> key `notElem` ["PATH", "AKYUU_SYNC_WORKER_ROOT", "AKYUU_TEST_MARKER", "AKYUU_TEST_STARTED", "AKYUU_TEST_CHILD", "AKYUU_TEST_DISK"]) inherited
           command = (proc executable ["-p", "$0 ~ /" <> name <> "/", "--num-threads=1"]) {env = Just environment, close_fds = True}
       result <- timeout 15000000 (readCreateProcessWithExitCode command "")
       case result of
@@ -67,26 +67,24 @@ syncProcessTests =
       scenario "private Git storage is bounded during the command" "truncate -s 600M \"$AKYUU_TEST_DISK/large\"; sleep 30" $ \root -> do
         end <- deadline 5
         runGit end (Just root) ["--version"] "" 64 >>= (@?= Left GitStorageLimit),
-      scenario "timeout kills a TERM-resistant child" "(trap '' TERM; sleep 2; printf alive > \"$AKYUU_TEST_MARKER\"; sleep 30) & while :; do sleep 1; done" $ \root -> do
+      scenario "timeout kills a TERM-resistant child" "(trap '' TERM; sleep 2; printf alive > \"$AKYUU_TEST_MARKER\"; sleep 30) & printf %s \"$!\" > \"$AKYUU_TEST_CHILD\"; while :; do sleep 1; done" $ \root -> do
         end <- deadline 1
         runGit end Nothing ["--version"] "" 64 >>= (@?= Left GitTimeout)
-        threadDelay 1300000
-        doesFileExist (root </> "survived") >>= (@?= False),
-      scenario "an exited Git process cannot leave a live descendant" "(trap '' TERM; sleep 2; printf alive > \"$AKYUU_TEST_MARKER\"; sleep 30) & exit 0" $ \root -> do
+        assertKilled 1300000 (root </> "child") (root </> "survived"),
+      scenario "an exited Git process cannot leave a live descendant" "(trap '' TERM; sleep 2; printf alive > \"$AKYUU_TEST_MARKER\"; sleep 30) & printf %s \"$!\" > \"$AKYUU_TEST_CHILD\"; exit 0" $ \root -> do
         end <- deadline 5
         runGit end Nothing ["--version"] "" 64 >>= (@?= Right "")
-        threadDelay 2100000
-        doesFileExist (root </> "survived") >>= (@?= False),
-      scenario "cancellation cleans the owned process group" "printf yes > \"$AKYUU_TEST_STARTED\"; (trap '' TERM; sleep 2; printf alive > \"$AKYUU_TEST_MARKER\"; sleep 30) & while :; do sleep 1; done" $ \root -> do
+        assertKilled 2100000 (root </> "child") (root </> "survived"),
+      scenario "cancellation cleans the owned process group" "(trap '' TERM; sleep 2; printf alive > \"$AKYUU_TEST_MARKER\"; sleep 30) & printf %s \"$!\" > \"$AKYUU_TEST_CHILD\"; printf yes > \"$AKYUU_TEST_STARTED\"; while :; do sleep 1; done" $ \root -> do
         end <- deadline 30
         done <- newEmptyMVar
         worker <- forkIO (void (runGit end Nothing ["--version"] "" 64) `finally` putMVar done ())
         started root
         killThread worker
         timeout 3000000 (takeMVar done) >>= (@?= Just ())
-        threadDelay 2100000
-        doesFileExist (root </> "survived") >>= (@?= False),
-      scenario "a Git child does not retain its parent's file lock" "printf yes > \"$AKYUU_TEST_STARTED\"; sleep 1" $ \root -> do
+        assertKilled 2100000 (root </> "child") (root </> "survived"),
+      scenario "a Git child does not retain its parent's file lock" "printf yes > \"$AKYUU_TEST_STARTED\"; until [ -e \"$AKYUU_TEST_DISK/release\" ]; do sleep 0.05; done" $ \root -> do
+        -- The child runs until the test has tried the lock.
         held <- lockFile (root </> "probe.lock") Exclusive
         done <- newEmptyMVar
         end <- deadline 5
@@ -95,14 +93,17 @@ syncProcessTests =
         unlockFile held
         available <- withTryFileLock (root </> "probe.lock") Exclusive (const (pure True))
         available @?= Just True
+        BC.writeFile (root </> "release") ""
         result <- timeout 6000000 (takeMVar done)
         result @?= Just (Right ""),
       testCase "an anchor waits for its parent, and ends when the parent is gone" $ withTempDir $ \root -> do
-        -- The outer shell is the parent. It leaves the anchor behind.
-        let anchor = whileParentLives <> "touch \"$0/ended\""
-            script = "sh -c \"$1\" \"$0\" >/dev/null & sleep 1.5; [ -e \"$0/ended\" ] && echo early; exit 0"
+        -- The outer shell is the parent. It leaves the anchor behind when the
+        -- anchor has looked for it three times. A short 'sleep' of the test
+        -- replaces the one of the anchor, and counts.
+        let anchor = "n=0; sleep() { n=$((n+1)); if [ $n -eq 3 ]; then : > \"$root/looked\"; fi; command sleep 0.05; }; root=$0; " <> whileParentLives <> ": > \"$root/ended\""
+            script = "sh -c \"$1\" \"$0\" >/dev/null & until [ -e \"$0/looked\" ] || [ -e \"$0/ended\" ]; do sleep 0.02; done; [ -e \"$0/ended\" ] && echo early; exit 0"
             ended = doesFileExist (root </> "ended") >>= \there -> if there then pure () else threadDelay 20000 >> ended
-        readProcess "sh" ["-c", script, root, anchor] "" >>= (@?= "")
+        timeout 10000000 (readProcess "sh" ["-c", script, root, anchor] "") >>= (@?= Just "")
         timeout 5000000 ended >>= (@?= Just ()),
       testCase "an anchor kills only a group that it leads" $ do
         -- The inner shell is in the group of the outer one, which must live.

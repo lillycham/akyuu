@@ -454,12 +454,8 @@ runToolCases =
           ToolResult byId False _ <- runTool defaultMcpConfig env =<< either (assertFailure . show) pure (maintCall "get" (args [("id", String i)]))
           byId @?= g
           ToolResult s False _ <- runTool defaultMcpConfig env (CallSearch Fused defaultSearchOptions "haskell")
-          T.isPrefixOf (shortOf i) s @?= True,
-      testCase "search text has the same brackets as the CLI" $
-        withOpsEnv $ \_ env -> do
-          ToolResult i False _ <- runTool defaultMcpConfig env (addMem (newMem "fact" "claude" Set.empty "see [x] and Haskell"))
-          ToolResult s False _ <- runTool defaultMcpConfig env (CallSearch Fused defaultSearchOptions "haskell")
-          s @?= shortOf i <> "  see \\[x\\] and [Haskell]",
+          -- The snippet is for a person: brackets, and not the marks of the cache.
+          take 1 (T.lines s) @?= [shortOf i <> "  Lilly prefers [Haskell]"],
       testCase "a failed operation is a tool error with the CLI text" $
         withOpsEnv $ \_ env -> do
           r <- runTool defaultMcpConfig env (CallGet (Right (Full (nid 7))))

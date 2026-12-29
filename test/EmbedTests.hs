@@ -26,7 +26,7 @@ import Data.Time (diffUTCTime, getCurrentTime)
 import Data.Vector.Unboxed qualified as V
 import Database.SQLite.Simple (execute_, withConnection)
 import OpsTests (note, withOpsEnv)
-import Support (nid, right, withTempDir)
+import Support (assertKilled, nid, right, withTempDir)
 import System.Directory (doesFileExist)
 import System.Environment (getEnvironment)
 import System.FilePath ((</>))
@@ -166,35 +166,42 @@ commandCases =
       testCase "a failed command still stops its detached-stdio background children" $
         withTempDir $ \dir -> do
           let survived = dir </> "survived"
+              child = dir </> "child"
               command =
                 "(sleep 1; printf survived > "
                   <> shellQuote survived
-                  <> ") </dev/null >/dev/null 2>&1 & exit 3"
+                  <> ") </dev/null >/dev/null 2>&1 & printf %s \"$!\" > "
+                  <> shellQuote child
+                  <> "; exit 3"
           e <- fake command
           r <- runEmbedder e Document "x"
           assertBool "the command failed" (isLeft r)
-          threadDelay 1200000
-          doesFileExist survived >>= (@?= False),
+          assertKilled 1200000 child survived,
       testCase "invalid vector output also stops detached-stdio background children" $
         withTempDir $ \dir -> do
           let survived = dir </> "survived"
+              child = dir </> "child"
               command =
                 "(sleep 1; printf survived > "
                   <> shellQuote survived
-                  <> ") </dev/null >/dev/null 2>&1 & echo not-a-vector"
+                  <> ") </dev/null >/dev/null 2>&1 & printf %s \"$!\" > "
+                  <> shellQuote child
+                  <> "; echo not-a-vector"
           e <- fake command
           r <- runEmbedder e Document "x"
           assertBool "invalid output failed" (isLeft r)
-          threadDelay 1200000
-          doesFileExist survived >>= (@?= False),
+          assertKilled 1200000 child survived,
       testCase "cancellation kills children that ignore TERM and propagates to the caller" $
         withTempDir $ \dir -> do
           let ready = dir </> "ready"
               survived = dir </> "survived"
+              child = dir </> "child"
               command =
                 "trap '' TERM; (sleep 1; printf survived > "
                   <> shellQuote survived
-                  <> ") & printf ready > "
+                  <> ") & printf %s \"$!\" > "
+                  <> shellQuote child
+                  <> "; printf ready > "
                   <> shellQuote ready
                   <> "; wait"
           e <- (\x -> x {embTimeout = 10}) <$> fake command
@@ -209,8 +216,7 @@ commandCases =
               Just (Left ex) -> fromException ex @?= Just ThreadKilled
               _ -> assertFailure ("cancellation did not propagate: " ++ show result)
             assertBool "cleanup is bounded" (diffUTCTime t1 t0 < 1)
-          threadDelay 1200000
-          doesFileExist survived >>= (@?= False),
+          assertKilled 1200000 child survived,
       testCase "a detached child does not inherit non-CLOEXEC descriptors from the parent" $
         withTempDir $ \dir -> do
           let pid = dir </> "pid"
@@ -422,10 +428,13 @@ queueCases =
           let vecPath = dir </> "embeddings.sqlite"
               ready = dir </> "ready"
               survived = dir </> "survived"
+              child = dir </> "child"
               command =
                 "trap '' TERM; (sleep 1; printf survived > "
                   <> shellQuote survived
-                  <> ") & printf ready > "
+                  <> ") & printf %s \"$!\" > "
+                  <> shellQuote child
+                  <> "; printf ready > "
                   <> shellQuote ready
                   <> "; wait"
           e <- (\x -> x {embTimeout = 10}) <$> fake command
@@ -437,17 +446,19 @@ queueCases =
           t1 <- getCurrentTime
           t0 <- readIORef t0Ref
           assertBool "shutdown respected drain+join bound" (diffUTCTime t1 t0 < 2.0)
-          threadDelay 1200000
-          doesFileExist survived >>= (@?= False),
+          assertKilled 1200000 child survived,
       testCase "exception skips drain and immediately cancels TERM-ignoring children" $
         withTempDir $ \dir -> do
           let vecPath = dir </> "embeddings.sqlite"
               ready = dir </> "ready"
               survived = dir </> "survived"
+              child = dir </> "child"
               command =
                 "trap '' TERM; (sleep 1; printf survived > "
                   <> shellQuote survived
-                  <> ") & printf ready > "
+                  <> ") & printf %s \"$!\" > "
+                  <> shellQuote child
+                  <> "; printf ready > "
                   <> shellQuote ready
                   <> "; wait"
           e <- (\x -> x {embTimeout = 10}) <$> fake command
@@ -465,8 +476,7 @@ queueCases =
             Left _ -> pure ()
             Right () -> assertFailure "expected ErrorCall"
           assertBool "exception skipped 5s drain" (diffUTCTime t1 t0 < 1.5)
-          threadDelay 1200000
-          doesFileExist survived >>= (@?= False)
+          assertKilled 1200000 child survived
     ]
 
 -- A command that puts a text with "tea" at [1,0] and the rest at [0,1], and a

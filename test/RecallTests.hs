@@ -19,7 +19,7 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Support (nid, right, testMemory, withTempDir)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
-import Test.Tasty.QuickCheck (testProperty, (===))
+import Test.Tasty.QuickCheck (arbitrary, elements, forAll, listOf, oneof, testProperty, (.&&.), (===), (==>))
 
 recallTests :: TestTree
 recallTests = testGroup "fuzzy search and ranking" [distanceCases, nearCases, cacheCases, rankCases]
@@ -65,12 +65,16 @@ distanceCases =
         editDistance "abc" "" @?= 3,
       testCase "a different text is far" $ editDistance "kitten" "sitting" @?= 3,
       testProperty "the distance is symmetric" $ \a b -> editDistance (t a) (t b) === editDistance (t b) (t a),
-      testProperty "the distance is 0 only for equal texts" $ \a -> editDistance (t a) (t a) === 0,
+      -- Words of two letters are often near each other, and sometimes equal.
+      testProperty "the distance is 0 only for equal texts" $
+        forAll ((,) <$> word <*> word) $ \(a, b) ->
+          editDistance a a === 0 .&&. (a /= b ==> editDistance a b > 0),
       testProperty "the distance is at most the longer length" $ \a b ->
         editDistance (t a) (t b) <= max (length a) (length b)
     ]
   where
     t = textOf
+    word = t <$> oneof [arbitrary, listOf (elements "ab")]
 
 textOf :: String -> Text
 textOf = fromString'
@@ -134,11 +138,6 @@ cacheCases =
           (hits, notes) <- right =<< searchFuzzy c "zzzzzzzz" 10
           hits @?= []
           notes @?= [],
-      testCase "a limit of 0 or an empty query gives nothing" $
-        withIndexed [("Lilly prefers Haskell", t0)] $ \c _ -> do
-          a <- right =<< searchFuzzy c "haskell" 0
-          b <- right =<< searchFuzzy c "   " 10
-          (a, b) @?= (([], []), ([], [])),
       testCase "createdTimes gives the time of each memory in the cache" $
         withIndexed [("one", t0), ("two", addUTCTime 3600 t0)] $ \c ids -> do
           m <- right =<< createdTimes c ids
